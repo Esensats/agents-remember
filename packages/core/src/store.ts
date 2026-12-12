@@ -17,6 +17,33 @@ export function entryId(entry: MemoryEntry): MemoId | null {
   return match ? parseMemoId(match[1]) : null;
 }
 
+/**
+ * A fact's metadata comment can carry the bare token `pin`, e.g.
+ * `<!-- 2026-12-11T19:32Z [037433a2] pin -->`. IDs are hex, so the token can
+ * never collide with one. Absent means not pinned, so no store needs backfilling.
+ */
+const PIN_TOKEN = /\bpin\b/i;
+
+/** True when the entry's metadata comment carries the `pin` token. */
+export function isPinned(entry: MemoryEntry): boolean {
+  return entry.meta !== undefined && PIN_TOKEN.test(entry.meta);
+}
+
+/**
+ * Return the metadata comment with `pin` added or removed, keeping its timestamp,
+ * ID and every other token. Idempotent; a missing comment stays missing.
+ */
+export function withPin(meta: string | undefined, on: boolean): string | undefined {
+  if (meta === undefined) return meta;
+  if (PIN_TOKEN.test(meta) === on) return meta;
+  const close = meta.lastIndexOf("-->");
+  if (close === -1) return meta; // Not a comment: never guess at its shape.
+  const head = meta.slice(0, close).replace(/\s+$/, "");
+  const tail = meta.slice(close);
+  if (on) return `${head} pin ${tail}`;
+  return `${head.replace(/\s*\bpin\b/i, "").replace(/\s+$/, "")} ${tail}`;
+}
+
 export function noteReference(entry: MemoryEntry): string | null {
   return entry.line.match(/^#note\s+\[\[([^\]]+)\]\]/)?.[1] ?? null;
 }
