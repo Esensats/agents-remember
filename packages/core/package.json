@@ -1,6 +1,6 @@
 {
   "name": "@seangle/remember-core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Host-agnostic plain-file memory engine: facts, notes, stable memo IDs, search, snapshots, recovery, and migration.",
   "license": "Apache-2.0",
   "author": "Esensats",
@@ -13,7 +13,12 @@
   "bugs": {
     "url": "https://github.com/Esensats/agents-remember/issues"
   },
-  "keywords": ["memory", "coding-agents", "plain-file", "persistent-memory"],
+  "keywords": [
+    "memory",
+    "coding-agents",
+    "plain-file",
+    "persistent-memory"
+  ],
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
