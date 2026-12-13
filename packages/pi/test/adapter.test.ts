@@ -243,12 +243,45 @@ async function fixture(t: TestContext, options: {
     return (event.systemPromptOptions as { sections: Record<string, string> }).sections;
   }
 
-  /** One provider request: fires `context` and returns the messages it sends. */
+  /**
+   * A provider request as Pi 1.10 assembles it: the prompt head is one system
+   * message, and a session that opened with a `!` execution holds that command
+   * (a user message) before the head. The adapter must not reorder this.
+   */
+  const transcript: { role: string; content: unknown }[] = [
+    { role: "user", content: "!echo hello" },
+    { role: "system", content: "prompt head" },
+    { role: "user", content: "first turn" },
+  ];
+
+  /**
+   * One provider request, in Pi 1.10's order (`emitContext` in its runner):
+   * `context` handlers see the conversation without system messages and a
+   * changed list is sent with the prompt head restored at index 0;
+   * `context_with_system` handlers then see the full transcript and own it.
+   */
   async function messages(): Promise<{ role: string; content: unknown }[]> {
-    const event: { type: string; messages: { role: string; content: unknown }[] } = { type: "context", messages: [] };
-    const handler = events.get("context");
-    if (handler !== undefined) await handler(event, ctx);
-    return event.messages;
+    let current = structuredClone(transcript);
+    const contextHandler = events.get("context");
+    if (contextHandler !== undefined) {
+      const visible = current.filter((message) => message.role !== "system");
+      const before = visible.slice();
+      const event: { type: string; messages: typeof visible } = { type: "context", messages: visible };
+      const result = await contextHandler(event, ctx) as { messages?: typeof visible } | undefined;
+      const changed = visible.length !== before.length || visible.some((message, index) => message !== before[index]);
+      const returned = result?.messages ?? (changed ? visible : undefined);
+      if (returned !== undefined) {
+        const head = current.find((message) => message.role === "system");
+        current = head === undefined ? returned : [head, ...returned];
+      }
+    }
+    const withSystem = events.get("context_with_system");
+    if (withSystem !== undefined) {
+      const event: { type: string; messages: typeof current } = { type: "context_with_system", messages: current };
+      const result = await withSystem(event, ctx) as { messages?: typeof current } | undefined;
+      current = result?.messages ?? current;
+    }
+    return current;
   }
 
   /** The change block appended to the last request, or "" when there is none. */
@@ -260,7 +293,7 @@ async function fixture(t: TestContext, options: {
 
   const command = (args: string) => commands.get("memory")!.handler(args, ctx);
 
-  return { base, cwd, other, globalDir, tools, events, commands, sent, notifications, ctx, call, start, prompt, messages, reminder, command };
+  return { base, cwd, other, globalDir, tools, events, commands, sent, notifications, ctx, transcript, call, start, prompt, messages, reminder, command };
 }
 
 describe("adapter registration", () => {
@@ -431,12 +464,41 @@ describe("prompt injection", () => {
     const reminder = await f.reminder();
     assert.match(reminder, /^<system_reminder>/);
     assert.match(reminder, /Deploys run from CI only\./);
-    assert.equal(await f.reminder(), reminder, "the same change renders the same bytes");
+    assert.equal(await f.reminder(), "", "a delivered change is not repeated");
 
-    // The request itself is unchanged apart from that tail message.
+    // The request itself is unchanged apart from that one tail message.
     const sentMessages = await f.messages();
-    assert.equal(sentMessages.length, 1);
-    assert.equal(sentMessages[0].role, "custom", "a context message, not the person's words");
+    assert.deepEqual(sentMessages, f.transcript);
+  });
+
+  test("a change block never moves the prompt head or an earlier ! execution", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_init", {});
+    await f.call("memory_write", { content: "The first fact." });
+    await f.prompt();
+
+    const before = await f.messages();
+    await f.call("memory_write", { content: "A later fact." });
+    await f.prompt();
+    const after = await f.messages();
+
+    // Pi replays the prompt and tool declarations into one leading system message
+    // whenever a `context` handler changes the conversation, which put them ahead
+    // of the `!` execution and cost the whole provider prefix (and, on OpenAI
+    // Responses, every replayed reasoning item). The block must travel through
+    // `context_with_system`, whose list is sent as returned.
+    assert.deepEqual(after.slice(0, before.length), before, "shared items keep their order and bytes");
+    assert.equal(after[0].role, "user");
+    assert.equal(after[0].content, "!echo hello");
+    assert.equal(after[1].role, "system");
+    assert.equal(after[1].content, "prompt head");
+    assert.equal(after.length, before.length + 1);
+    assert.equal(after.at(-1)!.role, "custom", "the block stays at the tail");
+    assert.match(String(after.at(-1)!.content), /A later fact\./);
+
+    // Delivered once: the next request is the transcript and nothing else.
+    assert.deepEqual(await f.messages(), f.transcript);
   });
 
   test("the frozen section never grows, and every change reaches the tail", async (t) => {
@@ -468,6 +530,7 @@ describe("prompt injection", () => {
     await f.call("memory_write", { scope: "global", content: "The owner uses a Linux host." });
     assert.equal((await f.prompt()).remember, base, "the section is unchanged");
     assert.match(await f.reminder(), /global memory changed/);
+    assert.equal(await f.reminder(), "", "the read-it line is an event, not a standing state");
   });
 
   test("nested banks of child workspaces are listed, never merged", async (t) => {

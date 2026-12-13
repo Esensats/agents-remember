@@ -58,6 +58,17 @@ the section never moves. A new session, a compaction, or a different workspace
 takes a fresh baseline. More than 12 changes at once render as a single line
 asking for a read of the store.
 
+The block goes out once. It is appended from Pi's `context_with_system` hook,
+which sends the transcript it is given, so the prompt head keeps its bytes; the
+`context` hook would make Pi replay the prompt and tool declarations into a new
+leading system message, moving the head ahead of an earlier `!` execution and
+invalidating the cached prefix of the whole conversation. Once the block is in a
+request the baseline advances past it, so a change is announced when it happens
+rather than standing in every later request. Set `REMEMBER_AUTO_INJECT=0` to turn
+injection off and keep the tools: the reminder never changes the answer, but it
+does cost input tokens and, on providers that drop reasoning after an edited
+earlier message, can cost more than that.
+
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
 are listed under `## Nested workspace memory` with their path, fact count, and
 note count, under a header that says when to read one. Their facts are never

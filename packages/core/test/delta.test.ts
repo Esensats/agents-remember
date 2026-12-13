@@ -100,7 +100,7 @@ test("ledger: the frozen baseline never moves, so the same difference is reporte
   const paths = await store(t);
   await appendEntry(paths, "base fact");
   const ledger = new SnapshotLedger({ maxChars: 900 });
-  const base = ledger.freeze("session-1", await captureState(paths));
+  const base = ledger.freeze("session-1", await captureState(paths), "frozen head");
   assert.equal(ledger.delta("session-1", await captureState(paths)), "");
 
   await appendEntry(paths, "the deploy target is production");
@@ -118,6 +118,47 @@ test("ledger: the frozen baseline never moves, so the same difference is reporte
   assert.equal(ledger.get("session-1"), null);
   assert.equal(ledger.delta("session-1", current), "");
   assert.deepEqual(base.facts.map((entry) => entry.line), ["base fact"]);
+});
+
+test("ledger: advance past a delivered block keeps the frozen head and reports only newer changes", async (t) => {
+  const paths = await store(t);
+  await appendEntry(paths, "base fact");
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = await captureState(paths);
+  ledger.freeze("session", base, "frozen head", "global before");
+
+  await appendEntry(paths, "the deploy target is production");
+  const delivered = await captureState(paths);
+  assert.match(ledger.delta("session", delivered, { globalText: "global before" }), /deploy target is production/);
+
+  // The host appended that block; later renders name only what is newer.
+  ledger.advance("session", delivered, { globalText: "global before" });
+  assert.equal(ledger.delta("session", delivered, { globalText: "global before" }), "", "a delivered change is not repeated");
+  assert.equal(ledger.text("session"), "frozen head", "the head keeps its bytes");
+
+  await appendEntry(paths, "the backup window starts at 02:00 UTC");
+  const later = ledger.delta("session", await captureState(paths), { globalText: "global before" });
+  assert.match(later, /backup window starts at 02:00 UTC/);
+  assert.doesNotMatch(later, /deploy target is production/, "what already went out is not re-rendered");
+});
+
+test("ledger: the global-scope line is an event, cleared by advancing the global baseline", async (t) => {
+  const paths = await store(t);
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const state = await captureState(paths);
+  ledger.freeze("session", state, "frozen head", "one global fact");
+
+  const moved = { globalText: "two global facts" };
+  const first = ledger.delta("session", state, moved);
+  assert.match(first, /global memory changed/);
+  assert.match(first, /^<system_reminder>/);
+
+  ledger.advance("session", state, moved);
+  assert.equal(ledger.delta("session", state, moved), "", "nothing new, nothing to say");
+
+  // An advance without a global text leaves the global baseline alone.
+  ledger.advance("session", state);
+  assert.match(ledger.delta("session", state, { globalText: "three global facts" }), /global memory changed/);
 });
 
 test("ledger: sessions are independent and the oldest is dropped at the cap", async (t) => {

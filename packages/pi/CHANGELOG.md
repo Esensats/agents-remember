@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- The change reminder no longer rewrites the head of the request. Pi replays the
+  current prompt sections and tool declarations into one leading system message
+  whenever a `context` handler changes the conversation, so the first reminder of
+  a session moved the head to index 0 ahead of an earlier `!` execution: the
+  whole prompt cache was lost (69,248 → 0 cached tokens in the reported session)
+  and OpenAI Responses dropped every replayed reasoning item as
+  `prefix_mismatch`. The block now goes out through `context_with_system`, whose
+  transcript is sent as returned, so the head keeps its bytes and only the tail
+  grows. See issue #2.
+- A delivered change is reported once. Pi re-renders the delta from the frozen
+  head on every request, so a write kept announcing itself — including the
+  `~ global memory changed; read it with memory_read(...)` line, which no read
+  could clear and which made an agent re-read the same memory for the rest of the
+  session. The baseline now advances past the block a request has carried
+  (`SnapshotLedger.advance`, `@seangle/remember-core@^0.3.2`), so a change is
+  announced when it happens; a block that never reached a request is rendered
+  again.
+
+### Added
+
+- `SnapshotLedger.advance(session, state, options)`: move a session's baseline to
+  a state the host has already appended, keeping the frozen snapshot text.
+
 ## 0.5.0
 
 ### Changed

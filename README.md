@@ -104,7 +104,7 @@ Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`.
 | `search.ts` | query-local lexical ranking (no index, no embeddings, no model call) |
 | `inject.ts` | byte-stable, middle-truncated snapshot block, nested banks included |
 | `discover.ts` | bounded, cached search for child workspaces with a bank of their own |
-| `delta.ts` | the frozen baseline of a session and the `<system_reminder>` block for a later change |
+| `delta.ts` | the frozen baseline of a session, the `<system_reminder>` block for a later change, and the advance past a delivered block |
 | `text.ts` | the tool descriptions, prompts and section wording every adapter shares |
 | `workspace.ts` | root validation, store resolution, initialization, the write guard |
 | `migration.ts` | `remember.json` version marker; refuses unmarked content instead of adopting it |
@@ -129,7 +129,7 @@ write creates the store, and a read treats it as empty instead of failing, so
 global memory stays reachable and a first attempt never teaches the model that
 the tool is broken (`REMEMBER_AUTO_INIT=0` restores an explicit `memory_init`). A session's snapshot is rendered once and then held
 byte-identical: a later change arrives as a `<system_reminder>` appended at the
-end of the conversation, never as a rewrite of the system prompt. See
+end of one request, never as a rewrite of the system prompt. See
 [Nested banks and cache-safe injection](#nested-banks-and-cache-safe-injection). A store with content but no `remember.json` is never adopted
 silently: core reports it as needing an explicit migration.
 
@@ -177,9 +177,14 @@ the whole conversation. So each session freezes its first snapshot:
 - a later change is one `<system_reminder>` block — added facts with their memo
   IDs, removed lines, new note descriptions, nested-bank counts, and a one-line
   note when the global scope moved — appended at the end of the request;
-- a request-local append (`Pi`, `pip-remember`) repeats the current block while
-  it lasts; a durable append (`OpenCode`, `DSH`) stores it once and advances the
-  baseline, so nothing is sent twice;
+- the block is sent once. After a host appends it, the baseline advances past
+  what it carried (`SnapshotLedger.advance`), so the next request names only
+  newer changes instead of repeating a standing instruction; a report a host
+  could not deliver is simply rendered again;
+- the append never touches the head. `Pi` adds it from `context_with_system`,
+  whose list is sent as returned; the `context` hook instead makes Pi replay the
+  prompt and tool declarations into one leading system message, which moves the
+  head and invalidates the cached prefix of every earlier request;
 - more than 12 changes at once render as one line asking the model to read the
   store instead of listing every diff.
 
