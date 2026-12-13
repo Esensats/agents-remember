@@ -230,7 +230,9 @@ interface Frozen {
 /**
  * Per-session memory of the frozen snapshot. Adapters call `freeze` when a
  * session first renders (or after a compaction, when the head is rebuilt
- * anyway), `delta` on every later render, and append what `delta` returns.
+ * anyway), `delta` on every later render, append what `delta` returns, and then
+ * `advance` past it. A baseline moves only on `freeze` and `advance`, never on
+ * `delta`, so a report a host could not deliver is delivered again.
  */
 export class SnapshotLedger {
   readonly #frozen = new Map<string, Frozen>();
@@ -272,6 +274,23 @@ export class SnapshotLedger {
     return state;
   }
 
+  /**
+   * Move the baseline forward to a state a host has already delivered, keeping
+   * the frozen snapshot text: the head keeps its bytes and the next `delta`
+   * names only what is newer than the block that just went out. Without this a
+   * change is re-rendered into every later request, including the read-this
+   * instruction for a moved global scope that nothing else can clear.
+   *
+   * Call it once the block is in the request or the transcript, not when it is
+   * only computed: an undelivered report must survive.
+   */
+  advance(session: string, state: SnapshotState, options: DeltaRenderOptions = {}): void {
+    const frozen = this.#frozen.get(session);
+    if (frozen === undefined) return;
+    frozen.state = state;
+    if (options.globalText !== undefined) frozen.globalText = options.globalText;
+  }
+
   /** Drop a baseline, for example after a compaction rebuilt the head. */
   forget(session: string): void {
     this.#frozen.delete(session);
@@ -279,8 +298,9 @@ export class SnapshotLedger {
 
   /**
    * The reminder for changes since the frozen baseline, or `""` when the live
-   * state still equals it. The baseline is never moved, so a later render
-   * keeps reporting the same difference until the next freeze.
+   * state still equals it. Rendering never moves the baseline: a host calls
+   * `advance` after it has appended the block, so a change is reported once and
+   * an undelivered one is reported again.
    */
   delta(session: string, current: SnapshotState, options: DeltaRenderOptions = {}): string {
     const frozen = this.#frozen.get(session);

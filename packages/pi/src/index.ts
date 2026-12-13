@@ -10,6 +10,7 @@ import {
   ensureStoreVersion,
   readStoreVersion,
   type NestedStore,
+  type SnapshotState,
 } from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
 import { registerMemoryCommand } from "./command.ts";
@@ -67,7 +68,8 @@ async function migrationNotice(cwd: string, config: RememberConfig): Promise<str
  * provider caches the request prefix and the system prompt is its first bytes,
  * so re-rendering the section after every memory write would discard that cache
  * every time. Later changes therefore travel as a `<system_reminder>` appended
- * to the end of the conversation, where no earlier byte moves.
+ * to the end of one request, where no earlier byte moves, and the baseline
+ * advances past that block so the next request names only newer changes.
  */
 export default function (pi: ExtensionAPI) {
   const config = loadConfig();
@@ -76,6 +78,8 @@ export default function (pi: ExtensionAPI) {
   /** Pi runs one session at a time; this is its key and its pending change block. */
   let sessionKey = "session";
   let reminder = "";
+  /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
+  let pending: { state: SnapshotState; globalText: string } | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
   let nestedStores: NestedStore[] = [];
   const nestedNotices = new Map<string, string>();
@@ -138,14 +142,17 @@ export default function (pi: ExtensionAPI) {
       reminder = ledger.has(sessionKey)
         ? ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText })
         : "";
+      pending = reminder === "" ? null : { state: inputs.state, globalText: inputs.globalText };
     } catch {
       reminder = "";
+      pending = null;
     }
   };
 
   pi.on("session_start", async (_event, ctx) => {
     noticeWorkspace = null;
     reminder = "";
+    pending = null;
     clearNestedNotices();
     // Adopt a store that already exists without a marker (e.g. a copied tree),
     // and surface an invalid version instead of injecting nothing silently.
@@ -163,12 +170,14 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact", async (_event, ctx) => {
     ledger.forget(keyOf(ctx));
     reminder = "";
+    pending = null;
     clearNestedNotices();
   });
 
   pi.on("session_shutdown", async () => {
     ledger.forget(sessionKey);
     reminder = "";
+    pending = null;
     clearNestedNotices();
   });
 
@@ -191,8 +200,10 @@ export default function (pi: ExtensionAPI) {
         frozen = live;
       }
       reminder = "";
+      pending = null;
     } else {
       reminder = ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText });
+      pending = reminder === "" ? null : { state: inputs.state, globalText: inputs.globalText };
     }
 
     let notice = "";
@@ -218,18 +229,45 @@ export default function (pi: ExtensionAPI) {
    * One provider request: the change block rides at the end as a context
    * message, which Pi sends as a user message and keeps out of the transcript.
    * Nothing is stored twice, and the block is never appended twice.
+   *
+   * It is `context_with_system`, not `context`: a `context` handler that changes
+   * the conversation makes Pi replay the current prompt sections and tool
+   * declarations into one leading system message, so the head moves to index 0
+   * and every cached byte behind it is rewritten. On a session that opened with
+   * a `!` execution — a user message before the first system message — that is
+   * a full prompt-cache miss and, on OpenAI Responses, the loss of all replayed
+   * reasoning items (issue #2). This hook's list is sent as returned, so only
+   * the tail grows.
+   *
+   * The block goes out once: Pi re-renders the delta from the frozen head on
+   * every request, so the baseline advances past what this request carried.
+   * A change is then announced when it happens instead of standing in every
+   * later request until the session ends.
    */
-  pi.on("context", async (event) => {
+  pi.on("context_with_system", async (event) => {
     if (!config.autoInject) return;
     const block = [nestedBlock(), reminder].filter((part) => part.trim().length > 0).join("\n\n");
     if (!block) return;
-    event.messages.push({
-      role: "custom",
-      customType: "remember-change",
-      content: block,
-      display: false,
-      timestamp: Date.now(),
-    } as never);
+    // The block is returned, not pushed: this hook's documented result is the
+    // transcript to send, and a host may hand in a copy. Pushing would work only
+    // while Pi passes that list by reference, and a copy would swallow the block
+    // *after* the baseline below had already moved past it.
+    const messages = [
+      ...event.messages,
+      {
+        role: "custom",
+        customType: "remember-change",
+        content: block,
+        display: false,
+        timestamp: Date.now(),
+      } as never,
+    ];
+    if (pending !== null) {
+      ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
+      pending = null;
+      reminder = "";
+    }
+    return { messages };
   });
 
   for (const spec of toolSpecs({ config })) {

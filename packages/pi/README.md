@@ -16,8 +16,9 @@ npm package name. The unscoped `pi-remember` package is unrelated.
 pi install npm:@seangle/pi-remember
 ```
 
-Restart Pi or run `/reload`. Requires Node.js **>=22.15** and Pi host APIs tested
-with **`@earendil-works/pi-coding-agent@1.4.0`**. Published code is compiled ESM
+Restart Pi or run `/reload`. Requires Node.js **>=22.15** and
+`@earendil-works/pi-coding-agent` **>=0.87.0** (the first release with
+`context_with_system`; tested with **1.4.0**). Published code is compiled ESM
 JavaScript; users do not need a build step. Host SDK packages are peer dependencies
 provided by Pi, not bundled copies.
 
@@ -57,6 +58,16 @@ with their IDs, removed lines, new note descriptions, nested-bank counts — and
 the section never moves. A new session, a compaction, or a different workspace
 takes a fresh baseline. More than 12 changes at once render as a single line
 asking for a read of the store.
+
+The block goes out once. It is appended from Pi's `context_with_system` hook,
+which sends the transcript it is given, so the prompt head keeps its bytes; the
+`context` hook would make Pi replay the prompt and tool declarations into a new
+leading system message, moving the head ahead of an earlier `!` execution and
+invalidating the cached prefix of the whole conversation. Once the block is in a
+request the baseline advances past it, so a change is announced when it happens
+rather than standing in every later request. Set `REMEMBER_AUTO_INJECT=0` to turn
+injection off and leave the tools alone: that drops the snapshot section and the
+change reminder, while every `memory_*` tool keeps working.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
 are listed under `## Nested workspace memory` with their path, fact count, and
