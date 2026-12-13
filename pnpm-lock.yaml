@@ -46,7 +46,7 @@ importers:
   packages/pi:
     dependencies:
       '@seangle/remember-core':
-        specifier: ^0.3.0
+        specifier: ^0.3.2
         version: link:../core
       '@seangle/remember-migrators':
         specifier: ^0.2.1
