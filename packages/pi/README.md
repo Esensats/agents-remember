@@ -16,8 +16,9 @@ npm package name. The unscoped `pi-remember` package is unrelated.
 pi install npm:@seangle/pi-remember
 ```
 
-Restart Pi or run `/reload`. Requires Node.js **>=22.15** and Pi host APIs tested
-with **`@earendil-works/pi-coding-agent@1.4.0`**. Published code is compiled ESM
+Restart Pi or run `/reload`. Requires Node.js **>=22.15** and
+`@earendil-works/pi-coding-agent` **>=0.87.0** (the first release with
+`context_with_system`; tested with **1.4.0**). Published code is compiled ESM
 JavaScript; users do not need a build step. Host SDK packages are peer dependencies
 provided by Pi, not bundled copies.
 
@@ -65,9 +66,8 @@ leading system message, moving the head ahead of an earlier `!` execution and
 invalidating the cached prefix of the whole conversation. Once the block is in a
 request the baseline advances past it, so a change is announced when it happens
 rather than standing in every later request. Set `REMEMBER_AUTO_INJECT=0` to turn
-injection off and keep the tools: the reminder never changes the answer, but it
-does cost input tokens and, on providers that drop reasoning after an edited
-earlier message, can cost more than that.
+injection off and leave the tools alone: that drops the snapshot section and the
+change reminder, while every `memory_*` tool keeps working.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
 are listed under `## Nested workspace memory` with their path, fact count, and

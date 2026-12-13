@@ -179,8 +179,9 @@ the whole conversation. So each session freezes its first snapshot:
   note when the global scope moved — appended at the end of the request;
 - the block is sent once. After a host appends it, the baseline advances past
   what it carried (`SnapshotLedger.advance`), so the next request names only
-  newer changes instead of repeating a standing instruction; a report a host
-  could not deliver is simply rendered again;
+  newer changes instead of repeating a standing instruction; `Pi` and `OpenCode`
+  advance the baseline, `DSH` de-dupes the block by digest instead, and a report
+  a host could not deliver is simply rendered again;
 - the append never touches the head. `Pi` adds it from `context_with_system`,
   whose list is sent as returned; the `context` hook instead makes Pi replay the
   prompt and tool declarations into one leading system message, which moves the

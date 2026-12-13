@@ -248,18 +248,26 @@ export default function (pi: ExtensionAPI) {
     if (!config.autoInject) return;
     const block = [nestedBlock(), reminder].filter((part) => part.trim().length > 0).join("\n\n");
     if (!block) return;
-    event.messages.push({
-      role: "custom",
-      customType: "remember-change",
-      content: block,
-      display: false,
-      timestamp: Date.now(),
-    } as never);
+    // The block is returned, not pushed: this hook's documented result is the
+    // transcript to send, and a host may hand in a copy. Pushing would work only
+    // while Pi passes that list by reference, and a copy would swallow the block
+    // *after* the baseline below had already moved past it.
+    const messages = [
+      ...event.messages,
+      {
+        role: "custom",
+        customType: "remember-change",
+        content: block,
+        display: false,
+        timestamp: Date.now(),
+      } as never,
+    ];
     if (pending !== null) {
       ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
       pending = null;
       reminder = "";
     }
+    return { messages };
   });
 
   for (const spec of toolSpecs({ config })) {

@@ -499,6 +499,19 @@ describe("prompt injection", () => {
 
     // Delivered once: the next request is the transcript and nothing else.
     assert.deepEqual(await f.messages(), f.transcript);
+
+    // The handler returns the transcript it wants sent and leaves the one Pi
+    // handed it alone. A host that copies the list per handler would otherwise
+    // drop the block while the baseline above had already moved past it.
+    await f.call("memory_write", { content: "A returned change." });
+    const handed = structuredClone(f.transcript);
+    const returned = await f.events.get("context_with_system")!(
+      { type: "context_with_system", messages: handed }, f.ctx,
+    ) as { messages: { role: string; content: unknown }[] };
+    assert.deepEqual(handed, f.transcript, "the host's own list is not mutated");
+    assert.equal(returned.messages.length, f.transcript.length + 1);
+    assert.equal(returned.messages.at(-1)!.role, "custom");
+    assert.match(String(returned.messages.at(-1)!.content), /A returned change\./);
   });
 
   test("the frozen section never grows, and every change reaches the tail", async (t) => {

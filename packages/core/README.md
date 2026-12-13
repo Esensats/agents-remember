@@ -41,8 +41,12 @@ scopes.
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later
 change: the system prompt stays byte-identical and the provider's prefix cache
-survives writes. `captureState()` and `stateFromCatalogue()` build the diffable
-state from a catalogue that is already read.
+survives writes. Rendering never moves the baseline, so once a host has appended
+a block it calls `advance(session, state, { globalText })` with the state that
+block was rendered from: the next `delta()` then names only newer changes, and a
+block the host could not deliver is rendered again. Only `freeze()` and
+`advance()` move a baseline. `captureState()` and `stateFromCatalogue()` build
+the diffable state from a catalogue that is already read.
 
 Mutations are not protected by a general cross-process writer lock. Avoid
 concurrent writers to the same store. Memory is agent-writable data, not trusted

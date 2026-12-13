@@ -27,6 +27,12 @@
 - `SnapshotLedger.advance(session, state, options)`: move a session's baseline to
   a state the host has already appended, keeping the frozen snapshot text.
 
+### Changed
+
+- Requires `@earendil-works/pi-coding-agent@>=0.87.0`, the first release with
+  `context_with_system`. An older host accepts a handler for an event it never
+  fires, so the registration alone is not enough to notice.
+
 ## 0.5.0
 
 ### Changed
