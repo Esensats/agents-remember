@@ -86,6 +86,33 @@ test("duplicate memo IDs keep the first note and report the rest", async () => {
   assert.ok(report.skipped.some((item) => /duplicate memo ID/.test(item.reason)));
 });
 
+test("duplicate fact IDs and fact/note ID collisions keep the first fact and report", async () => {
+  const { source, target } = await fixture();
+  await writeFile(join(source, "MEMORY.md"), [
+    "<!-- 2026-10-18T16:10:33Z [a1b2c3d4] -->",
+    "First fact.",
+    "",
+    "<!-- 2026-10-19T16:10:33Z [a1b2c3d4] -->",
+    "Second fact with the same ID.",
+    "",
+    "<!-- 2026-10-20T16:10:33Z [d4e5f6a7] -->",
+    "Third fact.",
+    "",
+  ].join("\n"));
+  await writeFile(join(source, "notes", "collision.md"), NOTE("Colliding note", "d4e5f6a7"));
+
+  const report = await migrate({ source, target });
+  assert.equal(report.facts, 2);
+  assert.equal(report.notes, 1);
+  assert.ok(report.skipped.some((item) => /duplicate memo ID a1b2c3d4/.test(item.reason)));
+  assert.ok(report.skipped.some((item) => /duplicate memo ID d4e5f6a7/.test(item.reason)));
+  const memory = await readFile(join(target, "MEMORY.md"), "utf8");
+  assert.match(memory, /First fact/);
+  assert.doesNotMatch(memory, /Second fact with the same ID/);
+  assert.equal((memory.match(/a1b2c3d4/g) ?? []).length, 1);
+  await assert.rejects(readFile(join(target, "notes", "collision.md"), "utf8"));
+});
+
 test("in-place migration writes only the marker and keeps history directories", async () => {
   const { source } = await fixture();
   const report = await migrate({ source, target: source });

@@ -146,8 +146,6 @@ for (const alias of ["notes", "nested", "file"] as const) {
         await rename(note.notePath!, notePath);
         rel = `notes/nested/${basename(notePath)}`;
       }
-      // Keep an indexed reference so readMemo would otherwise follow the alias.
-      await appendEntry(store, note.indexLine.replace(note.noteRel!, rel));
       const updated = await updateMemo(store, note.id!, "Updated private body");
       assert.equal(updated.status, "updated");
       if (updated.status !== "updated") return;

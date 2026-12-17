@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { parseNote } from "../src/notes.ts";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
@@ -120,6 +120,21 @@ test("append/read/forget/restore lifecycle in tmpdir", async () => {
   }
 });
 
+test("appendEntry rejects metadata comments and note references without creating a store", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-remember-nonfact-"));
+  const stores = resolveStores(dir, join(dir, "global-mem"), ".pi");
+  try {
+    await assert.rejects(appendEntry(stores.local, "<!-- hidden -->"), /metadata comment/);
+    await assert.rejects(appendEntry(stores.local, "#note [[notes/ghost.md]] phantom"), /note reference/);
+    assert.equal((await statMemory(stores.local)).exists, false);
+    const fact = await appendEntry(stores.local, "Readable fact");
+    assert.ok(fact.id);
+    assert.match(await readMemoryText(stores.local), /Readable fact/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("appendEntry collapses whitespace to one line", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-remember-ws-"));
   const stores = resolveStores(dir, join(dir, "global-mem"), ".pi");
@@ -137,6 +152,21 @@ test("slugifyTitle normalizes and caps", () => {
   assert.equal(slugifyTitle("Pi.dev model catalog: symptoms + fixes!"), "pi-dev-model-catalog-symptoms-fixes");
   assert.equal(slugifyTitle("  "), "note");
   assert.ok(slugifyTitle("x".repeat(200)).length <= 48);
+  assert.equal(slugifyTitle("a".repeat(47) + "𝔘" + " rest"), "a".repeat(47) + "𝔘");
+});
+
+test("writeNote returns a well-formed slug path for an astral title", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-remember-astral-"));
+  const stores = resolveStores(dir, join(dir, "global-mem"), ".pi");
+  try {
+    const written = await writeNote(stores.local, "a".repeat(47) + "𝔘" + " rest", "body");
+    assert.ok(written.noteRel?.isWellFormed());
+    const files = await readdir(stores.local.notesDir);
+    assert.equal(files.length, 1);
+    assert.equal(written.noteRel, `notes/${files[0]}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("writeNote creates one standalone note and returns duplicates without writing", async () => {

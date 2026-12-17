@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { isNoteTimestamp, minuteStamp, parseNote, serializeNote } from "../src/notes.ts";
 import { searchStores } from "../src/search.ts";
 import {
-  entryId, forgetEntries, parseEntries, parseMemoId, readCatalogue, readMemo, readNotes,
+  appendEntry, entryId, forgetEntries, parseEntries, parseMemoId, readCatalogue, readMemo, readNotes,
   resolveStores, restoreEntry, updateMemo, writeNote,
 } from "../src/store.ts";
 
@@ -201,6 +201,30 @@ test("frontmatter: readNotes derives metadata only, recursively and without foll
   assert.equal(await readCatalogue(global), "");
   await absent(local.memoryFile);
   await absent(global.memoryFile);
+});
+
+test("frontmatter: one malformed note does not hide facts, search or writes", async t => {
+  const { stores, local } = await fixture(t);
+  const fact = await appendEntry(local, "Valid fact one");
+  const good = { description: "Good note", id: parseMemoId("abcdef02")!,
+    created: "2024-01-01T00:00:00Z", modified: "2024-01-01T00:00:00Z" };
+  await put(join(local.notesDir, "good.md"), serializeNote(good, "Good body"));
+  await put(join(local.notesDir, "broken.md"), "---\ndescription: broken note\n---\nbody\n");
+
+  const records = await readNotes(local);
+  assert.deepEqual(records.map((record) => record.rel), ["notes/good.md"]);
+  const catalogue = await readCatalogue(local);
+  assert.match(catalogue, /Valid fact one/);
+  assert.match(catalogue, /Good note/);
+  assert.doesNotMatch(catalogue, /broken note/);
+
+  const hits = await searchStores(stores, "Valid", ["local"]);
+  assert.ok(hits.some((hit) => hit.id === fact.id));
+  assert.ok(hits.every((hit) => hit.file !== "notes/broken.md"));
+
+  const second = await appendEntry(local, "New fact after broken note");
+  assert.ok(second.id);
+  assert.equal(parseEntries(await readCatalogue(local)).filter((entry) => entry.line.includes("fact")).length >= 2, true);
 });
 
 test("frontmatter: raw legacy readMemo is observational and a new writer leaves the old index unchanged", async t => {
