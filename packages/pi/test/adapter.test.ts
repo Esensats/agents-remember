@@ -436,6 +436,15 @@ describe("memory lifecycle", () => {
   });
 });
 
+describe("no-op calls", () => {
+  test("an empty write and a no-match forget do not create the project store", async (t) => {
+    const f = await fixture(t);
+    assert.match(success(await f.call("memory_write", { content: "" })), /nothing saved/);
+    assert.match(success(await f.call("memory_forget", { text: "no-such-entry" })), /No entries matching/);
+    assert.equal(existsSync(memoryDir(f.cwd)), false, "no-op must not create the store");
+  });
+});
+
 describe("prompt injection", () => {
   test("injects the snapshot as a section without a nested tag, stable between runs", async (t) => {
     const f = await fixture(t);

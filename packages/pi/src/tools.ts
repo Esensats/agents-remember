@@ -230,27 +230,51 @@ export function toolSpecs(ctx: ToolContext) {
       ? resolveWorkspaceStores(exec.cwd, ctx.config.globalDir, ctx.config.dirName, root)
       : { status: "resolved" as const, root: exec.cwd, stores: storesFor(exec.cwd, ctx.config) };
 
-  /** Validate after acquiring the queue, mark a new store, then run the mutation. */
+  /**
+   * Validate after acquiring the queue, check for a no-op before creating a
+   * store, mark a new store, then run the mutation.
+   */
   const mutate = async <T>(
     stores: Record<Scope, StorePaths>,
     scope: Scope,
     operation: () => Promise<T>,
     requireInit = true,
+    options: { noop?: () => Promise<T | undefined> | T | undefined } = {},
   ): Promise<{ status: "ok"; value: T } | { status: "error"; message: string }> => {
     return queue(stores[scope].memoryFile, async () => {
-      const error = requireInit
-        ? await prepareWriteTarget(stores, scope, { autoInit: ctx.config.autoInit })
-        : workspaceAccessError(stores, [scope], false);
-      if (error) return { status: "error" as const, message: error };
+      const store = stores[scope];
+      if (requireInit) {
+        const createsStore = scope === "local" && ctx.config.autoInit;
+        // Root and marker validation first; without autoInit a missing index
+        // stays an error. Nothing is created before the no-op check.
+        const accessError = workspaceAccessError(stores, [scope], !createsStore);
+        if (accessError) return { status: "error" as const, message: accessError };
+        try {
+          await assertCurrentStoreVersion(store);
+        } catch (cause) {
+          return { status: "error" as const, message: String(cause) };
+        }
+        if (options.noop) {
+          const value = await options.noop();
+          if (value !== undefined) return { status: "ok" as const, value };
+        }
+        if (createsStore) {
+          const error = await prepareWriteTarget(stores, scope, { autoInit: true });
+          if (error) return { status: "error" as const, message: error };
+        }
+      } else {
+        const error = workspaceAccessError(stores, [scope], false);
+        if (error) return { status: "error" as const, message: error };
+      }
       try {
         // Mark a brand-new store before the first write, otherwise the
         // post-write check sees content without a marker and refuses it.
-        await ensureStoreVersion(stores[scope], { create: true });
+        await ensureStoreVersion(store, { create: true });
       } catch (cause) {
         return { status: "error" as const, message: String(cause) };
       }
       const value = await operation();
-      await ensureStoreVersion(stores[scope]);
+      await ensureStoreVersion(store);
       return { status: "ok" as const, value };
     });
   };
@@ -328,7 +352,9 @@ export function toolSpecs(ctx: ToolContext) {
         const target = targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
-        const mutation = await mutate(target.stores, scope, () => appendEntry(store, args.content));
+        const mutation = await mutate(target.stores, scope, () => appendEntry(store, args.content), true, {
+          noop: () => (args.content.trim() ? undefined : { duplicate: false, line: "" }),
+        });
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.duplicate) {
@@ -496,7 +522,16 @@ export function toolSpecs(ctx: ToolContext) {
         const target = targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
-        const mutation = await mutate(target.stores, scope, () => forgetEntries(store, args.text, queue));
+        const mutation = await mutate(target.stores, scope, () => forgetEntries(store, args.text, queue), true, {
+          noop: async () => {
+            if (!args.text.trim()) return { removed: [], recoveryId: null };
+            const q = args.text.toLowerCase();
+            const entries = parseEntries(await readCatalogue(store));
+            const matches = entries.some((entry) =>
+              entry.line.toLowerCase().includes(q) || (entry.meta ?? "").toLowerCase().includes(q));
+            return matches ? undefined : { removed: [], recoveryId: null };
+          },
+        });
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.recoveryId === null) return { text: `No entries matching "${args.text}" in ${scope} memory.` };
