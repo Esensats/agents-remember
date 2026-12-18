@@ -1,10 +1,13 @@
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { EMPTY_DELTA, SnapshotLedger, captureState, diffStates, formatDelta } from "../src/delta.ts";
-import { appendEntry, resolveStores, updateMemo, writeNote, forgetEntries } from "../src/store.ts";
+import {
+  appendEntry, entryId, parseEntries, resolveStores, serializeEntries,
+  updateMemo, withPin, writeNote, forgetEntries, type StorePaths,
+} from "../src/store.ts";
 import { initializeMemory } from "../src/workspace.ts";
 
 async function store(t: TestContext) {
@@ -14,6 +17,24 @@ async function store(t: TestContext) {
   const init = await initializeMemory(paths);
   assert.equal(init.status, "initialized");
   return paths;
+}
+
+/** Set or clear the pin token on one fact, leaving its text and ID alone. */
+async function pinFact(paths: StorePaths, id: string, on: boolean): Promise<void> {
+  const entries = parseEntries(await readFile(paths.memoryFile, "utf8"));
+  const next = entries.map((entry) => entryId(entry) === id ? { ...entry, meta: withPin(entry.meta, on) } : entry);
+  await writeFile(paths.memoryFile, serializeEntries(next), "utf8");
+}
+
+/** Rewrite the metadata comment of one fact without changing its pin state. */
+async function annotateFact(paths: StorePaths, id: string, token: string): Promise<void> {
+  const entries = parseEntries(await readFile(paths.memoryFile, "utf8"));
+  const next = entries.map((entry) => {
+    if (entryId(entry) !== id) return entry;
+    const meta = entry.meta === undefined ? undefined : entry.meta.replace(/\s*-->$/, ` ${token} -->`);
+    return { ...entry, meta };
+  });
+  await writeFile(paths.memoryFile, serializeEntries(next), "utf8");
 }
 
 test("delta: an unchanged store has no delta", async (t) => {
@@ -176,4 +197,170 @@ test("ledger: sessions are independent and the oldest is dropped at the cap", as
   const current = await captureState(paths);
   assert.match(ledger.delta("b", current), /shared store hosts both sessions/);
   assert.match(ledger.delta("c", current), /shared store hosts both sessions/);
+});
+
+test("delta: pinning and unpinning a fact with unchanged text keeps its ID and names the direction", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "the deploy target is production");
+  const id = fact.id!;
+  const unpinned = await captureState(paths);
+
+  await pinFact(paths, id, true);
+  const toPinned = diffStates(unpinned, await captureState(paths));
+  assert.equal(toPinned.count, 1);
+  assert.equal(toPinned.changed.length, 0);
+  assert.equal(toPinned.pins?.length, 1);
+  assert.equal(toPinned.pins?.[0].pinned, true);
+  assert.equal(toPinned.pins?.[0].textChanged, false);
+  assert.equal(entryId(toPinned.pins![0].entry), id);
+  const pinnedText = formatDelta(toPinned, { maxChars: 900 });
+  assert.ok(pinnedText.includes(`~ [${id}] the deploy target is production (pinned)`), pinnedText);
+  assert.doesNotMatch(pinnedText, /unpinned/);
+  // The output is deterministic for the same delta.
+  assert.equal(formatDelta(toPinned, { maxChars: 900 }), pinnedText);
+
+  const pinned = await captureState(paths);
+  await pinFact(paths, id, false);
+  const toUnpinned = diffStates(pinned, await captureState(paths));
+  assert.equal(toUnpinned.count, 1);
+  assert.equal(toUnpinned.changed.length, 0);
+  assert.equal(entryId(toUnpinned.pins![0].entry), id);
+  const unpinnedText = formatDelta(toUnpinned, { maxChars: 900 });
+  assert.ok(unpinnedText.includes(`~ [${id}] the deploy target is production (unpinned)`), unpinnedText);
+  assert.doesNotMatch(unpinnedText, /\(pinned\)/);
+});
+
+test("delta: repeated pin or unpin and unrelated metadata-only changes produce no delta", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "the backup window starts at 02:00 UTC");
+  const id = fact.id!;
+
+  // Clearing a pin that is already absent, and annotations that keep the state.
+  const plain = await captureState(paths);
+  await pinFact(paths, id, false);
+  await annotateFact(paths, id, "reviewed");
+  const annotated = await captureState(paths);
+  assert.deepEqual(diffStates(plain, annotated), EMPTY_DELTA);
+  assert.equal(formatDelta(diffStates(plain, annotated), { maxChars: 900 }), "");
+
+  // Pinning twice is idempotent, and a pinned fact keeps a quiet metadata edit.
+  await pinFact(paths, id, true);
+  const pinned = await captureState(paths);
+  await pinFact(paths, id, true);
+  assert.deepEqual(diffStates(pinned, await captureState(paths)), EMPTY_DELTA);
+  await annotateFact(paths, id, "reviewed");
+  const annotatedPinned = await captureState(paths);
+  assert.deepEqual(diffStates(pinned, annotatedPinned), EMPTY_DELTA);
+  assert.equal(formatDelta(diffStates(pinned, annotatedPinned), { maxChars: 900 }), "");
+});
+
+test("delta: a text edit and a pin change in one step is exactly one change with new text and direction", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "old wording of the fact");
+  const id = fact.id!;
+  const before = await captureState(paths);
+
+  await pinFact(paths, id, true);
+  const updated = await updateMemo(paths, id, "new wording of the fact");
+  assert.equal(updated.status, "updated");
+  const after = await captureState(paths);
+  const delta = diffStates(before, after);
+  assert.equal(delta.count, 1);
+  assert.equal(delta.changed.length, 1);
+  assert.equal(delta.changed[0].line, "new wording of the fact");
+  assert.equal(entryId(delta.changed[0]), id);
+  assert.equal(delta.pins?.length, 1);
+  assert.equal(delta.pins?.[0].pinned, true);
+  assert.equal(delta.pins?.[0].textChanged, true);
+  const text = formatDelta(delta, { maxChars: 900 });
+  assert.ok(text.includes(`~ [${id}] new wording of the fact (pinned)`), text);
+  assert.equal(text.match(/^~ /gm)?.length, 1, "the change is listed once");
+  assert.doesNotMatch(text, /old wording/);
+
+  // Text change plus unpin in one diff is also one change.
+  await pinFact(paths, id, true);
+  const pinnedBefore = await captureState(paths);
+  await pinFact(paths, id, false);
+  const revised = await updateMemo(paths, id, "final wording of the fact");
+  assert.equal(revised.status, "updated");
+  const unpinDelta = diffStates(pinnedBefore, await captureState(paths));
+  assert.equal(unpinDelta.count, 1);
+  assert.equal(unpinDelta.changed.length, 1);
+  assert.equal(unpinDelta.pins?.[0].textChanged, true);
+  const unpinText = formatDelta(unpinDelta, { maxChars: 900 });
+  assert.ok(unpinText.includes(`~ [${id}] final wording of the fact (unpinned)`), unpinText);
+  assert.equal(unpinText.match(/^~ /gm)?.length, 1);
+});
+
+test("delta: ordinary text-only changes keep the line format without a pin suffix", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "a plain fact");
+  const id = fact.id!;
+  const before = await captureState(paths);
+  await updateMemo(paths, id, "a plain fact, edited");
+  const delta = diffStates(before, await captureState(paths));
+  assert.equal(delta.count, 1);
+  assert.equal(delta.pins?.length, 0);
+  const text = formatDelta(delta, { maxChars: 900 });
+  assert.ok(text.includes(`~ [${id}] a plain fact, edited\n`), text);
+  assert.doesNotMatch(text, /pinned/);
+});
+
+test("delta: a listing that cannot fit falls back to the read instruction, and a tiny budget yields no block", () => {
+  const longLine = "a very long fact line that leaves no room for the listing inside the reminder budget ".repeat(3).trim();
+  const facts = [{ meta: "<!-- 2026-11-01T00:00Z [00000001] -->", line: longLine }];
+  const delta = diffStates({ facts: [], notes: [], nested: [] }, { facts, notes: [], nested: [] });
+  assert.equal(delta.count, 1);
+
+  const fallback = formatDelta(delta, { maxChars: 300 });
+  assert.match(fallback, /^<system_reminder>/);
+  assert.match(fallback, /changed in 1 places/);
+  assert.match(fallback, /call memory_read/);
+  assert.ok(fallback.length <= 300, `${fallback.length} chars`);
+  assert.doesNotMatch(fallback, /a very long fact line/);
+
+  assert.equal(formatDelta(delta, { maxChars: 40 }), "");
+});
+
+test("ledger: a metadata-only pin change renders the same block until advance, which keeps the frozen head bytes", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "the release branch stays protected");
+  const id = fact.id!;
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = await captureState(paths);
+  ledger.freeze("session-pin", base, "frozen head bytes");
+  assert.equal(ledger.delta("session-pin", base), "");
+
+  await pinFact(paths, id, true);
+  const current = await captureState(paths);
+  const first = ledger.delta("session-pin", current);
+  assert.ok(first.includes(`~ [${id}] the release branch stays protected (pinned)`), first);
+  assert.equal(ledger.delta("session-pin", current), first, "repeated renders are byte-identical");
+
+  ledger.advance("session-pin", current);
+  assert.equal(ledger.delta("session-pin", current), "", "a delivered pin change is not repeated");
+  assert.equal(ledger.text("session-pin"), "frozen head bytes", "the frozen snapshot text stays byte-identical");
+
+  await pinFact(paths, id, false);
+  const later = ledger.delta("session-pin", await captureState(paths));
+  assert.ok(later.includes(`~ [${id}] the release branch stays protected (unpinned)`), later);
+  assert.equal(ledger.text("session-pin"), "frozen head bytes");
+});
+
+test("ledger: an ordinary text change renders the same block until advance, which keeps the frozen head bytes", async (t) => {
+  const paths = await store(t);
+  const fact = await appendEntry(paths, "the first fact");
+  const id = fact.id!;
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  ledger.freeze("session-text", await captureState(paths), "frozen head bytes");
+
+  await updateMemo(paths, id, "the first fact, revised");
+  const current = await captureState(paths);
+  const first = ledger.delta("session-text", current);
+  assert.ok(first.includes(`~ [${id}] the first fact, revised`), first);
+  assert.equal(ledger.delta("session-text", current), first, "repeated renders are byte-identical");
+
+  ledger.advance("session-text", current);
+  assert.equal(ledger.delta("session-text", current), "", "a delivered text change is not repeated");
+  assert.equal(ledger.text("session-text"), "frozen head bytes", "the frozen snapshot text stays byte-identical");
 });
