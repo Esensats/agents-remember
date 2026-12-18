@@ -73,6 +73,25 @@ test("discover: skip list, dot directories, and a custom skip name", async (t) =
   assert.deepEqual(found.stores, []);
 });
 
+test("discover: a child bank without a current version marker is not advertised", async (t) => {
+  const at = await root(t);
+  const unmarked = join(at, "unmarked", ".agents", "memory");
+  await mkdir(unmarked, { recursive: true });
+  await writeFile(join(unmarked, "MEMORY.md"), "<!-- 2026-10-18T16:10:33Z [aaaa1111] -->\nLegacy fact.\n");
+  const future = join(at, "future", ".agents", "memory");
+  await mkdir(future, { recursive: true });
+  await writeFile(join(future, "MEMORY.md"), "<!-- 2026-10-18T16:10:33Z [bbbb2222] -->\nFuture fact.\n");
+  await writeFile(join(future, "remember.json"), '{"version":2}\n');
+  const malformed = join(at, "malformed", ".agents", "memory");
+  await mkdir(malformed, { recursive: true });
+  await writeFile(join(malformed, "MEMORY.md"), "<!-- 2026-10-18T16:10:33Z [cccc3333] -->\nMalformed marker fact.\n");
+  await writeFile(join(malformed, "remember.json"), "not json\n");
+  await bank(join(at, "valid"), ["Valid fact."]);
+
+  const found = await scan(at);
+  assert.deepEqual(found.stores.map((store) => store.rel), ["valid"]);
+});
+
 test("discover: a directory with content but no MEMORY.md is not a bank", async (t) => {
   const at = await root(t);
   await mkdir(join(at, "marked", ".agents", "memory"), { recursive: true });

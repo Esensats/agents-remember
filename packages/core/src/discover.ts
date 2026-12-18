@@ -1,6 +1,7 @@
 import { opendir, open, readdir, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { parseEntries } from "./store.ts";
+import { CURRENT_VERSION, VERSION_FILE } from "./migration.ts";
 import { NESTED_SECTION_HEADER } from "./text.ts";
 
 /**
@@ -114,7 +115,25 @@ async function countNotes(notesDir: string): Promise<number> {
 }
 
 async function summarise(child: string, rel: string, dirName: string, maxMemoryBytes: number): Promise<NestedStore | null> {
-  const memoryFile = join(child, dirName, "memory", "MEMORY.md");
+  const storeDir = join(child, dirName, "memory");
+  const markerFile = join(storeDir, VERSION_FILE);
+  let markerInfo;
+  try {
+    markerInfo = await stat(markerFile);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+  if (!markerInfo.isFile()) return null;
+  let marker: unknown;
+  try {
+    marker = JSON.parse(await readCapped(markerFile, markerInfo.size, 1024));
+  } catch {
+    return null;
+  }
+  if (typeof marker !== "object" || marker === null ||
+      (marker as { version?: unknown }).version !== CURRENT_VERSION) return null;
+  const memoryFile = join(storeDir, "MEMORY.md");
   let info;
   try {
     info = await stat(memoryFile);
@@ -129,7 +148,7 @@ async function summarise(child: string, rel: string, dirName: string, maxMemoryB
     rel,
     memoryFile,
     facts: parseEntries(text).length,
-    notes: await countNotes(join(child, dirName, "memory", "notes")),
+    notes: await countNotes(join(storeDir, "notes")),
     bytes: info.size,
   };
 }

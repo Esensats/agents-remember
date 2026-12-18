@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   CliError, createContext, globalCandidates, loadBodies, loadListing, readItem, readRecovery,
@@ -90,6 +90,51 @@ test("a store with content but no marker is reported, not listed", async () => {
   assert.ok(listing.warnings.some((warning) => /migration/.test(warning)));
   const summary = await summarize(ctx, false);
   assert.equal(summary.local.needsMigration, true);
+});
+
+test("show, search and recovery refuse unmarked and future stores; ls lists neither", async () => {
+  const unmarkedFixture = await makeFixture();
+  await rm(join(unmarkedFixture.local, "remember.json"));
+  const unmarked = createContext(unmarkedFixture.root, { dirName: ".agents" }, unmarkedFixture.env, unmarkedFixture.home);
+  await assert.rejects(() => readItem(unmarked, "4f4cadfe", "local"), (error: unknown) => {
+    assert.ok(error instanceof CliError);
+    assert.equal(error.exitCode, 1);
+    assert.match(error.message, /migrat/);
+    return true;
+  });
+  await assert.rejects(() => runSearch(unmarked, "proxy", "local", 10), /migrat/);
+  await assert.rejects(() => readRecovery(unmarked, "local"), /migrat/);
+  const unmarkedListing = await loadListing(unmarked, "local");
+  assert.equal(unmarkedListing.facts.length, 0);
+  assert.ok(unmarkedListing.warnings.some((warning) => /migrat/.test(warning)));
+
+  const futureFixture = await makeFixture();
+  await writeFile(join(futureFixture.local, "remember.json"), '{"version":2}\n');
+  const future = createContext(futureFixture.root, { dirName: ".agents" }, futureFixture.env, futureFixture.home);
+  await assert.rejects(() => readItem(future, "4f4cadfe", "local"), /version 2/);
+  await assert.rejects(() => runSearch(future, "Future", "local", 10), /version 2/);
+  await assert.rejects(() => readRecovery(future, "local"), /version 2/);
+  const futureListing = await loadListing(future, "local");
+  assert.equal(futureListing.facts.length, 0);
+  assert.ok(futureListing.warnings.some((warning) => /version 2/.test(warning)));
+});
+
+test("recovery warns when several global stores exist instead of silently searching local only", async () => {
+  const fixture = await makeFixture();
+  const shared = join(fixture.home, ".agents", "memory");
+  await writeStore(shared, {
+    index: "<!-- 2026-10-19T01:16:00.343Z [60e142d9] -->\nShared global fact.\n",
+    notes: [],
+  });
+  await writeFile(join(shared, "recovery", "abcdef12.json"), JSON.stringify({
+    id: "abcdef12", scope: "global", timestamp: "2026-10-26T10:20Z", kind: "forget",
+    entries: [{ line: "A global old fact" }], notes: [],
+  }));
+  await rm(join(fixture.local, "recovery"), { recursive: true, force: true });
+  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const result = await readRecovery(ctx, "both");
+  assert.equal(result.records.length, 0);
+  assert.ok(result.warnings.some((warning) => /several global stores/.test(warning)));
 });
 
 test("show resolves ids, note paths and reports misses with exit 1", async () => {

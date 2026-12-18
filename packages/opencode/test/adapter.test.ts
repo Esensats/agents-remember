@@ -384,6 +384,7 @@ describe("injection", () => {
   test("nested banks are listed in the snapshot, not merged into it", async () => {
     const root = await workspace();
     await mkdir(join(root, "repos", "petri", ".agents", "memory"), { recursive: true });
+    await writeFile(join(root, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
     await writeFile(join(root, "repos", "petri", ".agents", "memory", "MEMORY.md"), "child fact\n");
     const host = fakeHost(root);
     await adapter.setup(host.ctx);

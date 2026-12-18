@@ -3,7 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import {
-  assertCurrentStoreVersion, buildSnapshot, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
+  assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
   parseNote, readCatalogue, readMemo, readMemoryText, readNotes, readStoreVersion, resolveNotePath,
   resolveStores, searchStores, statMemory, storeHasContent,
   type MemoryEntry, type NestedScan, type NoteMetadata, type Scope, type SearchHit, type StorePaths,
@@ -205,6 +205,17 @@ export function scopeLabel(ctx: Context, scope: Scope): string {
   return scope === "local" ? "local" : ctx.globalLabel ?? "global";
 }
 
+/** Refuse to render an unmarked or unsupported store from any CLI command. */
+async function assertScopesCurrent(ctx: Context, scopes: Scope[]): Promise<void> {
+  for (const scope of scopes) {
+    try {
+      await assertCurrentStoreVersion(ctx.stores[scope]);
+    } catch (error) {
+      throw new CliError(`${scopeLabel(ctx, scope)}: ${errorMessage(error)}`, 1);
+    }
+  }
+}
+
 /** Duplicate of the budgets rule so summaries match what an agent would inject. */
 export interface SnapshotInfo {
   globalLabel: string;
@@ -301,6 +312,9 @@ export async function describeStore(label: string, paths: StorePaths): Promise<S
       statMemory(paths),
       storeHasContent(paths),
     ]);
+    if (version !== null && version !== CURRENT_VERSION) {
+      throw new Error(`Unsupported store version ${version} at ${JSON.stringify(paths.dir)}.`);
+    }
     return {
       label, scope: paths.scope, dir: paths.dir, exists: stat.exists,
       version, needsMigration: version === null && hasContent,
@@ -424,7 +438,7 @@ export async function loadListing(ctx: Context, filter: ScopeFilter): Promise<Li
     const info = await describeStore(label, paths);
     stores.push(info);
     warnings.push(...storeWarning(info));
-    if (info.needsMigration) continue; // Never present unversioned content as current.
+    if (info.needsMigration || info.error) continue; // Never present unversioned or unsupported content as current.
     try {
       const entries = parseEntries(await readMemoryText(paths));
       const records = await readNotes(paths);
@@ -488,6 +502,7 @@ function requireFound<T extends { status: string }>(result: T, fallback: string)
 
 export async function readItem(ctx: Context, input: string, filter: ScopeFilter): Promise<ShowResult> {
   const scopes = scopesFor(ctx, filter);
+  await assertScopesCurrent(ctx, scopes);
   const id = parseMemoId(input);
   if (id) {
     const found = requireFound(await readMemo(ctx.stores, input, scopes), `Memo not found: ${input}.`);
@@ -532,6 +547,7 @@ export interface SearchResult {
 
 export async function runSearch(ctx: Context, query: string, filter: ScopeFilter, limit: number): Promise<SearchResult> {
   const scopes = scopesFor(ctx, filter);
+  await assertScopesCurrent(ctx, scopes);
   const hits = await searchStores(ctx.stores, query, scopes, limit);
   return { query, scopes, hits };
 }
@@ -559,8 +575,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
 /** Read-only inventory of recovery records; the schema is core's public format. */
 export async function readRecovery(ctx: Context, filter: ScopeFilter): Promise<RecoveryResult> {
   const scopes = scopesFor(ctx, filter);
+  await assertScopesCurrent(ctx, scopes);
   const records: RecoveryView[] = [];
   const warnings: string[] = [];
+  if (ctx.ambiguousGlobal && filter !== "local") {
+    warnings.push("several global stores found; showing local memory only (use --global-dir)");
+  }
   for (const scope of scopes) {
     const store = ctx.stores[scope];
     if (!existsSync(store.recoveryDir)) continue;

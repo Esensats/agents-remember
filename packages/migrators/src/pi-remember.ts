@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  entryId,
   parseEntries,
   parseNote,
   serializeEntries,
@@ -112,10 +113,21 @@ export const piRememberV1: MemoryMigrator = {
     if (references.length > 0) {
       warnings.push(`Dropped ${references.length} legacy note reference line(s) from MEMORY.md; the catalogue is derived from notes.`);
     }
-    const currentFacts = facts.filter((entry) => !NOTE_REFERENCE.test(entry.line));
-
     const notes: PlannedNote[] = [];
     const ids = new Set<string>();
+    const currentFacts: MemoryEntry[] = [];
+    for (const entry of facts) {
+      if (NOTE_REFERENCE.test(entry.line)) continue;
+      const id = entryId(entry);
+      if (id) {
+        if (ids.has(id)) {
+          skipped.push({ rel: "MEMORY.md", reason: `duplicate memo ID ${id}` });
+          continue;
+        }
+        ids.add(id);
+      }
+      currentFacts.push(entry);
+    }
     for (const note of await listNotes(sourcePath)) {
       let parsed;
       try {

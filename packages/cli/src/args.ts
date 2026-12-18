@@ -52,6 +52,10 @@ function isScope(value: string): value is ScopeFilter {
   return value === "global" || value === "local" || value === "both";
 }
 
+function validDirName(value: string): boolean {
+  return value !== "." && value !== ".." && /^[A-Za-z0-9._-]+$/.test(value);
+}
+
 function value(argv: string[], index: number, flag: string): { value: string; next: number } {
   const arg = argv[index];
   const inline = arg.indexOf("=");
@@ -75,6 +79,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   let root: string | undefined;
   let globalDir: string | undefined;
   let dirName = env.REMEMBER_DIR_NAME?.trim() || ".agents";
+  if (!validDirName(dirName)) throw new UsageError("--dir-name must be a single path segment.");
   let json = false;
   let color = true;
   let limit = 20;
@@ -134,7 +139,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     }
     if (arg === "--dir-name" || arg.startsWith("--dir-name=")) {
       const parsed = value(argv, index, "--dir-name");
-      if (!/^[A-Za-z0-9._-]+$/.test(parsed.value)) throw new UsageError("--dir-name must be a single path segment.");
+      if (!validDirName(parsed.value)) throw new UsageError("--dir-name must be a single path segment.");
       dirName = parsed.value;
       index = parsed.next;
       continue;

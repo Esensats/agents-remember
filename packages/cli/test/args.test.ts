@@ -53,4 +53,7 @@ test("rejects bad input", () => {
   assert.throws(() => parseArgs(["show"]), UsageError);
   assert.throws(() => parseArgs(["search"]), UsageError);
   assert.throws(() => parseArgs(["--dir-name", "a/b"]), UsageError);
+  assert.throws(() => parseArgs(["--dir-name", ".."]), UsageError);
+  assert.throws(() => parseArgs(["--dir-name", "."]), UsageError);
+  assert.throws(() => parseArgs([], { REMEMBER_DIR_NAME: ".." }), UsageError);
 });

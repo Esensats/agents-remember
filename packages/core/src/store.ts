@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
-import { minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
+import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
 export type { NoteMetadata } from "./notes.ts";
 
 export type Scope = "global" | "local";
@@ -261,7 +261,14 @@ export async function readNotes(store: StorePaths): Promise<NoteRecord[]> {
         const rel = relative(store.dir, path).split(sep).join("/");
         const resolved = resolveNotePath(stores, rel, [store.scope]);
         if (resolved.status === "error" || !resolved.absPath.startsWith(realpathSync(store.notesDir) + sep)) continue;
-        const metadata = await readNoteHeader(resolved.absPath);
+        let metadata;
+        try {
+          metadata = await readNoteHeader(resolved.absPath);
+        } catch (error) {
+          // One malformed note must not hide valid facts or block unrelated writes.
+          if (error instanceof InvalidNoteError) continue;
+          throw error;
+        }
         if (metadata) notes.push({ entry: noteEntry(rel, metadata), rel, path: resolved.absPath, metadata });
       }
     }
@@ -308,16 +315,22 @@ export interface AppendResult {
   id?: MemoId;
 }
 
-/** Append a fact line with a metadata comment. Refuses duplicates. */
+/** Append a fact line with a metadata comment. Refuses duplicates and non-fact forms. */
 export async function appendEntry(store: StorePaths, content: string): Promise<AppendResult> {
+  const line = content.replace(/\s+/g, " ").trim();
+  if (line.length === 0) return { duplicate: false, line: "" };
+  if (noteReference({ line })) {
+    throw new Error("A fact cannot be a note reference; write a note with memory_store instead.");
+  }
+  if (line.startsWith("<!--") && line.endsWith("-->")) {
+    throw new Error("A fact cannot be a metadata comment.");
+  }
   await mkdir(store.dir, { recursive: true });
   const existing = parseEntries(await readCatalogue(store));
   const dups = findDuplicates(existing, content);
   if (dups.length > 0) {
     return { duplicate: true, line: "", existing: dups };
   }
-  const line = content.replace(/\s+/g, " ").trim();
-  if (line.length === 0) return { duplicate: false, line: "" };
   const stamp = minuteStamp();
   const id = parseMemoId(randomUUID().slice(0, 8))!;
   const meta = `<!-- ${stamp} [${id}] -->`;
@@ -603,11 +616,13 @@ export async function statMemory(store: StorePaths): Promise<MemoryStat> {
 // ---------------------------------------------------------------------------
 
 export function slugifyTitle(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-");
   return (
-    title
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, "-")
+    Array.from(slug)
       .slice(0, 48)
+      .join("")
       .replace(/^-+|-+$/g, "") || "note"
   );
 }
