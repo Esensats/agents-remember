@@ -445,6 +445,21 @@ describe("no-op calls", () => {
   });
 });
 
+describe("forget note metadata", () => {
+  test("forget matches a referenced note's metadata, not only the catalogue index", async (t) => {
+    const f = await fixture(t);
+    success(await f.call("memory_init", {}));
+    const dir = memoryDir(f.cwd);
+    await mkdir(join(dir, "notes"), { recursive: true });
+    await writeFile(memoryFile(f.cwd), "<!-- 2026-10-20T10:00Z [aaaaaaaa] -->\n#note [[notes/x.md]] Old title\n");
+    await writeFile(join(dir, "notes/x.md"), validNoteFrontmatter("New title", "bbbbbbbb") + "Body.\n");
+
+    const forgot = await f.call("memory_forget", { text: "New title" });
+    assert.match(success(forgot), /Removed 1/);
+    assert.equal(existsSync(join(dir, "notes/x.md")), false);
+  });
+});
+
 describe("prompt injection", () => {
   test("injects the snapshot as a section without a nested tag, stable between runs", async (t) => {
     const f = await fixture(t);

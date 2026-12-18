@@ -551,9 +551,11 @@ export function toolSpecs(ctx: ToolContext) {
           noop: async () => {
             if (!args.text.trim()) return { removed: [], recoveryId: null };
             const q = args.text.toLowerCase();
-            const entries = parseEntries(await readCatalogue(store));
-            const matches = entries.some((entry) =>
-              entry.line.toLowerCase().includes(q) || (entry.meta ?? "").toLowerCase().includes(q));
+            const catalogue = await readCatalogueWithEntries(store);
+            const matches = catalogue.facts.some((entry) =>
+              entry.line.toLowerCase().includes(q) || (entry.meta ?? "").toLowerCase().includes(q)) ||
+              catalogue.notes.some((note) =>
+                note.entry.line.toLowerCase().includes(q) || (note.entry.meta ?? "").toLowerCase().includes(q));
             return matches ? undefined : { removed: [], recoveryId: null };
           },
         });

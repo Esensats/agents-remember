@@ -135,6 +135,32 @@ describe("DSH no-op calls", () => {
   });
 });
 
+describe("DSH forget note metadata", () => {
+  test("forget matches a referenced note's metadata, not only the catalogue index", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    assert.match((await h.call("memory_init", {})).text, /Initialized/);
+    const dir = memoryDir(cwd);
+    await mkdir(join(dir, "notes"), { recursive: true });
+    await writeFile(memoryFile(cwd), "<!-- 2026-10-20T10:00Z [aaaaaaaa] -->\n#note [[notes/x.md]] Old title\n");
+    await writeFile(join(dir, "notes/x.md"), [
+      "---",
+      "description: \"New title\"",
+      "memory-id: bbbbbbbb",
+      "created-date: 2026-10-20T10:00Z",
+      "last-modified-date: 2026-10-20T10:00Z",
+      "---",
+      "",
+      "Body.",
+      "",
+    ].join("\n"));
+
+    const forgot = await h.call("memory_forget", { text: "New title" });
+    assert.match(forgot.text, /Removed 1/);
+    assert.equal(existsSync(join(dir, "notes/x.md")), false);
+  });
+});
+
 describe("DSH migrate and truncation", () => {
   test("relative migrate source and target resolve against the session workspace", async () => {
     const cwd = await workspace();
