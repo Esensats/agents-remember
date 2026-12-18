@@ -211,6 +211,32 @@ describe("facts", () => {
     assert.match(await readFile(join(memoryDir(root), "remember.json"), "utf8"), /"version": 1/);
   });
 
+  test("an empty write and a no-match forget do not create the project store", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+
+    assert.match(success(await host.call("memory_write", { content: "" })), /nothing saved/);
+    assert.match(success(await host.call("memory_forget", { text: "no-such-entry" })), /No entries matching/);
+    assert.equal(existsSync(memoryDir(root)), false, "no-op must not create the store");
+  });
+
+  test("the truncation notice counts only the lines actually shown", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+    for (let i = 0; i < 80; i++) {
+      success(await host.call("memory_write", { content: `Fact ${i} ${"x".repeat(285)}` }));
+    }
+
+    const out = success(await host.call("memory_read", { scope: "local" }));
+    const notice = out.match(/\[truncated: showing (\d+)\/(\d+) lines\]/);
+    assert.ok(notice, out.slice(-200));
+    const shown = Number(notice[1]);
+    const total = Number(notice[2]);
+    assert.ok(shown > 0 && shown < total, `showing ${shown}/${total} lines`);
+  });
+
   test("autoInit: false keeps an uninitialized store an error", async () => {
     const root = await workspace();
     const host = fakeHost(root, { autoInit: false });
@@ -283,6 +309,33 @@ describe("facts", () => {
     const localOnly = success(await host.call("memory_read", { scope: "local" }));
     assert.match(localOnly, /Local fact/);
     assert.doesNotMatch(localOnly, /Global fact/);
+  });
+});
+
+describe("forget note metadata", () => {
+  test("forget matches a referenced note's metadata, not only the catalogue index", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+    success(await host.call("memory_init"));
+    const dir = memoryDir(root);
+    await mkdir(join(dir, "notes"), { recursive: true });
+    await writeFile(memoryFile(root), "<!-- 2026-10-20T10:00Z [aaaaaaaa] -->\n#note [[notes/x.md]] Old title\n");
+    await writeFile(join(dir, "notes/x.md"), [
+      "---",
+      "description: \"New title\"",
+      "memory-id: bbbbbbbb",
+      "created-date: 2026-10-20T10:00Z",
+      "last-modified-date: 2026-10-20T10:00Z",
+      "---",
+      "",
+      "Body.",
+      "",
+    ].join("\n"));
+
+    const forgot = await host.call("memory_forget", { text: "New title" });
+    assert.match(success(forgot), /Removed 1/);
+    assert.equal(existsSync(join(dir, "notes/x.md")), false);
   });
 });
 

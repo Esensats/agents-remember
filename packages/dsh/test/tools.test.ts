@@ -1,0 +1,196 @@
+import { strict as assert } from "node:assert";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+// Core and migrators run unchanged against real temporary files. The DSH home
+// helper is a host package, so it is substituted here.
+const coreSource = new URL("../../core/src/index.ts", import.meta.url).href;
+const migratorsSource = new URL("../../migrators/src/index.ts", import.meta.url).href;
+const homeStub = `data:text/javascript,${encodeURIComponent('export function resolveDshHome() { return "/tmp/dsh-home-stub"; }')}`;
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@seangle/remember-core") return { url: coreSource, shortCircuit: true };
+    if (specifier === "@seangle/remember-migrators") return { url: migratorsSource, shortCircuit: true };
+    if (specifier === "@deepseek-ai/dsh-home-paths") return { url: homeStub, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+});
+after(() => hooks.deregister());
+
+const { toolSpecs } = await import(new URL("../src/tools.ts", import.meta.url).href);
+
+const memoryDir = (root: string) => join(root, ".agents", "memory");
+const memoryFile = (root: string) => join(memoryDir(root), "MEMORY.md");
+
+let workdirs: string[] = [];
+after(() => Promise.all(workdirs.map((dir) => rm(dir, { recursive: true, force: true }))));
+
+async function workspace(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-remember-"));
+  workdirs.push(dir);
+  return dir;
+}
+
+interface Spec {
+  name: string;
+  execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<{ text: string }>;
+}
+
+function host(cwd: string, overrides: Record<string, unknown> = {}) {
+  const config = {
+    dirName: ".agents",
+    globalDir: join(cwd, "global-memory"),
+    injectCharsGlobal: 20000,
+    injectCharsLocal: 20000,
+    autoInject: true,
+    nested: false,
+    nestedDepth: 2,
+    injectCharsNested: 600,
+    deltaChars: 900,
+    autoInit: true,
+    ...overrides,
+  };
+  const tools = new Map<string, Spec>(
+    (toolSpecs({ config, cwdOf: async () => cwd } as never) as Spec[]).map((spec) => [spec.name, spec]),
+  );
+  return {
+    config,
+    async call(name: string, args: Record<string, unknown> = {}) {
+      const tool = tools.get(name);
+      assert.ok(tool, `tool ${name} is registered`);
+      return tool.execute(args, { signal: new AbortController().signal });
+    },
+  };
+}
+
+describe("DSH workspace resolution", () => {
+  test("a relative root resolves against the session workspace, not the process cwd", async () => {
+    const cwd = await workspace();
+    const child = join(cwd, "repos", "child");
+    await mkdir(child, { recursive: true });
+    const h = host(cwd);
+
+    const written = await h.call("memory_write", { content: "Child workspace fact.", root: "repos/child" });
+    assert.match(written.text, /Saved to local memory/);
+    assert.equal(existsSync(memoryFile(child)), true);
+    assert.equal(existsSync(memoryFile(cwd)), false, "the session store stays untouched");
+    assert.match(await readFile(memoryFile(child), "utf8"), /Child workspace fact\./);
+
+    const read = await h.call("memory_read", { root: "repos/child" });
+    assert.match(read.text, /Child workspace fact\./);
+  });
+
+  test("absolute and ~ roots still resolve", async () => {
+    const cwd = await workspace();
+    const other = await workspace();
+    const h = host(cwd);
+    await mkdir(join(other, "proj"));
+    const written = await h.call("memory_write", { content: "Absolute fact.", root: other });
+    assert.match(written.text, /Saved to local memory/);
+    assert.match(await readFile(memoryFile(other), "utf8"), /Absolute fact\./);
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = other;
+    try {
+      const homeWrite = await h.call("memory_write", { content: "Home fact.", root: "~/proj" });
+      assert.match(homeWrite.text, /Saved to local memory/);
+      assert.match(await readFile(memoryFile(join(other, "proj")), "utf8"), /Home fact\./);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
+  test("a missing or non-directory root is an error for status and writes", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const missing = await h.call("memory_status", { root: "nope" });
+    assert.match(missing.text, /Cannot resolve workspace root/);
+    assert.doesNotMatch(missing.text, /first write creates it/);
+
+    const file = join(cwd, "afile");
+    await writeFile(file, "not a directory");
+    const badStatus = await h.call("memory_status", { root: file });
+    assert.match(badStatus.text, /Workspace root is not a directory/);
+    assert.doesNotMatch(badStatus.text, /first write creates it/);
+
+    const badWrite = await h.call("memory_write", { content: "Nope.", root: file });
+    assert.match(badWrite.text, /Workspace root is not a directory/);
+  });
+});
+
+describe("DSH no-op calls", () => {
+  test("an empty write and a no-match forget do not create the project store", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const empty = await h.call("memory_write", { content: "" });
+    assert.match(empty.text, /nothing saved/);
+    const forget = await h.call("memory_forget", { text: "no-such-entry" });
+    assert.match(forget.text, /No entries matching/);
+    assert.equal(existsSync(memoryDir(cwd)), false, "no-op must not create the store");
+  });
+});
+
+describe("DSH forget note metadata", () => {
+  test("forget matches a referenced note's metadata, not only the catalogue index", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    assert.match((await h.call("memory_init", {})).text, /Initialized/);
+    const dir = memoryDir(cwd);
+    await mkdir(join(dir, "notes"), { recursive: true });
+    await writeFile(memoryFile(cwd), "<!-- 2026-10-20T10:00Z [aaaaaaaa] -->\n#note [[notes/x.md]] Old title\n");
+    await writeFile(join(dir, "notes/x.md"), [
+      "---",
+      "description: \"New title\"",
+      "memory-id: bbbbbbbb",
+      "created-date: 2026-10-20T10:00Z",
+      "last-modified-date: 2026-10-20T10:00Z",
+      "---",
+      "",
+      "Body.",
+      "",
+    ].join("\n"));
+
+    const forgot = await h.call("memory_forget", { text: "New title" });
+    assert.match(forgot.text, /Removed 1/);
+    assert.equal(existsSync(join(dir, "notes/x.md")), false);
+  });
+});
+
+describe("DSH migrate and truncation", () => {
+  test("relative migrate source and target resolve against the session workspace", async () => {
+    const cwd = await workspace();
+    await mkdir(join(cwd, "legacysrc"), { recursive: true });
+    await writeFile(join(cwd, "legacysrc", "pi-remember.json"), '{\n  "version": 1\n}\n');
+    await writeFile(join(cwd, "legacysrc", "MEMORY.md"), "\n<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy fact.\n");
+    const h = host(cwd);
+
+    const result = await h.call("memory_migrate", {
+      source: "legacysrc",
+      target: "repos/child/.agents/memory",
+    });
+    assert.match(result.text, /^Migrated/);
+    assert.match(result.text, /1 fact/);
+    assert.match(await readFile(memoryFile(join(cwd, "repos", "child")), "utf8"), /Legacy fact\./);
+  });
+
+  test("the truncation notice counts only the lines actually shown", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    for (let i = 0; i < 80; i++) {
+      const result = await h.call("memory_write", { content: `Fact ${i} ${"x".repeat(285)}` });
+      assert.match(result.text, /Saved to local memory/);
+    }
+
+    const out = await h.call("memory_read", { scope: "local" });
+    const notice = out.text.match(/\[truncated: showing (\d+)\/(\d+) lines\]/);
+    assert.ok(notice, out.text.slice(-200));
+    const shown = Number(notice[1]);
+    const total = Number(notice[2]);
+    assert.ok(shown > 0 && shown < total, `showing ${shown}/${total} lines`);
+  });
+});
