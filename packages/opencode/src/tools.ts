@@ -28,6 +28,10 @@ import {
   searchStores,
   statMemory,
   TOOL_COPY,
+  UPDATE_CONTENT_PARAMETER_TEXT,
+  UPDATE_FIND_PARAMETER_TEXT,
+  UPDATE_REPLACE_PARAMETER_TEXT,
+  resolveUpdate,
   updateMemo,
   validNoteSlug,
   workspaceAccessError,
@@ -458,16 +462,20 @@ export function toolSpecs(ctx: ToolContext) {
       promptSnippet: TOOL_COPY.memory_update.promptSnippet,
       parameters: objectSchema({
         id: { type: "string", pattern: "^[a-fA-F0-9]{8}$", description: "Exact memo ID from index metadata or a tool result (not a recovery ID)." },
-        content: { type: "string", description: "Replacement fact or full Markdown note body; omit frontmatter." },
+        content: { type: "string", description: UPDATE_CONTENT_PARAMETER_TEXT },
+        find: { type: "string", description: UPDATE_FIND_PARAMETER_TEXT },
+        replace: { type: "string", description: UPDATE_REPLACE_PARAMETER_TEXT },
         scope: SCOPE_WRITE,
         root: ROOT_PARAMETER,
-      }, ["id", "content"]),
-      async execute(args: { id: string; content: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
+      }, ["id"]),
+      async execute(args: { id: string; content?: string; find?: string; replace?: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
+        const resolved = resolveUpdate(args);
+        if (resolved.status === "error") return failure(resolved.message);
         const scope = args.scope ?? "local";
         const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
-        const mutation = await mutate(target.stores, scope, () => updateMemo(store, args.id, args.content, queue));
+        const mutation = await mutate(target.stores, scope, () => updateMemo(store, args.id, resolved.update, queue));
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.status === "error") return failure(result.message);

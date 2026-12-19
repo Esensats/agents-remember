@@ -37,7 +37,8 @@ async function workspace(): Promise<string> {
 
 interface Spec {
   name: string;
-  parameters?: Record<string, { description?: string }>;
+  description?: string;
+  parameters?: Record<string, { description?: string; required?: boolean }>;
   execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<{ text: string }>;
 }
 
@@ -151,6 +152,45 @@ describe("DSH fact overflow", () => {
     assert.match(update.text, /Trimmed draft \(resend as is\):\nalpha beta\n/);
     assert.match(update.text, /memory_store/);
     assert.equal(await readFile(memoryFile(cwd), "utf8"), before);
+  });
+});
+
+describe("DSH fact find and replace", () => {
+  test("edits one literal match, restores it, and rejects invalid edits", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const tool = h.tools.get("memory_update")!;
+    assert.notEqual(tool.parameters?.content?.required, true);
+    assert.equal(tool.parameters?.id?.required, true);
+    assert.match(tool.description ?? "", /find and replace/);
+    assert.match(tool.parameters?.find?.description ?? "", /match exactly once/i);
+    assert.ok(tool.parameters?.replace);
+
+    const written = await h.call("memory_write", { content: "Host is git.seangles.top with port 22." });
+    const id = /Memo ID: ([a-f0-9]{8})/.exec(written.text)![1];
+    const original = await readFile(memoryFile(cwd), "utf8");
+    const updated = await h.call("memory_update", { id, find: "git.seangles.top", replace: "git.example.test" });
+    assert.match(updated.text, /Updated memo/);
+    const recovery = /Recovery ID: ([a-f0-9]{8})/.exec(updated.text)?.[1];
+    assert.ok(recovery, updated.text);
+    const changed = await readFile(memoryFile(cwd), "utf8");
+    assert.match(changed, /Host is git\.example\.test with port 22\./);
+
+    assert.match((await h.call("memory_update", { id, find: "", replace: "x" })).text, /find must not be empty/);
+    assert.match((await h.call("memory_update", { id, find: "Host" })).text, /Give either content or both find and replace\./);
+    assert.match((await h.call("memory_update", { id, content: "Content", find: "Host", replace: "X" })).text, /Give either content or both find and replace\./);
+    assert.match((await h.call("memory_update", { id, find: "missing", replace: "x" })).text, /No match.*nothing changed/i);
+    assert.match((await h.call("memory_update", { id, find: "o", replace: "x" })).text, /2 times.*context.*Nothing changed/is);
+    assert.match((await h.call("memory_update", { id, find: "Host", replace: "two\nlines" })).text, /single line|newline/i);
+    assert.match((await h.call("memory_update", { id, find: "Host", replace: "x".repeat(310) })).text, /too long/);
+    assert.equal(await readFile(memoryFile(cwd), "utf8"), changed);
+
+    const stored = await h.call("memory_store", { title: "Note refusal topic", content: "Body text", slug: "note-refusal-topic" });
+    const noteId = /Memo ID: ([a-f0-9]{8})/.exec(stored.text)![1];
+    assert.match((await h.call("memory_update", { id: noteId, find: "Body", replace: "Changed" })).text, /facts only.*content/is);
+
+    assert.match((await h.call("memory_restore", { recoveryId: recovery })).text, /Restored 1/);
+    assert.equal(await readFile(memoryFile(cwd), "utf8"), original);
   });
 });
 

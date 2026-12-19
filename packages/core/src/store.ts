@@ -762,17 +762,91 @@ export type UpdateResult =
   | { status: "unchanged"; entry: MemoryEntry }
   | { status: "error"; message: string };
 
+/** Literal single-match edit for one fact line. */
+export interface FactEdit {
+  find: string;
+  replace: string;
+}
+
+export type MemoUpdate = string | FactEdit;
+
+export type ResolvedUpdate =
+  | { status: "ok"; update: MemoUpdate }
+  | { status: "error"; message: string };
+
+/** Validate memory_update arguments shared by every adapter and core. */
+export function resolveUpdate(
+  args: { content?: unknown; find?: unknown; replace?: unknown },
+): ResolvedUpdate {
+  const hasContent = args.content !== undefined;
+  const hasFind = args.find !== undefined;
+  const hasReplace = args.replace !== undefined;
+  if (hasContent) {
+    if (hasFind || hasReplace) return { status: "error", message: "Give either content or both find and replace." };
+    if (typeof args.content !== "string") return { status: "error", message: "content must be a string." };
+    return { status: "ok", update: args.content };
+  }
+  if (hasFind || hasReplace) {
+    if (!hasFind || !hasReplace) return { status: "error", message: "Give either content or both find and replace." };
+    if (typeof args.find !== "string" || typeof args.replace !== "string") {
+      return { status: "error", message: "find and replace must be strings." };
+    }
+    if (args.find.length === 0) return { status: "error", message: "find must not be empty." };
+    if (/[\r\n]/.test(args.replace)) {
+      return { status: "error", message: "replace must be a single line; newlines are not allowed." };
+    }
+    return { status: "ok", update: { find: args.find, replace: args.replace } };
+  }
+  return { status: "error", message: "Give either content or both find and replace." };
+}
+
 /** Called under the scope's memory-file mutation queue by the extension. */
 export async function updateMemo(
-  store: StorePaths, id: string, content: string,
+  store: StorePaths, id: string, input: MemoUpdate,
   queue: MutationQueue = async (_path, operation) => operation(),
 ): Promise<UpdateResult> {
-  if (!content.trim()) return { status: "error", message: "Empty content — nothing updated." };
+  const resolved = typeof input === "string"
+    ? resolveUpdate({ content: input })
+    : resolveUpdate((input ?? {}) as { content?: unknown; find?: unknown; replace?: unknown });
+  if (resolved.status === "error") return resolved;
+  const update = resolved.update;
+  if (typeof update === "string" && !update.trim()) {
+    return { status: "error", message: "Empty content — nothing updated." };
+  }
   const memo = await readMemo({ local: store, global: store }, id, [store.scope]);
   if (memo.status === "error") return memo;
   let before: string;
   let after: string;
-  if (memo.noteText !== undefined) {
+  if (typeof update !== "string") {
+    if (memo.noteText !== undefined) {
+      return { status: "error", message: "find and replace edits facts only; use content to update a note." };
+    }
+    const line = memo.entry.line;
+    let count = 0;
+    let first = -1;
+    for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
+      if (first === -1) first = pos;
+      count++;
+    }
+    if (count === 0) return { status: "error", message: `No match for find in memo ${id}; nothing changed.` };
+    if (count > 1) {
+      return { status: "error", message: `find matches ${count} times in memo ${id}; add surrounding context so it matches once. Nothing changed.` };
+    }
+    after = line.slice(0, first) + update.replace + line.slice(first + update.find.length);
+    const checked = after.trim();
+    if (!checked) return { status: "error", message: "Empty content — nothing updated." };
+    if (noteReference({ line: checked })) {
+      return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
+    }
+    if (checked.startsWith("<!--") && checked.endsWith("-->")) {
+      return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
+    }
+    const lengthError = factTooLong(after);
+    if (lengthError) return { status: "error", message: lengthError };
+    before = memo.text.slice(memo.start, memo.end);
+    if (line === after) return { status: "unchanged", entry: memo.entry };
+  } else if (memo.noteText !== undefined) {
+    const content = update;
     before = memo.noteText;
     const parsed = parseNote(before);
     if (parsed) {
@@ -785,7 +859,7 @@ export async function updateMemo(
       after = `${prefix}${content.trim()}\n`;
     }
   } else {
-    after = normalizeFact(content);
+    after = normalizeFact(update);
     const lengthError = factTooLong(after);
     if (lengthError) return { status: "error", message: lengthError };
     if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };

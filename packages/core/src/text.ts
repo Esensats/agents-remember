@@ -80,6 +80,14 @@ export const SCOPE_WRITE_TEXT = "local = this project (default); global = facts 
 /** `scope` for tools that read. */
 export const SCOPE_READ_TEXT = "Defaults to both: this project and global.";
 
+/** `memory_update` parameters: either content, or find + replace for one fact. */
+export const UPDATE_CONTENT_PARAMETER_TEXT =
+  "Replacement fact or full Markdown note body; omit frontmatter. Omit when using find and replace on a fact.";
+export const UPDATE_FIND_PARAMETER_TEXT =
+  "Literal text to replace in a fact; must match exactly once. Use with replace instead of content. Facts only.";
+export const UPDATE_REPLACE_PARAMETER_TEXT =
+  "Literal replacement for find; may be empty. Single line only. Facts only.";
+
 /** The opening paragraph of the injected snapshot, above the two scopes. */
 export const SNAPSHOT_INTRO =
   "Memory from earlier sessions: one-line facts, plus note descriptions with their IDs and paths. " +
@@ -139,8 +147,8 @@ export const TOOL_COPY = {
   },
   memory_update: {
     description:
-      "Replace one memo's content by its eight-character ID, keeping its ID, dates and note path. Read the memo first. " +
-      "Returns a recovery ID for memory_restore.",
+      "Replace one memo's content by its eight-character ID, keeping its ID, dates and note path. For a fact, give find and replace " +
+      "to change one literal match instead of content; notes need content. Read the memo first. Returns a recovery ID for memory_restore.",
     promptSnippet: "Revise one memo in place by its ID",
   },
   memory_forget: {

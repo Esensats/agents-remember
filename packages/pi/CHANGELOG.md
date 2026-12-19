@@ -4,6 +4,11 @@
 
 ### Added
 
+- `memory_update` accepts `find` and `replace` as an alternative to `content`
+  for facts. The edit is literal, must match exactly once, refuses notes and
+  newlines in `replace`, keeps identity/timestamp/`pin`, and restores the earlier
+  line with `memory_restore`. The same schema and messages are shared by the Pi,
+  OpenCode and DSH adapters.
 - `memory_write` and fact `memory_update` reject an over-limit fact with the
   character count, the overage, a trimmed draft cut at the last word boundary
   (or grapheme boundary) and a pointer to `memory_store` for multi-line text.
