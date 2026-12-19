@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.2
+
+### Fixed
+
+- An empty `memory_write` and a `memory_forget` that matches no entry no longer
+  create the project store, its marker, or its recovery directory. Root and
+  marker validation still runs first, so an unsafe workspace root stays an
+  error.
+
+### Changed
+
+- Requires `@seangle/remember-core@^0.3.3` and
+  `@seangle/remember-migrators@^0.2.2`. The new core brings store-version
+  guards, tolerance for malformed notes, and pin/unpin delta reporting; the new
+  migrators handle duplicate memo IDs during migration.
+
 ## 0.5.1
 
 ### Fixed
