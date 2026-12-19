@@ -4,7 +4,35 @@ import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } fr
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
 import { factTooLong, normalizeFact, rawFactTooLong } from "./text.ts";
+import {
+  readStoreRevision, storeHasPendingMutation, withStoreMutation,
+  StoreRevisionError, type StoreLockHandle,
+} from "./coordination.ts";
 export type { NoteMetadata } from "./notes.ts";
+export * from "./coordination.ts";
+
+/** Record intent, publish one state change, bump the revision, and clear intent. */
+async function commitWithRevision<T>(
+  handle: StoreLockHandle,
+  store: StorePaths,
+  publish: () => Promise<T>,
+): Promise<T> {
+  await handle.beginRevisionIntent();
+  let result: T;
+  try {
+    result = await publish();
+  } catch (error) {
+    try {
+      await handle.clearRevisionIntent();
+    } catch {
+      // Preserve the original publish error. Release still checks ownership,
+      // and a remaining intent can be recovered by a later writer.
+    }
+    throw error;
+  }
+  await handle.completeRevisionIntent();
+  return result;
+}
 
 export type Scope = "global" | "local";
 export type MemoId = string & { readonly __memoId: unique symbol };
@@ -309,6 +337,52 @@ export async function readCatalogueWithEntries(store: StorePaths): Promise<Catal
   };
 }
 
+export interface StoreSnapshot {
+  revision: number;
+  /** Catalogue text, facts and derived notes, read consistently with revision. */
+  text: string;
+  facts: MemoryEntry[];
+  notes: NoteRecord[];
+}
+
+/**
+ * Read a store catalogue together with a matching revision. Checks for a
+ * pending mutation/intent before and after the content read, and retries if
+ * the revision changes around it or a writer is between data and revision.
+ */
+export async function readStoreSnapshot(
+  store: StorePaths,
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<StoreSnapshot> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 100);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 10);
+  let pendingSeen = false;
+  for (let attempt = 1; ; attempt++) {
+    const pendingBefore = await storeHasPendingMutation(store);
+    const before = await readStoreRevision(store);
+    const catalogue = await readCatalogueWithEntries(store);
+    const after = await readStoreRevision(store);
+    const pendingAfter = await storeHasPendingMutation(store);
+    const final = await readStoreRevision(store);
+    const pending = pendingBefore || pendingAfter;
+    if (pending) pendingSeen = true;
+    if (!pending && before === after && after === final) {
+      return { revision: final, text: catalogue.text, facts: catalogue.facts, notes: catalogue.notes };
+    }
+    if (attempt >= maxAttempts) {
+      if (pendingSeen) {
+        throw new StoreRevisionError(
+          `Store ${JSON.stringify(store.dir)} has a pending mutation or revision intent; retry after the writer finishes.`,
+        );
+      }
+      throw new StoreRevisionError(
+        `Store revision kept changing while reading store ${JSON.stringify(store.dir)} (${maxAttempts} attempts).`,
+      );
+    }
+    if (retryDelayMs > 0) await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+  }
+}
+
 export interface AppendResult {
   duplicate: boolean;
   line: string;
@@ -328,18 +402,25 @@ export async function appendEntry(store: StorePaths, content: string): Promise<A
   }
   const lengthError = factTooLong(line);
   if (lengthError) throw new Error(lengthError);
-  await mkdir(store.dir, { recursive: true });
-  const existing = parseEntries(await readCatalogue(store));
-  const dups = findDuplicates(existing, content);
-  if (dups.length > 0) {
-    return { duplicate: true, line: "", existing: dups };
-  }
-  const stamp = minuteStamp();
-  const id = parseMemoId(randomUUID().slice(0, 8))!;
-  const meta = `<!-- ${stamp} [${id}] -->`;
-  const chunk = `\n${meta}\n${line}\n`;
-  await writeFile(store.memoryFile, chunk, { encoding: "utf8", flag: "a" });
-  return { duplicate: false, line, id };
+  return withStoreMutation(store.dir, async (handle) => {
+    await mkdir(store.dir, { recursive: true });
+    const existing = parseEntries(await readCatalogue(store));
+    const dups = findDuplicates(existing, content);
+    if (dups.length > 0) {
+      return { duplicate: true, line: "", existing: dups };
+    }
+    const stamp = minuteStamp();
+    const id = parseMemoId(randomUUID().slice(0, 8))!;
+    const meta = `<!-- ${stamp} [${id}] -->`;
+    const chunk = `\n${meta}\n${line}\n`;
+    await commitWithRevision(handle, store, async () => {
+      const existingText = await readMemoryText(store);
+      const nextText = existingText + chunk;
+      if (existsSync(store.memoryFile)) await replaceFile(store.memoryFile, nextText);
+      else await writeFile(store.memoryFile, nextText, { encoding: "utf8", flag: "wx" });
+    });
+    return { duplicate: false, line, id };
+  });
 }
 
 export interface ForgetResult {
@@ -352,51 +433,63 @@ export async function forgetEntries(
   store: StorePaths, query: string,
   queue: MutationQueue = async (_path, operation) => operation(),
 ): Promise<ForgetResult> {
-  const text = await readMemoryText(store);
-  const entries = parseEntries(text);
   const q = query.toLowerCase();
   if (!q.trim()) return { removed: [], recoveryId: null };
-  const removed: MemoryEntry[] = [];
-  const kept: MemoryEntry[] = [];
-  const notes = (await readNotes(store)).filter((note) =>
-    note.entry.line.toLowerCase().includes(q) || note.entry.meta!.toLowerCase().includes(q));
-  for (const e of entries) {
-    if (e.line.toLowerCase().includes(q) || (e.meta ?? "").toLowerCase().includes(q)) {
-      removed.push(e);
-    } else {
-      kept.push(e);
+  if (!existsSync(store.dir)) return { removed: [], recoveryId: null };
+  return withStoreMutation(store.dir, async (handle) => {
+    const text = await readMemoryText(store);
+    const entries = parseEntries(text);
+    const removed: MemoryEntry[] = [];
+    const kept: MemoryEntry[] = [];
+    const notes = (await readNotes(store)).filter((note) =>
+      note.entry.line.toLowerCase().includes(q) || note.entry.meta!.toLowerCase().includes(q));
+    for (const e of entries) {
+      if (e.line.toLowerCase().includes(q) || (e.meta ?? "").toLowerCase().includes(q)) {
+        removed.push(e);
+      } else {
+        kept.push(e);
+      }
     }
-  }
-  const indexed = new Set(removed.map(noteReference));
-  removed.push(...notes.filter((note) => !indexed.has(note.rel)).map((note) => note.entry));
-  if (removed.length === 0) return { removed, recoveryId: null };
-  // Share ordinary edit/write queues: capture the latest body and delete it while
-  // holding every selected note lock, always in deterministic path order.
-  const locked = [...notes].sort((a, b) => a.path.localeCompare(b.path));
-  async function forgetLocked(index: number): Promise<ForgetResult> {
-    if (index < locked.length) return queue(locked[index].path, () => forgetLocked(index + 1));
-    const snapshots = await Promise.all(notes.map(async (note) => {
-      if (lstatSync(note.path).isSymbolicLink()) throw new MemoryConflictError("Selected note became a symlink; retry after inspecting it.");
-      const text = await readFile(note.path, "utf8");
-      const parsed = parseNote(text);
-      if (!parsed || parsed.metadata.id !== note.metadata.id) throw new MemoryConflictError("Selected note identity changed; read it again before forgetting it.");
-      return { rel: note.rel, text, mode: (await stat(note.path)).mode & 0o777 };
-    }));
-    const noteRels = new Set(notes.map((note) => note.rel));
-    const deletedEntries = [...removed.filter((entry) => !noteRels.has(noteReference(entry) ?? "")),
-      ...snapshots.map((note) => noteEntry(note.rel, parseNote(note.text)!.metadata))];
-    await ensureRecoveryDirectory(store);
-    const id = randomUUID().slice(0, 8);
-    const record = { id, scope: store.scope, timestamp: minuteStamp(), kind: "forget",
-      entries: deletedEntries, notes: snapshots };
-    await createFileExclusive(join(store.recoveryDir, `${id}.json`), JSON.stringify(record, null, 2));
-    if (entries.some((entry) => removed.includes(entry))) await replaceFile(store.memoryFile, serializeEntries(kept));
-    for (const note of notes) await rm(note.path);
-    return { removed: deletedEntries, recoveryId: id };
-  }
-  return forgetLocked(0);
+    const indexed = new Set(removed.map(noteReference));
+    removed.push(...notes.filter((note) => !indexed.has(note.rel)).map((note) => note.entry));
+    if (removed.length === 0) return { removed, recoveryId: null };
+    // Share ordinary edit/write queues: capture the latest body and delete it while
+    // holding every selected note lock, always in deterministic path order.
+    const locked = [...notes].sort((a, b) => a.path.localeCompare(b.path));
+    async function forgetLocked(index: number): Promise<ForgetResult> {
+      if (index < locked.length) return queue(locked[index].path, () => forgetLocked(index + 1));
+      const snapshots = await Promise.all(notes.map(async (note) => {
+        if (lstatSync(note.path).isSymbolicLink()) throw new MemoryConflictError("Selected note became a symlink; retry after inspecting it.");
+        const noteText = await readFile(note.path, "utf8");
+        const parsed = parseNote(noteText);
+        if (!parsed || parsed.metadata.id !== note.metadata.id) throw new MemoryConflictError("Selected note identity changed; read it again before forgetting it.");
+        return { rel: note.rel, text: noteText, mode: (await stat(note.path)).mode & 0o777 };
+      }));
+      const noteRels = new Set(notes.map((note) => note.rel));
+      const deletedEntries = [...removed.filter((entry) => !noteRels.has(noteReference(entry) ?? "")),
+        ...snapshots.map((note) => noteEntry(note.rel, parseNote(note.text)!.metadata))];
+      const id = randomUUID().slice(0, 8);
+      await commitWithRevision(handle, store, async () => {
+        await ensureRecoveryDirectory(store);
+        const recordPath = join(store.recoveryDir, `${id}.json`);
+        const record = { id, scope: store.scope, timestamp: minuteStamp(), kind: "forget",
+          entries: deletedEntries, notes: snapshots };
+        await createFileExclusive(recordPath, JSON.stringify(record, null, 2));
+        if (entries.some((entry) => removed.includes(entry))) {
+          try {
+            await replaceFile(store.memoryFile, serializeEntries(kept));
+          } catch (error) {
+            try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
+            throw error;
+          }
+        }
+        for (const note of notes) await rm(note.path);
+      });
+      return { removed: deletedEntries, recoveryId: id };
+    }
+    return forgetLocked(0);
+  });
 }
-
 export type RestoreResult =
   | { status: "restored"; scope: Scope; entries: MemoryEntry[] }
   | { status: "error"; message: string };
@@ -436,7 +529,7 @@ export async function restoreEntry(
   if (matches.length > 1) return { status: "error", message: "Ambiguous recovery ID across scopes; no changes made." };
   const scope = matches[0];
   const store = stores[scope];
-  return queue(store.memoryFile, async () => {
+  return queue(store.memoryFile, () => withStoreMutation(store.dir, async (handle) => {
     const error = validateStore?.(store);
     if (error) return { status: "error", message: error };
     const file = join(store.recoveryDir, `${parsedId}.json`);
@@ -499,9 +592,11 @@ export async function restoreEntry(
         if (memo.notePath) assertNoRedirect(store, memo.notePath);
         const current = memo.notePath ? await readFile(memo.notePath, "utf8") : memo.text.slice(memo.start, memo.end);
         if (current !== after) return { status: "error", message: "Memo changed since the update; refusing to overwrite later edits. Recovery retained." };
-        await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? before :
-          memo.text.slice(0, memo.start) + before + memo.text.slice(memo.end));
-        await rm(file);
+        await commitWithRevision(handle, store, async () => {
+          await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? before :
+            memo.text.slice(0, memo.start) + before + memo.text.slice(memo.end));
+          await rm(file);
+        });
         return { status: "restored", scope, entries: [memo.notePath ? memo.entry : { ...memo.entry, line: before.replace(/\s+$/, "") }] };
       };
       return memo.notePath ? queue(memo.notePath, restore) : restore();
@@ -552,26 +647,28 @@ export async function restoreEntry(
       const rel = noteReference(entry);
       if (rel !== null) recoveryNoteTarget(store, rel);
     }
-    try {
-      for (const note of notes) {
-        recoveryNoteTarget(store, note.rel);
-        await mkdir(resolve(note.path, ".."), { recursive: true });
-        // Check again after directory creation, before exclusive file creation.
-        recoveryNoteTarget(store, note.rel);
-        await createFileExclusive(note.path, note.text, note.mode);
-        created.push(note.path);
+    await commitWithRevision(handle, store, async () => {
+      try {
+        for (const note of notes) {
+          recoveryNoteTarget(store, note.rel);
+          await mkdir(resolve(note.path, ".."), { recursive: true });
+          // Check again after directory creation, before exclusive file creation.
+          recoveryNoteTarget(store, note.rel);
+          await createFileExclusive(note.path, note.text, note.mode);
+          created.push(note.path);
+        }
+        if (facts.length) {
+          if (existsSync(store.memoryFile)) await replaceFile(store.memoryFile, body);
+          else await writeFile(store.memoryFile, body, { flag: "wx" });
+        }
+      } catch (error) {
+        for (const path of created) await rm(path, { force: true });
+        throw error;
       }
-      if (facts.length) {
-        if (existsSync(store.memoryFile)) await replaceFile(store.memoryFile, body);
-        else await writeFile(store.memoryFile, body, { flag: "wx" });
-      }
-    } catch (error) {
-      for (const path of created) await rm(path, { force: true });
-      throw error;
-    }
-    await rm(file);
+      await rm(file);
+    });
     return { status: "restored", scope, entries };
-  });
+  }));
 }
 
 /** Check every existing ancestor, including dangling symlinks, before recovery creates anything. */
@@ -593,10 +690,12 @@ export interface MemoryStat {
   entries: number;
   recoveryCount: number;
   notesCount: number;
+  revision: number;
 }
 
 export async function statMemory(store: StorePaths): Promise<MemoryStat> {
   const text = await readMemoryText(store);
+  const revision = await readStoreRevision(store);
   let recoveryCount = 0;
   if (existsSync(store.recoveryDir)) {
     recoveryCount = (await readdir(store.recoveryDir)).filter((f) => f.endsWith(".json"))
@@ -611,6 +710,7 @@ export async function statMemory(store: StorePaths): Promise<MemoryStat> {
     entries: parseEntries(text).length,
     recoveryCount,
     notesCount,
+    revision,
   };
 }
 
@@ -652,31 +752,35 @@ export async function writeNote(
   slug?: string,
 ): Promise<NoteResult> {
   if (slug !== undefined && !validNoteSlug(slug)) throw new InvalidNoteSlugError();
-  const existingEntries = parseEntries(await readCatalogue(store));
-  const duplicates = findDuplicates(existingEntries, `#note [[notes/new.md]] ${title.trim()}`);
-  if (duplicates.length > 0) {
-    const existing = duplicates[0];
-    const noteRel = noteReference(existing) ?? undefined;
-    return { duplicate: true, existing: duplicates, indexLine: existing.line, noteRel, id: entryId(existing) ?? undefined };
-  }
-  await ensureOwnedDirectory(store, store.notesDir, 0o700);
-  const stamp = minuteStamp();
-  const base = `${stamp.slice(0, 10)}-${slug ?? slugifyTitle(title)}`;
-  const ids = new Set(existingEntries.map(entryId));
-  let id: MemoId;
-  do { id = parseMemoId(randomUUID().slice(0, 8))!; } while (ids.has(id));
-  const metadata: NoteMetadata = { description: title.trim(), id, created: stamp, modified: stamp };
-  const body = serializeNote(metadata, `${content.trim()}\n`);
-  for (let suffix = 1; ; suffix++) {
-    const rel = `notes/${base}${suffix === 1 ? "" : `-${suffix}`}.md`;
-    const abs = join(store.dir, rel);
-    try { await createFileExclusive(abs, body); }
-    catch (error) {
-      if (isObject(error) && error.code === "EEXIST") continue;
-      throw error;
+  return withStoreMutation(store.dir, async (handle) => {
+    const existingEntries = parseEntries(await readCatalogue(store));
+    const duplicates = findDuplicates(existingEntries, `#note [[notes/new.md]] ${title.trim()}`);
+    if (duplicates.length > 0) {
+      const existing = duplicates[0];
+      const noteRel = noteReference(existing) ?? undefined;
+      return { duplicate: true, existing: duplicates, indexLine: existing.line, noteRel, id: entryId(existing) ?? undefined };
     }
-    return { indexLine: noteEntry(rel, metadata).line, notePath: abs, noteRel: rel, duplicate: false, id };
-  }
+    const stamp = minuteStamp();
+    const base = `${stamp.slice(0, 10)}-${slug ?? slugifyTitle(title)}`;
+    const ids = new Set(existingEntries.map(entryId));
+    let id: MemoId;
+    do { id = parseMemoId(randomUUID().slice(0, 8))!; } while (ids.has(id));
+    const metadata: NoteMetadata = { description: title.trim(), id, created: stamp, modified: stamp };
+    const body = serializeNote(metadata, `${content.trim()}\n`);
+    return commitWithRevision(handle, store, async () => {
+      await ensureOwnedDirectory(store, store.notesDir, 0o700);
+      for (let suffix = 1; ; suffix++) {
+        const rel = `notes/${base}${suffix === 1 ? "" : `-${suffix}`}.md`;
+        const abs = join(store.dir, rel);
+        try { await createFileExclusive(abs, body); }
+        catch (error) {
+          if (isObject(error) && error.code === "EEXIST") continue;
+          throw error;
+        }
+        return { indexLine: noteEntry(rel, metadata).line, notePath: abs, noteRel: rel, duplicate: false, id };
+      }
+    });
+  });
 }
 
 class MemoryConflictError extends Error {
@@ -815,75 +919,169 @@ export async function updateMemo(
   if (typeof update === "string" && !update.trim()) {
     return { status: "error", message: "Empty content — nothing updated." };
   }
-  const memo = await readMemo({ local: store, global: store }, id, [store.scope]);
-  if (memo.status === "error") return memo;
-  let before: string;
-  let after: string;
-  if (typeof update !== "string") {
-    if (memo.noteText !== undefined) {
-      return { status: "error", message: "find and replace edits facts only; use content to update a note." };
-    }
-    const line = memo.text.slice(memo.start, memo.end);
-    let count = 0;
-    let first = -1;
-    for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
-      if (first === -1) first = pos;
-      count++;
-    }
-    if (count === 0) return { status: "error", message: `No match for find in memo ${id}; nothing changed.` };
-    if (count > 1) {
-      return { status: "error", message: `find matches ${count} times in memo ${id}; add surrounding context so it matches once. Nothing changed.` };
-    }
-    after = line.slice(0, first) + update.replace + line.slice(first + update.find.length);
-    const checked = after.trim();
-    if (!checked) return { status: "error", message: "Empty content — nothing updated." };
-    if (noteReference({ line: checked })) {
-      return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
-    }
-    if (checked.startsWith("<!--") && checked.endsWith("-->")) {
-      return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
-    }
-    const lengthError = rawFactTooLong(after);
-    if (lengthError) return { status: "error", message: lengthError };
-    before = line;
-    if (line === after) return { status: "unchanged", entry: memo.entry };
-  } else if (memo.noteText !== undefined) {
-    const content = update;
-    before = memo.noteText;
-    const parsed = parseNote(before);
-    if (parsed) {
-      if (parsed.body.trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
-      after = serializeNote({ ...parsed.metadata, modified: minuteStamp() }, `${content.trim()}\n`);
-    } else {
-      // Legacy low-level callers remain supported; extension entrypoints migrate first.
-      const prefix = before.match(/^(?:<!-- pi-remember note: [^\r\n]* -->\r?\n)?# [^\r\n]*\r?\n(?:\r?\n)?/)?.[0] ?? "";
-      if (before.slice(prefix.length).trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
-      after = `${prefix}${content.trim()}\n`;
-    }
-  } else {
-    after = normalizeFact(update);
-    const lengthError = factTooLong(after);
-    if (lengthError) return { status: "error", message: lengthError };
-    if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
-    if (after.startsWith("<!--") && after.endsWith("-->")) {
-      return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
-    }
-    before = memo.text.slice(memo.start, memo.end);
-    if (memo.entry.line === after) return { status: "unchanged", entry: memo.entry };
+  if (!existsSync(store.dir)) {
+    return readMemo({ local: store, global: store }, id, [store.scope]);
   }
-  const apply = async (): Promise<UpdateResult> => {
-    // Ordinary file edits use this queue too. Do not overwrite a newer note body.
-    if (memo.notePath && await readFile(memo.notePath, "utf8") !== before) {
-      return { status: "error", message: "Note changed while preparing the update; read it again before retrying." };
+  return withStoreMutation(store.dir, async (handle) => {
+    const memo = await readMemo({ local: store, global: store }, id, [store.scope]);
+    if (memo.status === "error") return memo;
+    let before: string;
+    let after: string;
+    if (typeof update !== "string") {
+      if (memo.noteText !== undefined) {
+        return { status: "error", message: "find and replace edits facts only; use content to update a note." };
+      }
+      const line = memo.text.slice(memo.start, memo.end);
+      let count = 0;
+      let first = -1;
+      for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
+        if (first === -1) first = pos;
+        count++;
+      }
+      if (count === 0) return { status: "error", message: `No match for find in memo ${id}; nothing changed.` };
+      if (count > 1) {
+        return { status: "error", message: `find matches ${count} times in memo ${id}; add surrounding context so it matches once. Nothing changed.` };
+      }
+      after = line.slice(0, first) + update.replace + line.slice(first + update.find.length);
+      const checked = after.trim();
+      if (!checked) return { status: "error", message: "Empty content — nothing updated." };
+      if (noteReference({ line: checked })) {
+        return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
+      }
+      if (checked.startsWith("<!--") && checked.endsWith("-->")) {
+        return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
+      }
+      const lengthError = rawFactTooLong(after);
+      if (lengthError) return { status: "error", message: lengthError };
+      before = line;
+      if (line === after) return { status: "unchanged", entry: memo.entry };
+    } else if (memo.noteText !== undefined) {
+      const content = update;
+      before = memo.noteText;
+      const parsed = parseNote(before);
+      if (parsed) {
+        if (parsed.body.trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
+        after = serializeNote({ ...parsed.metadata, modified: minuteStamp() }, `${content.trim()}\n`);
+      } else {
+        // Legacy low-level callers remain supported; extension entrypoints migrate first.
+        const prefix = before.match(/^(?:<!-- pi-remember note: [^\r\n]* -->\r?\n)?# [^\r\n]*\r?\n(?:\r?\n)?/)?.[0] ?? "";
+        if (before.slice(prefix.length).trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
+        after = `${prefix}${content.trim()}\n`;
+      }
+    } else {
+      after = normalizeFact(update);
+      const lengthError = factTooLong(after);
+      if (lengthError) return { status: "error", message: lengthError };
+      if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
+      if (after.startsWith("<!--") && after.endsWith("-->")) {
+        return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
+      }
+      before = memo.text.slice(memo.start, memo.end);
+      if (memo.entry.line === after) return { status: "unchanged", entry: memo.entry };
     }
-    const recoveryId = randomUUID().slice(0, 8);
-    await ensureRecoveryDirectory(store);
-    const record = { kind: "update", id: recoveryId, scope: store.scope, timestamp: minuteStamp(),
-      memoId: parseMemoId(id), before, after, meta: memo.entry.meta, noteRel: memo.noteRel };
-    await createFileExclusive(join(store.recoveryDir, `${recoveryId}.json`), JSON.stringify(record, null, 2));
-    await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? after :
-      memo.text.slice(0, memo.start) + after + memo.text.slice(memo.end));
-    return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after.replace(/\s+$/, "") }, recoveryId };
-  };
-  return memo.notePath ? queue(memo.notePath, apply) : apply();
+    const apply = async (): Promise<UpdateResult> => {
+      // Ordinary file edits use this queue too. Do not overwrite a newer note body.
+      if (memo.notePath && await readFile(memo.notePath, "utf8") !== before) {
+        return { status: "error", message: "Note changed while preparing the update; read it again before retrying." };
+      }
+      const recoveryId = randomUUID().slice(0, 8);
+      await commitWithRevision(handle, store, async () => {
+        await ensureRecoveryDirectory(store);
+        const recordPath = join(store.recoveryDir, `${recoveryId}.json`);
+        const record = { kind: "update", id: recoveryId, scope: store.scope, timestamp: minuteStamp(),
+          memoId: parseMemoId(id), before, after, meta: memo.entry.meta, noteRel: memo.noteRel };
+        await createFileExclusive(recordPath, JSON.stringify(record, null, 2));
+        try {
+          await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? after :
+            memo.text.slice(0, memo.start) + after + memo.text.slice(memo.end));
+        } catch (error) {
+          try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
+          throw error;
+        }
+      });
+      return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after.replace(/\s+$/, "") }, recoveryId };
+    };
+    return memo.notePath ? queue(memo.notePath, apply) : apply();
+  });
+}
+
+export type PinResult =
+  | { status: "updated"; entry: MemoryEntry; pinned: boolean }
+  | { status: "unchanged"; entry: MemoryEntry; pinned: boolean }
+  | { status: "error"; message: string };
+
+interface LocatedFactMeta {
+  entry: MemoryEntry;
+  metaStart?: number;
+  metaEnd?: number;
+  metaRaw?: string;
+}
+
+function locateFactMeta(text: string, id: MemoId): LocatedFactMeta[] {
+  const matches: LocatedFactMeta[] = [];
+  let offset = 0;
+  let pending: { start: number; end: number; raw: string; text: string } | undefined;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    let lineEnd = newline === -1 ? text.length : newline;
+    if (lineEnd > offset && text[lineEnd - 1] === "\r") lineEnd--;
+    const raw = text.slice(offset, lineEnd);
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("<!--") && trimmed.endsWith("-->")) {
+      pending = { start: offset, end: lineEnd, raw, text: trimmed };
+    } else if (trimmed.length > 0) {
+      const entry: MemoryEntry = {
+        meta: pending?.text,
+        line: raw.replace(/\s+$/, ""),
+      };
+      if (entryId(entry) === id) {
+        matches.push({
+          entry,
+          metaStart: pending?.start,
+          metaEnd: pending?.end,
+          metaRaw: pending?.raw,
+        });
+      }
+      pending = undefined;
+    }
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return matches;
+}
+
+/**
+ * Add or remove the `pin` token on one fact's metadata comment in MEMORY.md.
+ * Keeps every other metadata token and all unrelated bytes. No-op pin requests
+ * and errors do not change the store or its revision.
+ */
+export async function pinEntry(
+  store: StorePaths, id: string, pinned: boolean = true,
+): Promise<PinResult> {
+  const memoId = parseMemoId(id);
+  if (!memoId) return { status: "error", message: "Invalid memo ID: expected exactly eight hexadecimal characters." };
+  if (!existsSync(store.dir)) return { status: "error", message: `Memo not found: ${memoId}.` };
+  return withStoreMutation(store.dir, async (handle) => {
+    const text = await readMemoryText(store);
+    const matches = locateFactMeta(text, memoId);
+    if (matches.length === 0) return { status: "error" as const, message: `Memo not found: ${memoId}.` };
+    if (matches.length > 1) {
+      return { status: "error" as const, message: `Ambiguous memo ID: ${memoId}. Specify scope; duplicate IDs within a scope must be resolved manually.` };
+    }
+    const located = matches[0];
+    const nextMeta = withPin(located.entry.meta, pinned);
+    if (nextMeta === located.entry.meta || located.metaStart === undefined || located.metaEnd === undefined || located.metaRaw === undefined) {
+      return { status: "unchanged" as const, entry: located.entry, pinned: isPinned(located.entry) };
+    }
+    const raw = located.metaRaw;
+    const open = raw.indexOf("<!--");
+    const close = raw.lastIndexOf("-->") + 3;
+    const nextRaw = raw.slice(0, open) + nextMeta + raw.slice(close);
+    const nextText = text.slice(0, located.metaStart) + nextRaw + text.slice(located.metaEnd);
+    const nextEntry: MemoryEntry = { ...located.entry, meta: nextMeta };
+    await commitWithRevision(handle, store, async () => {
+      await replaceFile(store.memoryFile, nextText);
+    });
+    return { status: "updated" as const, entry: nextEntry, pinned: isPinned(nextEntry) };
+  });
 }

@@ -99,7 +99,8 @@ Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`.
 
 | Module | Responsibility |
 |---|---|
-| `store.ts` | paths, facts, memo IDs, append/update/forget/restore, recovery, notes |
+| `store.ts` | paths, facts, memo IDs, append/update/forget/restore, pin mutations, recovery, notes |
+| `coordination.ts` | cross-process store lock, revision sidecar, and crash-recovery intent |
 | `notes.ts` | the four-field frontmatter subset, bounded header reads |
 | `search.ts` | query-local lexical ranking (no index, no embeddings, no model call) |
 | `inject.ts` | byte-stable, middle-truncated snapshot block, nested banks included |
@@ -119,6 +120,8 @@ directories it is handed.
   MEMORY.md                         # one-line facts with <!-- 2026-10-23T03:09Z [8hex] --> comments
   notes/<YYYY-MM-DD>-<slug>.md      # frontmatter: description, memory-id, created-date, last-modified-date (minute-precision ISO)
   remember.json                     # {"version": 1} store marker
+  .revision                         # monotonic committed-mutation counter (missing = 0)
+  .lock/owner.json                   # transient cross-process lock and heartbeat
   recovery/<8hex>.json              # undo records for updates and deletions
   recovery/.gitignore               # * (created lazily before writing recovery)
 ```
@@ -207,9 +210,19 @@ the whole conversation. So each session freezes its first snapshot:
 - more than 12 changes at once render as one line asking the model to read the
   store instead of listing every diff.
 
-Two harnesses writing one store concurrently is serialized per process, not
-across processes. The append path is atomic per write, but a race can still lose
-one fact; avoid writing memory from both harnesses at the same moment.
+Concurrent mutations to one store are serialized across processes with an
+atomic `.lock/` directory carrying an `owner.json` heartbeat. A stale owner is
+reclaimed by atomic rename-to-stale with a recheck; a lock with no valid owner
+file recovers after a short acquisition window (200 ms by default), and
+acquisition is bounded and reports `StoreLockError`. Each committed mutation
+bumps the monotonic `.revision` sidecar (missing means 0 for legacy stores;
+malformed is an error and never reset). Intent is recorded before data is
+published and cleared after the revision is written. Recovery is monotonic and
+at-least-once: a crash after intent but before publishing data can still advance
+the revision without a data change. This relies on local filesystem semantics
+for atomic mkdir and rename; NFS or another network filesystem without those
+guarantees, or external editors that bypass the core engine, are not coordinated.
+Store locks are not recursive.
 
 Timestamps are UTC ISO 8601 truncated to the minute (`2026-10-23T03:09Z`).
 Stores written earlier may contain seconds or fractional seconds; those values
