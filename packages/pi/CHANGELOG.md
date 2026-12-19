@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `memory_write` and fact `memory_update` reject an over-limit fact with the
+  character count, the overage, a trimmed draft cut at the last word boundary
+  (or grapheme boundary) and a pointer to `memory_store` for multi-line text.
+  The 300-character limit is counted in grapheme clusters, so combining marks,
+  ZWJ emoji sequences and flags are never split.
+
 ## 0.5.2
 
 ### Fixed

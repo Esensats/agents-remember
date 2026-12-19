@@ -9,6 +9,8 @@ import {
   discoverNestedStores,
   entryId,
   ensureStoreVersion,
+  FACT_LIMIT,
+  factTooLong,
   findSimilar,
   forgetEntries,
   initializeMemory,
@@ -43,7 +45,6 @@ import { expandHome, legacySource, storesFor, type RememberConfig } from "./cont
 
 const READ_CAP = { maxBytes: 20_000, maxLines: 400 };
 const NOTE_CAP = { maxBytes: 30_000, maxLines: 600 };
-const MAX_FACT = 300;
 const MAX_DESCRIPTION = 300;
 
 export interface ToolExec {
@@ -388,14 +389,13 @@ export function toolSpecs(ctx: ToolContext) {
       promptSnippet: TOOL_COPY.memory_write.promptSnippet,
       promptGuidelines: [...TOOL_COPY.memory_write.promptGuidelines],
       parameters: objectSchema({
-        content: { type: "string", description: "Single fact to remember (one line, max 300 chars)." },
+        content: { type: "string", description: `Single fact to remember (one line, max ${FACT_LIMIT} chars).` },
         scope: SCOPE_WRITE,
         root: ROOT_PARAMETER,
       }, ["content"]),
       async execute(args: { content: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
-        if (args.content.length > MAX_FACT) {
-          return failure(`Entry too long for the index (${args.content.length} chars, max ${MAX_FACT}). Use memory_store for detailed knowledge — it writes a notes file and keeps MEMORY.md lean.`);
-        }
+        const lengthError = factTooLong(args.content);
+        if (lengthError) return failure(lengthError);
         const scope = args.scope ?? "local";
         const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);

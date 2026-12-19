@@ -12,6 +12,55 @@
  * API accepts. Do not mix them.
  */
 
+/** Maximum fact length, counted in user-perceived characters (graphemes). */
+export const FACT_LIMIT = 300;
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Collapse runs of whitespace and trim, as fact storage does. */
+export function normalizeFact(content: string): string {
+  return content.replace(/\s+/g, " ").trim();
+}
+
+/** Count grapheme clusters without splitting combining marks, ZWJ sequences or flags. */
+export function countFactGraphemes(text: string): number {
+  let count = 0;
+  for (const _ of graphemeSegmenter.segment(text)) count++;
+  return count;
+}
+
+/**
+ * Return the normalized fact if it fits, otherwise a draft of at most
+ * FACT_LIMIT graphemes. The draft cuts at the last whitespace inside the
+ * budget when one exists, else at a grapheme boundary; it adds no ellipsis.
+ */
+export function trimFactDraft(content: string): string {
+  const fact = normalizeFact(content);
+  const graphemes = Array.from(graphemeSegmenter.segment(fact), ({ segment }) => segment);
+  if (graphemes.length <= FACT_LIMIT) return fact;
+  const prefix = graphemes.slice(0, FACT_LIMIT);
+  let cut = prefix.length;
+  for (let index = prefix.length - 1; index >= 0; index--) {
+    if (/^\s+$/u.test(prefix[index])) {
+      if (index > 0) cut = index;
+      break;
+    }
+  }
+  return prefix.slice(0, cut).join("");
+}
+
+/** Model-facing rejection when a fact exceeds FACT_LIMIT, or null when it fits. */
+export function factTooLong(content: string): string | null {
+  const fact = normalizeFact(content);
+  const count = countFactGraphemes(fact);
+  if (count <= FACT_LIMIT) return null;
+  const over = count - FACT_LIMIT;
+  const draft = trimFactDraft(fact);
+  return `Fact is too long for the index (${count} chars, max ${FACT_LIMIT}, ${over} over). ` +
+    `Trimmed draft (resend as is):\n${draft}\n` +
+    "Use memory_store for multi-line text or detailed knowledge.";
+}
+
 /** A tool's copy: what the model reads instead of the implementation. */
 export interface ToolCopy {
   description: string;
@@ -60,7 +109,7 @@ export const TOOL_COPY = {
   memory_write: {
     description:
       "Save one durable fact for future sessions: a preference, a decision with its reason, a lesson, or an environment quirk. " +
-      "One line, at most 300 characters; use memory_store for longer knowledge. Creates the project store when it does not exist.",
+      `One line, at most ${FACT_LIMIT} characters; use memory_store for longer knowledge. Creates the project store when it does not exist.`,
     promptSnippet: "Save one durable fact (preference, decision, lesson)",
     promptGuidelines: [
       "Call memory_write when you finish learning something reusable: a corrected assumption, a project convention, a working command, a decision with its reason, or a quirk that cost you a detour. Write it so it stands alone without this conversation.",

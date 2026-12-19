@@ -48,6 +48,10 @@ block the host could not deliver is rendered again. Only `freeze()` and
 `advance()` move a baseline. `captureState()` and `stateFromCatalogue()` build
 the diffable state from a catalogue that is already read.
 
+Facts are capped at `FACT_LIMIT` (300 grapheme clusters) in `appendEntry` and
+fact updates in `updateMemo`. `trimFactDraft` and `factTooLong` provide the
+shared trimmed-draft rejection message used by every adapter.
+
 Mutations are not protected by a general cross-process writer lock. Avoid
 concurrent writers to the same store. Memory is agent-writable data, not trusted
 instructions; do not store secrets.
