@@ -1,9 +1,38 @@
 import { realpathSync, statSync } from "node:fs";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveStores, type Scope, type StorePaths } from "./store.ts";
 import { resolveProjectRoot, type ProjectRootPolicy } from "./project-root.ts";
+import { storeHasContent } from "./migration.ts";
+
+export type ShadowedBankKind = "worktree" | "subdirectory";
+
+export interface ShadowedBank {
+  /** Existing store directory ignored by `repo-shared`. */
+  dir: string;
+  /** Canonical directory that held that bank. */
+  root: string;
+  /** A linked worktree root or a plain repository subdirectory. */
+  kind: ShadowedBankKind;
+}
+
+export type ProjectStoresResolution =
+  | {
+      status: "resolved";
+      /** Canonical project root selected by the policy. */
+      root: string;
+      /** Canonical target before policy mapping. */
+      target: string;
+      policy: ProjectRootPolicy;
+      explicit: boolean;
+      stores: Record<Scope, StorePaths>;
+      /** Existing banks skipped by `repo-shared`; reported, never modified. */
+      shadows: ShadowedBank[];
+    }
+  | { status: "error"; message: string };
+
+export type ResolvedProjectStores = Extract<ProjectStoresResolution, { status: "resolved" }>;
 
 type WorkspaceResult =
   | { status: "resolved"; root: string; stores: Record<Scope, StorePaths> }
@@ -73,17 +102,85 @@ export function resolveWorkspaceStores(
   }
 }
 
+async function hasGitMarker(directory: string): Promise<boolean> {
+  try {
+    await lstat(join(directory, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Find existing banks skipped by `repo-shared` between the requested target
+ * and the canonical repository root. A bank on a directory with a `.git` marker
+ * is a linked worktree; any other is a plain subdirectory. Reads only.
+ */
+export async function detectShadowedBanks(
+  target: string,
+  root: string,
+  globalDir: string,
+  configDirName: string,
+): Promise<ShadowedBank[]> {
+  if (target === root) return [];
+  const shadows: ShadowedBank[] = [];
+  let current = target;
+  while (current !== root) {
+    const local = resolveStores(current, globalDir, configDirName).local;
+    try {
+      if (await storeHasContent(local)) {
+        shadows.push({
+          root: current,
+          dir: local.dir,
+          kind: await hasGitMarker(current) ? "worktree" : "subdirectory",
+        });
+      }
+    } catch {
+      // An unreadable old bank must not hide resolution or status.
+    }
+    if (await hasGitMarker(current)) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return shadows;
+}
+
+/**
+ * Accurate warnings for banks ignored by `repo-shared`. Neither store is
+ * modified automatically; remediation differs for linked worktrees and plain
+ * subdirectories.
+ */
+export function shadowWarnings(
+  shadows: readonly ShadowedBank[],
+  canonicalDir: string,
+): string[] {
+  return shadows.map((bank) => {
+    const base = `existing ${
+      bank.kind === "worktree" ? "linked-worktree" : "subdirectory"
+    } memory bank at ${bank.dir} is ignored by the repo-shared policy; canonical project bank is ${canonicalDir}. `;
+    const keep = bank.kind === "worktree"
+      ? `Keep it with the worktree-isolated project-root policy or an explicit root at ${bank.root}. `
+      : `worktree-isolated does not keep subdirectory banks; use the directory project-root policy or pass ${bank.root} as an explicit root to read it. `;
+    return base +
+      "Existing stores are left unchanged. " + keep +
+      `To consolidate, back up both stores, merge facts and notes into the canonical store manually, verify them, and archive or remove ${bank.dir} yourself ` +
+      "(memory_migrate only converts legacy .pi/memory with pi-remember.json and refuses an initialized target).";
+  });
+}
+
 /**
  * Resolve project stores with the shared project-root policy. The canonical
  * workspace root is attached to the local `StorePaths`; the global store path
- * is independent of project root resolution.
+ * is independent of project root resolution. Existing banks skipped by
+ * `repo-shared` are reported in `shadows` and never modified.
  */
 export async function resolveProjectStores(
   cwd: string,
   globalDir: string,
   configDirName: string,
   options: ResolveProjectStoresOptions = {},
-): Promise<WorkspaceResult> {
+): Promise<ProjectStoresResolution> {
   let target: string;
   let explicit: boolean;
   if (options.root !== undefined) {
@@ -97,15 +194,32 @@ export async function resolveProjectStores(
     target = resolve(cwd);
     explicit = options.explicit === true;
   }
+  const policy = options.policy ?? "repo-shared";
   const resolved = await resolveProjectRoot(target, {
-    policy: options.policy,
+    policy,
     explicit,
     configDirName,
   });
   if (resolved.status === "error") return resolved;
   const stores = resolveStores(resolved.root, globalDir, configDirName);
   workspaceRoots.set(stores.local, resolved.root);
-  return { status: "resolved", root: resolved.root, stores };
+  let canonicalTarget = resolved.root;
+  let shadows: ShadowedBank[] = [];
+  if (policy === "repo-shared") {
+    const directory = await resolveProjectRoot(target, { policy: "directory" });
+    if (directory.status === "error") return directory;
+    canonicalTarget = directory.root;
+    shadows = await detectShadowedBanks(canonicalTarget, resolved.root, globalDir, configDirName);
+  }
+  return {
+    status: "resolved",
+    root: resolved.root,
+    target: canonicalTarget,
+    policy,
+    explicit,
+    stores,
+    shadows,
+  };
 }
 
 /** Canonical workspace root attached to a local store, or its legacy path fallback. */

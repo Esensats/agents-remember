@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import {
+  advertiseRoot,
   describeCounts,
   EMPTY_SNAPSHOT_TEXT,
   nestedBankReminder,
@@ -136,7 +138,9 @@ function projectedRememberMatches(sessionManager: unknown, expected: string): bo
  */
 async function migrationNotice(cwd: string, config: RememberConfig): Promise<string> {
   try {
-    const detection = await detectForWorkspace(cwd, config);
+    const resolved = await storesFor(cwd, config);
+    if (resolved.status !== "resolved") return "";
+    const detection = await detectForWorkspace(resolved.root, config);
     if (!detection) return "";
     const targetVersion = await readStoreVersion({ dir: detection.target });
     if (targetVersion !== null) return "";
@@ -183,35 +187,90 @@ export default function (pi: ExtensionAPI) {
   /** The notices, oldest first, as one block; `""` when there are none. */
   const nestedBlock = (): string => [...nestedNotices.values()].join("\n\n");
 
+  /** Canonicalize a path-like tool value against the session workspace. */
+  const canonicalInputPath = async (cwd: string, value: string): Promise<string> => {
+    const candidate = resolve(cwd, value);
+    try {
+      return await realpath(candidate);
+    } catch {
+      // The path may not exist yet: canonicalize the nearest existing ancestor.
+      const remainder: string[] = [];
+      let current = candidate;
+      while (true) {
+        const parent = dirname(current);
+        if (parent === current) return candidate;
+        remainder.unshift(basename(current));
+        current = parent;
+        try {
+          return join(await realpath(current), ...remainder);
+        } catch {
+          // Keep walking up.
+        }
+      }
+    }
+  };
+
   /**
    * Tell the model about the bank of a nested workspace it just started
    * touching, once per session and never after it has read that bank. A nested
    * bank is invisible otherwise: the snapshot only lists its path and counts,
    * and a model does not read a bank it was never told it is inside.
    */
-  const noteTouchedBanks = (toolName: string, input: Record<string, unknown>): void => {
+  const noteTouchedBanks = async (
+    toolName: string,
+    input: Record<string, unknown>,
+    cwd: string,
+  ): Promise<void> => {
     if (!config.nested || nestedStores.length === 0) return;
+    const inside = (value: string, root: string): boolean =>
+      value === root || value.startsWith(root + sep);
     // A read of a bank is the goal: the notice did its work and goes away.
     const readRoot = toolName.startsWith("memory_") && typeof input.root === "string" ? input.root.trim() : "";
     if (readRoot) {
+      const canonicalRead = await canonicalInputPath(cwd, readRoot);
       for (const store of nestedStores) {
-        if (readRoot.endsWith(store.rel) || readRoot === store.root) nestedNotices.delete(store.rel);
+        if (inside(canonicalRead, store.root)) nestedNotices.delete(store.rel);
       }
     }
-    const values = PATH_FIELDS.map((field) => input[field]).filter((value): value is string => typeof value === "string");
+    const values = PATH_FIELDS.map((field) => input[field])
+      .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
     if (values.length === 0) return;
+    const touchedPaths = new Set<string>();
+    for (const field of PATH_FIELDS) {
+      const value = input[field];
+      if (typeof value !== "string" || value.trim().length === 0) continue;
+      if (field === "command") {
+        for (const token of value.match(/"[^"]*"|'[^']*'|\S+/g) ?? []) {
+          const cleaned = token.replace(/^["']|["']$/g, "");
+          if (!cleaned || cleaned.startsWith("-")) continue;
+          touchedPaths.add(await canonicalInputPath(cwd, cleaned));
+        }
+      } else {
+        touchedPaths.add(await canonicalInputPath(cwd, value));
+      }
+    }
     for (const store of nestedStores) {
       if (nestedNotices.has(store.rel) || nestedNotices.size >= MAX_NESTED_NOTICES) continue;
-      const touched = values.some((value) => value.includes(store.root) || value.includes(`${store.rel}/`) || value.trimEnd() === store.rel);
-      if (touched) nestedNotices.set(store.rel, nestedBankReminder(store.rel, describeCounts(store.facts, store.notes)));
+      const touched = [...touchedPaths].some((path) => inside(path, store.root));
+      if (touched) {
+        nestedNotices.set(store.rel, nestedBankReminder(store.rel, describeCounts(store.facts, store.notes), advertiseRoot(store)));
+      }
     }
   };
 
-  pi.on("tool_call", async (event) => {
+  pi.on("tool_call", async (event, ctx) => {
     try {
-      // The event union is host-defined per tool; only these two fields matter here.
-      const record = event as unknown as { toolName?: string; input?: Record<string, unknown> };
-      noteTouchedBanks(record.toolName ?? "", record.input ?? {});
+      // The event union is host-defined per tool; only these fields matter here.
+      const record = event as unknown as {
+        toolName?: string;
+        input?: Record<string, unknown>;
+        cwd?: unknown;
+      };
+      const context = ctx as unknown as { cwd?: unknown } | undefined;
+      const cwd = typeof context?.cwd === "string" ? context.cwd
+        : typeof record.cwd === "string" ? record.cwd
+        : process.cwd();
+      await noteTouchedBanks(record.toolName ?? "", record.input ?? {}, cwd);
     } catch {
       // Advisory only: never block a tool call on it.
     }
@@ -269,7 +328,13 @@ export default function (pi: ExtensionAPI) {
   /** Recompute the change block after a memory write, so the next request is current. */
   const refreshReminder = async (cwd: string): Promise<void> => {
     try {
-      const inputs = await readSnapshotInputs(storesFor(cwd, config), config, cwd);
+      const resolved = await storesFor(cwd, config);
+      if (resolved.status !== "resolved") {
+        reminder = "";
+        pending = null;
+        return;
+      }
+      const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
       reminder = ledger.has(sessionKey)
         ? ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText })
         : "";
@@ -292,7 +357,12 @@ export default function (pi: ExtensionAPI) {
     if (config.autoInject) restoreFrozen(ctx);
     // Adopt a store that already exists without a marker (e.g. a copied tree),
     // and surface an invalid version instead of injecting nothing silently.
-    const stores = storesFor(ctx.cwd, config);
+    const resolved = await storesFor(ctx.cwd, config);
+    if (resolved.status === "error") {
+      if (ctx.hasUI) ctx.ui.notify(`pi-remember: local memory unavailable: ${resolved.message}`, "warning");
+      return;
+    }
+    const stores = resolved.stores;
     for (const scope of ["global", "local"] as const) {
       try {
         await withFileMutationQueue(stores[scope].memoryFile, () => ensureStoreVersion(stores[scope]));
@@ -323,10 +393,17 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     sessionKey = keyOf(ctx);
-    const inputs = await readSnapshotInputs(storesFor(ctx.cwd, config), config, ctx.cwd);
+    const resolved = await storesFor(ctx.cwd, config);
+    if (resolved.status === "error") {
+      delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
+      reminder = "";
+      pending = null;
+      return;
+    }
+    const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
     nestedStores = inputs.nested?.stores ?? [];
 
-    const live = renderSnapshot(inputs, config, basename(ctx.cwd)).text;
+    const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
     let frozen = ledger.text(sessionKey);
     if (frozen === null) {
       // Freeze only real content: an empty store leaves nothing at the head to
@@ -356,7 +433,7 @@ export default function (pi: ExtensionAPI) {
     // sign that memory exists is a tool schema, and a fresh workspace is exactly
     // where a first fact would be worth writing. An unreadable store is not
     // empty, so it never gets this line.
-    const storeAbsent = !existsSync(storesFor(ctx.cwd, config).local.memoryFile);
+    const storeAbsent = !existsSync(resolved.stores.local.memoryFile);
     const text = frozen ?? (live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : "");
     if (text) event.systemPromptOptions.sections[SNAPSHOT_SECTION] = text;
     else delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
@@ -444,10 +521,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   registerMemoryCommand(pi, {
-    status: async (ctx) => statusText(storesFor(ctx.cwd, config), config, ctx.cwd),
+    status: async (ctx) => {
+      const resolved = await storesFor(ctx.cwd, config);
+      if (resolved.status === "error") return `pi-remember: ${resolved.message}`;
+      return statusText(resolved, config);
+    },
     migrate: async (ctx) => {
-      const detection = await detectForWorkspace(ctx.cwd, config);
-      if (!detection) return `No legacy memory store found for ${ctx.cwd}.`;
+      const resolved = await storesFor(ctx.cwd, config);
+      if (resolved.status === "error") return `pi-remember: ${resolved.message}`;
+      const detection = await detectForWorkspace(resolved.root, config);
+      if (!detection) return `No legacy memory store found for ${resolved.root}.`;
       try {
         const report = await migrate({ source: detection.source, target: detection.target });
         return formatReport(report);

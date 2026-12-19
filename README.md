@@ -91,9 +91,10 @@ packages/opencode/   @seangle/opencode-remember   OpenCode server plugin
 ```
 
 Every adapter is a thin shell over the same engine, and all default to
-`<workspace>/.agents/memory`, so a workspace's memory is shared between the
+`<project-root>/.agents/memory`, so a workspace's memory is shared between the
 harnesses. The global store stays harness-owned: DSH uses `$DSH_HOME/memory`,
-Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`.
+Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`;
+its path is independent of project-root resolution.
 
 ### Core
 
@@ -107,6 +108,7 @@ Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`.
 | `discover.ts` | bounded, cached search for child workspaces with a bank of their own |
 | `delta.ts` | the frozen baseline of a session, the `<system_reminder>` block for a later change, and the advance past a delivered block |
 | `text.ts` | the tool descriptions, prompts, section wording and fact-limit draft helpers every adapter shares |
+| `project-root.ts` | canonical project-root policies shared by every adapter and CLI |
 | `workspace.ts` | root validation, store resolution, initialization, the write guard |
 | `migration.ts` | `remember.json` version marker; refuses unmarked content instead of adopting it |
 
@@ -116,7 +118,7 @@ directories it is handed.
 ### Store
 
 ```
-<workspace>/.agents/memory/
+<project-root>/.agents/memory/
   MEMORY.md                         # one-line facts with <!-- 2026-10-23T03:09Z [8hex] --> comments
   notes/<YYYY-MM-DD>-<slug>.md      # frontmatter: description, memory-id, created-date, last-modified-date (minute-precision ISO)
   remember.json                     # {"version": 1} store marker
@@ -127,7 +129,46 @@ directories it is handed.
 ```
 
 `dirName` is configurable; every adapter defaults to `.agents`, so the workspace
-store is shared. A workspace with no store at all is not a dead end: the first
+store is shared.
+
+#### Project-root policy
+
+All adapters and the CLI resolve a project through one shared rule (default
+`repo-shared`). A normal Git checkout, any subdirectory in it, and every linked
+worktree resolve to the main repository's working-tree root. A genuinely
+separate nested Git repository or submodule resolves to its own root; a
+non-Git directory resolves to itself. An explicit `root` that is itself a Git
+working-tree root, lies outside Git, or already has `<dirName>/memory` stays
+exactly that directory; an explicit subdirectory without its own bank follows
+the selected policy.
+
+The policy is switchable where the host allows configuration: Pi reads
+`REMEMBER_PROJECT_ROOT_POLICY`, OpenCode and DSH accept `projectRootPolicy`, and
+the CLI accepts `--project-root-policy` or `REMEMBER_PROJECT_ROOT_POLICY`.
+Values are `repo-shared` (default), `worktree-isolated` (a linked worktree uses
+its own working-tree root), and `directory` (the target directory itself).
+Unknown policy values are rejected with a clear error instead of falling back
+silently.
+
+No resolution moves, merges or deletes anything, and existing store bytes stay
+untouched. If `repo-shared` skips an older linked-worktree or subdirectory bank
+that still has content, `memory_status` (and CLI warnings) reports both the
+canonical store and the ignored store path, and distinguishes the two cases:
+
+- A linked-worktree bank stays reachable with the `worktree-isolated` project-root policy
+  or an explicit root at the worktree directory.
+- A plain subdirectory bank is not kept by `worktree-isolated`; use
+  the `directory` project-root policy or pass that subdirectory as an explicit root to
+  read it.
+
+To consolidate either kind, back up both stores, merge facts and notes into the
+canonical store manually (or reread the ignored bank and write missing entries
+with the canonical root), verify the result, then archive or remove the old
+directory yourself. `memory_migrate` does not merge two current stores: it only
+converts supported legacy `.pi/memory` stores with `pi-remember.json`, and it
+refuses an already initialized target.
+
+A workspace with no store at all is not a dead end: the first
 write creates the store, and a read treats it as empty instead of failing, so
 global memory stays reachable and a first attempt never teaches the model that
 the tool is broken (`REMEMBER_AUTO_INIT=0` restores an explicit `memory_init`). A session's snapshot is rendered once and then held
@@ -191,10 +232,16 @@ changes; `memory_read` and `status` show the links. Notes never carry
 ### Nested banks and cache-safe injection
 
 A workspace can hold child workspaces with stores of their own
-(`repos/<name>/.agents/memory`). `discover.ts` finds them and the snapshot lists
-them — path, fact count, note count — under `## Nested workspace memory`. Their
-facts are never merged into the parent block; the model reads one on purpose
-with `memory_read({root: "repos/<name>"})`.
+(`repos/<name>/.agents/memory`). `discover.ts` finds them below the resolved
+project root (scanning an already-resolved root exactly, without climbing again);
+under `repo-shared` it skips linked worktrees that map back to the main
+repository and keeps separate nested repositories and non-Git banks. The
+snapshot lists each bank — relative label plus advertised absolute canonical
+root, fact count, note count — under `## Nested workspace memory`, and Pi's
+just-in-time reminder uses the same absolute root. Their facts are never merged
+into the parent block; the model reads one on purpose with
+`memory_read({root: "<advertised absolute path>"})`, which also works from a
+repository subdirectory.
 
 The section header is an instruction, not a syntax note: it names the trigger
 ("before you change code in one") and the exact call. The Pi adapter also
@@ -315,7 +362,7 @@ CLI adds exactly one, `@earendil-works/pi-tui`, loaded lazily only by `browse`, 
 
 ```sh
 npm run build     # or: node scripts/build.mjs
-npm test          # 331 tests: core, migrators, CLI, Pi and OpenCode adapters
+npm test          # 502 tests: core, migrators, CLI, Pi, OpenCode and DSH adapters
 npm run check       # build, then the same tests
 npm run test:packed # isolated tarball install + compiled adapter integration tests
 npm run pack        # validated release tarballs in artifacts/
@@ -364,7 +411,8 @@ npm run build && npm run smoke
   consent.
 - **Command** — `/memory [status|migrate]`.
 - **Config** — `dirName` (`.agents`), `globalDir` (`$DSH_HOME/memory` when empty),
-  `injectCharsGlobal`, `injectCharsLocal`, `autoInject`, `autoInit`.
+  `projectRootPolicy` (`repo-shared`), `injectCharsGlobal`, `injectCharsLocal`,
+  `autoInject`, `autoInit`.
 
 ```yaml
 - id: remember
@@ -413,7 +461,8 @@ channel.
 - **Command** — `/memory [status|migrate|update]`; `update` sends the incremental
   review prompt as a follow-up turn.
 - **Config** — `REMEMBER_DIR_NAME` (`.agents`), `REMEMBER_GLOBAL_DIR`
-  (`~/.pi/agent/memory`), `REMEMBER_INJECT_CHARS_GLOBAL`, `REMEMBER_INJECT_CHARS_LOCAL`,
+  (`~/.pi/agent/memory`), `REMEMBER_PROJECT_ROOT_POLICY` (`repo-shared`),
+  `REMEMBER_INJECT_CHARS_GLOBAL`, `REMEMBER_INJECT_CHARS_LOCAL`,
   `REMEMBER_AUTO_INJECT` (`1` by default), `REMEMBER_AUTO_INIT` (`1` by default).
 
 ```sh
@@ -439,7 +488,9 @@ object; `@opencode/plugin` supplies types only.
   step, and compaction cannot remove it. Bytes stay identical while the store is
   unchanged, keeping prefix caches warm.
 - **Workspace** — the session's `location.directory`, not the plugin's load
-  location, so `session_move` and worktrees resolve to their own local store.
+  location. Under `repo-shared` (default), `session_move` inside a repository and
+  linked worktrees resolve to the main repository bank; set
+  `projectRootPolicy` to `worktree-isolated` or `directory` to change that.
 - **Tools** — the same ten tools, with a per-`MEMORY.md` promise queue and bounded
   output; recoverable failures return text instead of throwing across the boundary.
 - **Migration** — the same `<remember-migration>` notice once per session when a
@@ -447,12 +498,13 @@ object; `@opencode/plugin` supplies types only.
 - **Command** — `/memory [status|migrate]`, answered with a synthetic message so
   no model turn starts.
 - **Config** — plugin options in `opencode.json(c)`: `dirName` (`.agents`),
-  `globalDir` (`$XDG_DATA_HOME/opencode/memory`), `injectCharsGlobal`,
-  `injectCharsLocal`, `autoInject`, `autoInit`.
+  `globalDir` (`$XDG_DATA_HOME/opencode/memory`), `projectRootPolicy`
+  (`repo-shared`), `injectCharsGlobal`, `injectCharsLocal`, `autoInject`,
+  `autoInit`.
 
 ## Status
 
-- 331 tests pass (249 core, 6 migrators, 37 CLI, 20 Pi adapter, 19 OpenCode adapter).
+- 502 tests pass (360 core, 7 migrators, 46 CLI, 44 Pi adapter, 30 OpenCode adapter, 15 DSH adapter).
 - Adapter suites pass end to end against fake hosts: all ten tools, duplicate
   handling, update → forget → restore round-trip, workspace/root isolation,
   snapshot injection and stability, legacy detection, dry-run migration,

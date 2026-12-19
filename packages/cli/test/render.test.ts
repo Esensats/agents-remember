@@ -18,7 +18,7 @@ test("thousands separators are locale independent", () => {
 
 test("summary renders stores, versions and snapshot sizes", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const summary = await summarize(ctx, false);
   const text = renderSummary(summary, plain);
   assert.match(text, /^remember /);
@@ -33,14 +33,14 @@ test("summary renders stores, versions and snapshot sizes", async () => {
 
 test("style adds ANSI only when colour is enabled", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const summary = await summarize(ctx, false);
   assert.match(renderSummary(summary, createStyle(true)), /\x1b\[/);
 });
 
 test("listing groups facts, notes and dangling references", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const text = renderListing(await loadListing(ctx, "local"), plain);
   assert.match(text, /facts \(2\)/);
   assert.ok(text.includes(FACT_ONE));
@@ -53,7 +53,7 @@ test("listing groups facts, notes and dangling references", async () => {
 
 test("show renders a note body and a fact line", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const note = renderShow(await readItem(ctx, NOTE_ID, "local"), plain);
   assert.match(note, new RegExp(`^note ${NOTE_ID} \\[local\\]`));
   assert.match(note, /## Layout/);
@@ -64,7 +64,7 @@ test("show renders a note body and a fact line", async () => {
 
 test("search output and empty results", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const hits = renderSearch(await runSearch(ctx, "proxy", "local", 10), plain);
   assert.match(hits, /1 hit for "proxy"/);
   assert.match(hits, /4f4cadfe/);
@@ -74,7 +74,7 @@ test("search output and empty results", async () => {
 
 test("snapshot prints the block verbatim, recovery lists records", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
   assert.equal(renderSnapshot(snapshot, plain), snapshot.text);
   const recovery = renderRecovery(await readRecovery(ctx, "local"), plain);
@@ -84,7 +84,7 @@ test("snapshot prints the block verbatim, recovery lists records", async () => {
 
 test("JSON projections are stable and serializable", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const listing = await loadListing(ctx, "local");
   const summary = summaryJson(await summarize(ctx, false)) as Record<string, unknown>;
   assert.equal(typeof summary.workspace, "string");

@@ -6,7 +6,7 @@ import { NOTE_DESCRIPTION, NOTE_ID, NOTE_REL, makeFixture } from "./fixtures.ts"
 
 async function data() {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const listing = await loadListing(ctx, "both");
   return createExplorerData(listing, await loadBodies(listing), ".agents");
 }

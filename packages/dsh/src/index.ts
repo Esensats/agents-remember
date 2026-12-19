@@ -4,7 +4,13 @@ import { basename } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
-import { EMPTY_SNAPSHOT_TEXT, SnapshotLedger, ensureStoreVersion, readStoreVersion } from "@seangle/remember-core";
+import {
+  EMPTY_SNAPSHOT_TEXT,
+  SnapshotLedger,
+  ensureStoreVersion,
+  parseProjectRootPolicy,
+  readStoreVersion,
+} from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
 import { CommandDefinitionId } from "@deepseek-ai/dsh-commands/brand";
 import { SNAPSHOT_KIND, storesFor, type RememberConfig } from "./context.ts";
@@ -35,6 +41,11 @@ export const Config = z.object({
   injectCharsGlobal: z.number().default(3000),
   injectCharsLocal: z.number().default(3000),
   autoInject: z.boolean().default(true),
+  projectRootPolicy: z.union([
+    z.const("repo-shared"),
+    z.const("worktree-isolated"),
+    z.const("directory"),
+  ]).default("repo-shared"),
   nested: z.boolean().default(true),
   nestedDepth: z.number().default(2),
   injectCharsNested: z.number().default(600),
@@ -76,6 +87,7 @@ function visibleSnapshotDigests(agent: {
  * every earlier byte stays where the cache remembers it.
  */
 export function apply(ctx: any, config: RememberConfig) {
+  config = { ...config, projectRootPolicy: parseProjectRootPolicy(config.projectRootPolicy, "repo-shared") };
   const cwdOf = async (exec: ToolExec): Promise<string> => {
     if (exec.agent === undefined) throw new Error("this tool requires an owning agent session");
     return ctx.workingDirectory.ensure(exec.agent, exec.signal);
@@ -117,9 +129,14 @@ export function apply(ctx: any, config: RememberConfig) {
     handler: async (invocation: any) => {
       const cwd = await ctx.workingDirectory.ensure(invocation.agent, invocation.signal);
       const input = invocation.rawInput.trim().toLowerCase();
+      if (input !== "" && input !== "status" && input !== "migrate") {
+        return { kind: "error", text: "Usage: /memory [status|migrate]" };
+      }
+      const resolved = await storesFor(cwd, config);
+      if (resolved.status === "error") return { kind: "error", text: resolved.message };
       if (input === "migrate") {
         try {
-          const detection = await detectForWorkspace(cwd, config);
+          const detection = await detectForWorkspace(resolved.root, config);
           if (!detection) return { kind: "error", text: "No legacy memory store found to migrate." };
           const report = await migrate({ source: detection.source, target: detection.target });
           return { kind: "success", text: formatReport(report) };
@@ -127,8 +144,7 @@ export function apply(ctx: any, config: RememberConfig) {
           return { kind: "error", text: `Migration refused: ${(error as Error).message}` };
         }
       }
-      if (input !== "" && input !== "status") return { kind: "error", text: "Usage: /memory [status|migrate]" };
-      return { kind: "success", text: await statusText(storesFor(cwd, config), config, cwd) };
+      return { kind: "success", text: await statusText(resolved, config) };
     },
   });
 
@@ -146,7 +162,9 @@ export function apply(ctx: any, config: RememberConfig) {
     // Pi migrated stores at session start; here the first step of a turn is the
     // equivalent point. Failures downgrade to "inject nothing", never to a
     // broken request.
-    const stores = storesFor(cwd, config);
+    const resolved = await storesFor(cwd, config);
+    if (resolved.status !== "resolved") return decision;
+    const stores = resolved.stores;
     for (const scope of ["global", "local"] as const) {
       try {
         await ensureStoreVersion(stores[scope]);
@@ -165,8 +183,8 @@ export function apply(ctx: any, config: RememberConfig) {
     const key = keyFor(agent);
     if (step !== 1 && seen.size > 0 && ledger.has(key)) return decision;
 
-    const inputs = await readSnapshotInputs(stores, config, cwd);
-    const live = renderSnapshot(inputs, config, basename(cwd)).text;
+    const inputs = await readSnapshotInputs(stores, config, resolved.root);
+    const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
     const frozen = ledger.text(key);
     if (frozen !== null) {
       // Only what is new since the injected snapshot: the head never changes,
@@ -190,7 +208,7 @@ export function apply(ctx: any, config: RememberConfig) {
     // store at all still needs a cue, otherwise the only sign that memory exists
     // is a tool schema, and a fresh workspace is exactly where a first fact would
     // be worth writing. An unreadable store is not empty, so it never gets it.
-    const storeAbsent = !existsSync(storesFor(cwd, config).local.memoryFile);
+    const storeAbsent = !existsSync(stores.local.memoryFile);
     const head = live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : live;
     if (head === "") return decision;
 
@@ -204,7 +222,7 @@ export function apply(ctx: any, config: RememberConfig) {
     // without consent.
     let notice = "";
     try {
-      const detection = await detectForWorkspace(cwd, config);
+      const detection = await detectForWorkspace(resolved.root, config);
       const targetVersion = detection ? await readStoreVersion({ dir: detection.target }) : null;
       if (detection && targetVersion === null) {
         const where = detection.source === detection.target

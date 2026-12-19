@@ -3,13 +3,19 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
-import { resolveProjectRoot, type ProjectRootPolicy } from "../src/project-root.ts";
+import {
+  parseProjectRootPolicy,
+  projectRootPolicyError,
+  resolveProjectRoot,
+  type ProjectRootPolicy,
+} from "../src/project-root.ts";
 import { resolveStores } from "../src/store.ts";
-import { resolveProjectStores, workspaceRootOf } from "../src/workspace.ts";
+import { resolveProjectStores, shadowWarnings, workspaceRootOf } from "../src/workspace.ts";
 import {
   createProjectRootConformanceFixture,
   gitAvailable,
   PROJECT_ROOT_CONFORMANCE_CASES,
+  writeConformanceBank,
 } from "./fixtures/project-root-conformance.ts";
 
 async function tempBase(t: TestContext): Promise<string> {
@@ -254,11 +260,72 @@ test("project root: symlinked workspace resolves to the canonical repository roo
   const globalDir = join(base, "global");
   const resolved = await resolveProjectStores(alias, globalDir, ".agents", { root: join(alias, "sub") });
   assert.equal(resolved.status, "resolved");
-  if (resolved.status === "resolved") {
+  const session = await resolveProjectStores(alias, globalDir, ".agents");
+  assert.equal(session.status, "resolved");
+  if (resolved.status === "resolved" && session.status === "resolved") {
     const canonicalRepo = await realpath(join(base, "repo"));
     assert.equal(resolved.root, canonicalRepo);
     assert.equal(resolved.stores.local.dir, join(canonicalRepo, ".agents", "memory"));
     assert.equal(workspaceRootOf(resolved.stores.local), canonicalRepo);
+    assert.equal(session.root, canonicalRepo);
+    assert.deepEqual(session.stores, resolved.stores);
+    assert.equal(resolved.explicit, true);
+    assert.equal(session.explicit, false);
+    assert.equal(resolved.target, join(canonicalRepo, "sub"));
+    assert.equal(session.target, canonicalRepo);
   }
-  assert.deepEqual(await resolveProjectStores(alias, globalDir, ".agents"), resolved);
+});
+
+test("project root: shared policy validation reports unknown values clearly", () => {
+  assert.equal(parseProjectRootPolicy(undefined), "repo-shared");
+  assert.equal(parseProjectRootPolicy(null), "repo-shared");
+  assert.equal(parseProjectRootPolicy("worktree-isolated"), "worktree-isolated");
+  assert.equal(projectRootPolicyError("directory"), null);
+  const message = projectRootPolicyError("bogus");
+  assert.ok(message);
+  assert.match(message!, /Unknown project root policy: "bogus"/);
+  assert.match(message!, /repo-shared, worktree-isolated, directory/);
+  assert.throws(() => parseProjectRootPolicy("bogus"), /Unknown project root policy/);
+  assert.throws(() => parseProjectRootPolicy(""), /Unknown project root policy/);
+  assert.throws(() => parseProjectRootPolicy(42), /Unknown project root policy/);
+});
+
+test("project root: repo-shared shadows report worktree and subdirectory banks accurately without writes", async (t) => {
+  const fixture = await conformanceFixture(t);
+  if (!fixture) return;
+  const { paths, base } = fixture;
+  const globalDir = join(base, "global-unused");
+  const wtDir = join(paths.repoWt!, ".agents", "memory");
+  const wtBefore = await readFile(join(wtDir, "MEMORY.md"));
+
+  const wt = await resolveProjectStores(paths.repoWt!, globalDir, ".agents", { policy: "repo-shared" });
+  assert.equal(wt.status, "resolved");
+  if (wt.status !== "resolved") return;
+  assert.equal(wt.root, paths.repo);
+  assert.deepEqual(wt.shadows, [{ root: paths.repoWt, dir: wtDir, kind: "worktree" }]);
+  const wtWarning = shadowWarnings(wt.shadows, wt.stores.local.dir).join("\n");
+  assert.match(wtWarning, new RegExp(`linked-worktree memory bank at ${wtDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(wtWarning, /canonical project bank is .*repo\/\.agents\/memory/);
+  assert.match(wtWarning, /worktree-isolated project-root policy/);
+  assert.match(wtWarning, /back up both stores/);
+  assert.match(wtWarning, /memory_migrate only converts legacy \.pi\/memory with pi-remember\.json and refuses an initialized target/);
+  assert.deepEqual(await readFile(join(wtDir, "MEMORY.md")), wtBefore);
+
+  // A plain subdirectory bank is classified separately and is not kept by worktree-isolated.
+  const subDir = join(paths.repoSub!, ".agents", "memory");
+  await writeConformanceBank(paths.repoSub!, ["Subdirectory bank fact."]);
+  const subBefore = await readFile(join(subDir, "MEMORY.md"));
+  const sub = await resolveProjectStores(paths.repoSub!, globalDir, ".agents", { policy: "repo-shared" });
+  assert.equal(sub.status, "resolved");
+  if (sub.status !== "resolved") return;
+  assert.equal(sub.root, paths.repo);
+  assert.deepEqual(sub.shadows, [{ root: paths.repoSub, dir: subDir, kind: "subdirectory" }]);
+  const subWarning = shadowWarnings(sub.shadows, sub.stores.local.dir).join("\n");
+  assert.match(subWarning, /subdirectory memory bank/);
+  assert.match(subWarning, /worktree-isolated does not keep subdirectory banks/);
+  assert.match(subWarning, /directory project-root policy/);
+  assert.match(subWarning, new RegExp(`pass ${paths.repoSub!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} as an explicit root`));
+  assert.match(subWarning, /refuses an initialized target/);
+  assert.deepEqual(await readFile(join(subDir, "MEMORY.md")), subBefore);
+  await assertAbsent(globalDir);
 });

@@ -23,7 +23,9 @@ function createMigrationNotice() {
   return async function migrationNotice(sessionID: string, cwd: string, config: RememberConfig): Promise<string> {
     if (noticed.has(sessionID)) return "";
     try {
-      const detection = await detectForWorkspace(cwd, config);
+      const resolved = await storesFor(cwd, config);
+      if (resolved.status !== "resolved") return "";
+      const detection = await detectForWorkspace(resolved.root, config);
       if (!detection) return "";
       const targetVersion = await readStoreVersion({ dir: detection.target });
       if (targetVersion !== null) return "";
@@ -103,17 +105,19 @@ export default {
           } catch (error) {
             return reply(`remember: cannot resolve this session's workspace: ${(error as Error).message}`);
           }
+          const resolved = await storesFor(cwd, config);
+          if (resolved.status === "error") return reply(`pi-remember: ${resolved.message}`);
           if (input === "migrate") {
             try {
-              const detection = await detectForWorkspace(cwd, config);
-              if (!detection) return reply(`No legacy memory store found for ${cwd}.`);
+              const detection = await detectForWorkspace(resolved.root, config);
+              if (!detection) return reply(`No legacy memory store found for ${resolved.root}.`);
               const report = await migrate({ source: detection.source, target: detection.target });
               return reply(formatReport(report));
             } catch (error) {
               return reply(`Migration refused: ${(error as Error).message}`);
             }
           }
-          return reply(await statusText(storesFor(cwd, config), config, cwd));
+          return reply(await statusText(resolved, config));
         },
       });
     });
@@ -128,7 +132,9 @@ export default {
       if (!config.autoInject) return;
       try {
         const cwd = await cwdOf(event.sessionID);
-        const stores = storesFor(cwd, config);
+        const resolved = await storesFor(cwd, config);
+        if (resolved.status !== "resolved") return;
+        const stores = resolved.stores;
 
         // Adopt a copied tree that is missing only its marker; a failure
         // downgrades to "inject nothing", never to a broken request.
@@ -140,15 +146,15 @@ export default {
           }
         }
 
-        const inputs = await readSnapshotInputs(stores, config, cwd);
+        const inputs = await readSnapshotInputs(stores, config, resolved.root);
         // A session that moved workspace starts over: its store is another one.
-        if (frozenAt.get(event.sessionID) !== cwd) {
+        if (frozenAt.get(event.sessionID) !== resolved.root) {
           ledger.forget(event.sessionID);
           delivered.delete(event.sessionID);
-          frozenAt.set(event.sessionID, cwd);
+          frozenAt.set(event.sessionID, resolved.root);
         }
 
-        const live = renderSnapshot(inputs, config, basename(cwd)).text;
+        const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
         let frozen = ledger.text(event.sessionID);
         if (frozen === null) {
           // Freeze only real content: an empty store leaves nothing at the head

@@ -1,4 +1,9 @@
-import type { Scope } from "@seangle/remember-core";
+import {
+  isProjectRootPolicy,
+  projectRootPolicyError,
+  type ProjectRootPolicy,
+  type Scope,
+} from "@seangle/remember-core";
 
 export type ScopeFilter = Scope | "both";
 export type CommandName =
@@ -28,6 +33,7 @@ export interface CliArgs {
   root: string | undefined;
   globalDir: string | undefined;
   dirName: string;
+  projectRootPolicy: ProjectRootPolicy;
   json: boolean;
   color: boolean;
   limit: number;
@@ -56,6 +62,7 @@ function validDirName(value: string): boolean {
   return value !== "." && value !== ".." && /^[A-Za-z0-9._-]+$/.test(value);
 }
 
+
 function value(argv: string[], index: number, flag: string): { value: string; next: number } {
   const arg = argv[index];
   const inline = arg.indexOf("=");
@@ -80,6 +87,14 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   let globalDir: string | undefined;
   let dirName = env.REMEMBER_DIR_NAME?.trim() || ".agents";
   if (!validDirName(dirName)) throw new UsageError("--dir-name must be a single path segment.");
+  const envPolicy = env.REMEMBER_PROJECT_ROOT_POLICY?.trim();
+  let projectRootPolicy: ProjectRootPolicy = "repo-shared";
+  if (envPolicy) {
+    if (!isProjectRootPolicy(envPolicy)) {
+      throw new UsageError(`REMEMBER_PROJECT_ROOT_POLICY: ${projectRootPolicyError(envPolicy)}`);
+    }
+    projectRootPolicy = envPolicy;
+  }
   let json = false;
   let color = true;
   let limit = 20;
@@ -144,6 +159,15 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       index = parsed.next;
       continue;
     }
+    if (arg === "--project-root-policy" || arg.startsWith("--project-root-policy=")) {
+      const parsed = value(argv, index, "--project-root-policy");
+      if (!isProjectRootPolicy(parsed.value)) {
+        throw new UsageError(`--project-root-policy: ${projectRootPolicyError(parsed.value)}`);
+      }
+      projectRootPolicy = parsed.value;
+      index = parsed.next;
+      continue;
+    }
     if (arg === "--limit" || arg.startsWith("--limit=")) {
       const parsed = value(argv, index, "--limit");
       const parsedLimit = Number.parseInt(parsed.value, 10);
@@ -164,5 +188,5 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   const required = REQUIRED_POSITIONAL[command];
   if (required && !rest[0]) throw new UsageError(`remember ${command} needs ${required}.`);
 
-  return { command, positional: rest, scope, root, globalDir, dirName, json, color, limit, wrap, stats, nested, nestedDepth };
+  return { command, positional: rest, scope, root, globalDir, dirName, projectRootPolicy, json, color, limit, wrap, stats, nested, nestedDepth };
 }

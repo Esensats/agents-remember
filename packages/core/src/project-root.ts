@@ -40,7 +40,8 @@ type MarkerScan =
   | { status: "malformed"; at: string }
   | { status: "found"; at: string; marker: Exclude<GitMarker, { kind: "none" } | { kind: "malformed" }> };
 
-const POLICIES: readonly ProjectRootPolicy[] = ["repo-shared", "worktree-isolated", "directory"];
+/** Root policies in documentation order. */
+export const PROJECT_ROOT_POLICIES: readonly ProjectRootPolicy[] = ["repo-shared", "worktree-isolated", "directory"];
 const DEFAULT_CONFIG_DIR = ".agents";
 
 function isMissingError(error: unknown): boolean {
@@ -48,8 +49,28 @@ function isMissingError(error: unknown): boolean {
     (error.code === "ENOENT" || error.code === "ENOTDIR");
 }
 
-function validPolicy(value: unknown): value is ProjectRootPolicy {
-  return typeof value === "string" && (POLICIES as readonly string[]).includes(value);
+/** True when `value` is one of the supported project-root policies. */
+export function isProjectRootPolicy(value: unknown): value is ProjectRootPolicy {
+  return typeof value === "string" && (PROJECT_ROOT_POLICIES as readonly string[]).includes(value);
+}
+
+/** Clear error for an unsupported policy value, or `null` when it is valid. */
+export function projectRootPolicyError(value: unknown): string | null {
+  if (isProjectRootPolicy(value)) return null;
+  return `Unknown project root policy: ${JSON.stringify(value)}. Use one of: ${PROJECT_ROOT_POLICIES.join(", ")}.`;
+}
+
+/**
+ * Validate a configured policy. Missing (`undefined` or `null`) uses `fallback`;
+ * any other unsupported value throws with the shared error message.
+ */
+export function parseProjectRootPolicy(
+  value: unknown,
+  fallback: ProjectRootPolicy = "repo-shared",
+): ProjectRootPolicy {
+  if (value === undefined || value === null) return fallback;
+  if (isProjectRootPolicy(value)) return value;
+  throw new Error(projectRootPolicyError(value)!);
 }
 
 /** Read a `.git` marker without following a broken link or guessing its shape. */
@@ -216,9 +237,8 @@ export async function resolveProjectRoot(
     return { status: "error", message: "Project root must not contain NUL characters." };
   }
   const policy = options.policy ?? "repo-shared";
-  if (!validPolicy(policy)) {
-    return { status: "error", message: `Unknown project root policy: ${JSON.stringify(policy)}.` };
-  }
+  const policyError = projectRootPolicyError(policy);
+  if (policyError !== null) return { status: "error", message: policyError };
   const configDirName = options.configDirName ?? DEFAULT_CONFIG_DIR;
   const explicit = options.explicit === true;
 
@@ -227,10 +247,10 @@ export async function resolveProjectRoot(
   try {
     canonical = await realpath(candidate);
     if (!(await stat(canonical)).isDirectory()) {
-      return { status: "error", message: `Project root is not a directory: ${JSON.stringify(candidate)}.` };
+      return { status: "error", message: `Workspace root is not a directory: ${JSON.stringify(candidate)}.` };
     }
   } catch (error) {
-    return { status: "error", message: `Cannot resolve project root ${JSON.stringify(candidate)}: ${String(error)}` };
+    return { status: "error", message: `Cannot resolve workspace root ${JSON.stringify(candidate)}: ${String(error)}` };
   }
 
   if (policy === "directory") return { status: "resolved", root: canonical };

@@ -37,13 +37,35 @@ register the same `memory_*` tools. Keep memory stores: they live separately.
 
 | Scope | Default path |
 |---|---|
-| Local | `<workspace>/.agents/memory`—shared with compatible agent adapters |
+| Local | `<project-root>/.agents/memory` — shared with compatible agent adapters |
 | Global | `~/.pi/agent/memory`—Pi-owned |
 
 Facts live in `MEMORY.md`; notes live in `notes/<date>-<slug>.md` with validated
 `description`, `memory-id`, `created-date`, and `last-modified-date` frontmatter.
 The `remember.json` marker records store format version 1. Updates and deletions
 produce recovery records for conflict-aware undo.
+
+Project memory uses the shared **`repo-shared`** root policy by default: a Git
+repository, any subdirectory of it, and linked worktrees share the main
+working-tree bank. Separate nested repositories and non-Git directories keep
+their own banks. Set `REMEMBER_PROJECT_ROOT_POLICY=worktree-isolated` to give a
+linked worktree its own bank, or `directory` to use the exact target directory.
+An explicit `root` that is a Git working-tree root, is outside Git, or already
+has `.agents/memory` stays that exact directory. Unknown policy values are
+rejected at load with a clear error. Existing stores are never moved, merged or
+deleted. When `repo-shared` ignores an older bank that still has content,
+`memory_status` reports both paths and distinguishes the cases:
+
+- A linked-worktree bank stays reachable with `REMEMBER_PROJECT_ROOT_POLICY=worktree-isolated`
+  or an explicit root at that worktree.
+- A plain subdirectory bank is not kept by `worktree-isolated`; use
+  `REMEMBER_PROJECT_ROOT_POLICY=directory` or pass it as an explicit root.
+
+To merge either bank into the canonical store, back up both stores, copy or
+rewrite missing facts and notes manually, verify them, then archive or remove
+the old directory yourself. `memory_migrate` only converts legacy `.pi/memory`
+stores with `pi-remember.json` and refuses an initialized target, so it cannot
+merge an existing `.agents/memory` bank.
 
 Facts and a derived note catalogue enter the named `remember` system-prompt
 section. Note bodies remain on disk until read or searched. Each scope has a
@@ -93,12 +115,16 @@ JSONL file as well as in the memory store. Custom entries do not enter model
 context. Keep session files private as you would the memory stores.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
-are listed under `## Nested workspace memory` with their path, fact count, and
-note count, under a header that says when to read one. Their facts are never
-merged into the parent block; use `memory_read({root: "repos/<name>"})` to read
-one. When a tool touches a path inside such a bank, Pi names that bank once in a
-`<system_reminder>`, with the exact call, and the notice goes away after the
-session reads the bank.
+are discovered below the resolved project root and listed under
+`## Nested workspace memory` with their relative label, advertised absolute
+canonical root, fact count, and note count, under a header that says when to
+read one. Their facts are never merged into the parent block; use
+`memory_read({root: "<advertised absolute path>"})` to read one from any
+repository subdirectory. When a tool touches a path inside such a bank, Pi names
+that bank once in a `<system_reminder>` with the advertised absolute root, and
+the notice goes away after the session reads the bank. Under `repo-shared`,
+discovery skips linked worktrees mapped to the main repository while keeping
+separate nested repositories and non-Git banks.
 
 A workspace with no store at all still learns that memory exists: the section
 carries one short paragraph naming `memory_write` and `memory_store`. Such a
@@ -137,7 +163,9 @@ A local store is created by the first write (`REMEMBER_AUTO_INIT=1`, the
 default); `memory_init` remains for creating one on purpose. Local reads work
 before it exists and report `(missing)`. Global memory needs no initialization.
 Optional `root` selects another existing workspace's local memory for that call;
-it does not change the session workspace or global memory. A memo ID identifies knowledge; a recovery ID identifies an undo record.
+it routes through the explicit-target rule (a Git working-tree root, non-Git
+directory, or existing bank stays itself; an explicit subdirectory follows the
+project-root policy). It does not change the session workspace or global memory. A memo ID identifies knowledge; a recovery ID identifies an undo record.
 Read before updating and preserve unrelated content.
 
 Search is lexical, with exact tokens, field weighting, phrase/coverage boosts,
@@ -172,7 +200,10 @@ unmarked stores or automatically convert old formats on reads.
 Migration copies current facts and valid notes from `.pi/memory` to
 `.agents/memory`, preserving memo IDs and note paths and leaving the source
 intact. Invalid notes and duplicate IDs are skipped and reported. Existing
-target stores are refused, not merged.
+target stores are refused, not merged. Under `repo-shared`, omitted older banks
+are reported with both paths: keep a linked-worktree bank with
+`worktree-isolated` or its explicit root, keep a subdirectory bank with
+`directory` or its explicit root, or back up and merge facts and notes manually.
 
 **Recovery history and old migration backups are not copied.** Keep the source
 if you need them. Do not mix old and new writers: the separate local stores will
@@ -217,6 +248,7 @@ with the new engine. Do not use the old extension against this store afterward.
 |---|---|
 | `REMEMBER_DIR_NAME` | `.agents` (workspace configuration directory, not a store path) |
 | `REMEMBER_GLOBAL_DIR` | `~/.pi/agent/memory` |
+| `REMEMBER_PROJECT_ROOT_POLICY` | `repo-shared` (`worktree-isolated` or `directory`) |
 | `REMEMBER_INJECT_CHARS_GLOBAL` | `3000` |
 | `REMEMBER_INJECT_CHARS_LOCAL` | `3000` |
 | `REMEMBER_AUTO_INJECT` | `1` |

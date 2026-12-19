@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { truncateTail, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import {
+  advertisedNestedScan,
   appendEntry,
   assertCurrentStoreVersion,
   buildSnapshot,
@@ -24,7 +25,6 @@ import {
   readMemo,
   resolveNotePath,
   stateFromCatalogue,
-  resolveWorkspaceStores,
   restoreEntry,
   ROOT_PARAMETER_TEXT,
   SCOPE_READ_TEXT,
@@ -41,10 +41,12 @@ import {
   UPDATE_REPLACE_PARAMETER_TEXT,
   resolveUpdate,
   searchStores,
+  shadowWarnings,
   statMemory,
   updateMemo,
   validNoteSlug,
   workspaceAccessError,
+  workspaceRootOf,
   writeNote,
   type MemoryEntry,
   type NestedScan,
@@ -55,7 +57,13 @@ import {
 } from "@seangle/remember-core";
 import { detectMigrations, migrate, type MigrationReport } from "@seangle/remember-migrators";
 import { Type } from "typebox";
-import { expandHome, legacySource, storesFor, type RememberConfig } from "./context.ts";
+import {
+  expandHome,
+  legacySource,
+  storesFor,
+  type RememberConfig,
+  type ResolvedStores,
+} from "./context.ts";
 
 const READ_CAP = { maxBytes: 20_000, maxLines: 400 };
 const NOTE_CAP = { maxBytes: 30_000, maxLines: 600 };
@@ -149,7 +157,9 @@ export function formatReport(report: MigrationReport & { plan?: { source: string
   return lines.join("\n");
 }
 
-export async function statusText(stores: Record<Scope, StorePaths>, config: RememberConfig, cwd: string): Promise<string> {
+export async function statusText(resolved: ResolvedStores, config: RememberConfig): Promise<string> {
+  const stores = resolved.stores;
+  const root = resolved.root;
   const lines: string[] = [];
   for (const scope of ["global", "local"] as const) {
     const stat = await statMemory(stores[scope]);
@@ -157,13 +167,16 @@ export async function statusText(stores: Record<Scope, StorePaths>, config: Reme
       ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s)`
       : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}`);
   }
-  const snapshot = await snapshotFor(stores, config, basename(cwd), cwd);
-  lines.push(`injected snapshot (current session: ${cwd}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
+  for (const warning of shadowWarnings(resolved.shadows, stores.local.dir)) {
+    lines.push(`warning: ${warning}`);
+  }
+  const snapshot = await snapshotFor(stores, config, basename(root), root);
+  lines.push(`injected snapshot (current session: ${resolved.target}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
   lines.push(`the session keeps its first snapshot and receives later changes as <system_reminder> blocks, ${config.deltaChars} chars each at most`);
-  lines.push(`config: dirName=${config.dirName}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
-  const scan = config.nested ? await nestedFor(cwd, config) : undefined;
+  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${config.projectRootPolicy}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
+  const scan = config.nested ? await nestedFor(root, config) : undefined;
   if (config.nested) {
-    lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${cwd}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
+    lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${root}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
       `${scan?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
     for (const store of scan?.stores ?? []) {
       lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile})`);
@@ -174,12 +187,14 @@ export async function statusText(stores: Record<Scope, StorePaths>, config: Reme
   return lines.join("\n");
 }
 
-/** Scan the workspace's children for banks of their own; never throws. */
-export async function nestedFor(cwd: string, config: RememberConfig): Promise<NestedScan | undefined> {
+/** Scan the canonical workspace root's children for banks of their own; never throws. */
+export async function nestedFor(root: string, config: RememberConfig): Promise<NestedScan | undefined> {
   if (!config.nested) return undefined;
-  return discoverNestedStores(cwd, {
+  return discoverNestedStores(root, {
     dirName: config.dirName,
     depth: config.nestedDepth,
+    policy: config.projectRootPolicy,
+    rootIsResolved: true,
   });
 }
 
@@ -195,7 +210,7 @@ export interface SnapshotInputs {
 export async function readSnapshotInputs(
   stores: Record<Scope, StorePaths>,
   config: RememberConfig,
-  cwd: string,
+  _cwd: string,
 ): Promise<SnapshotInputs> {
   const read = async (store: StorePaths) => {
     try {
@@ -205,16 +220,17 @@ export async function readSnapshotInputs(
       return null;
     }
   };
+  const root = workspaceRootOf(stores.local);
   const [globalCatalogue, localCatalogue, nested] = await Promise.all([
     read(stores.global),
     read(stores.local),
-    nestedFor(cwd, config),
+    nestedFor(root, config),
   ]);
   const local = localCatalogue ?? { text: "", facts: [], notes: [] };
   return {
     globalText: globalCatalogue?.text ?? "",
     localText: local.text,
-    state: stateFromCatalogue(local, nested),
+    state: stateFromCatalogue(local, advertisedNestedScan(nested)),
     nested,
   };
 }
@@ -231,7 +247,7 @@ export function renderSnapshot(
     maxNestedChars: config.injectCharsNested,
     // Pi wraps a named system-prompt section in <remember> itself.
     wrap: false,
-  }, inputs.nested);
+  }, advertisedNestedScan(inputs.nested));
 }
 
 /** Build the live snapshot from both stores; never throws on a missing or invalid store. */
@@ -249,10 +265,10 @@ export function toolSpecs(ctx: ToolContext) {
   const queue: MutationQueue = (path, operation) => withFileMutationQueue(path, operation);
 
   /** Resolve stores for one call without changing the session's injected memory. */
-  const targetStores = (root: string | undefined, scopes: Scope[], exec: ToolExec) =>
+  const targetStores = async (root: string | undefined, scopes: Scope[], exec: ToolExec) =>
     scopes.includes("local")
-      ? resolveWorkspaceStores(exec.cwd, ctx.config.globalDir, ctx.config.dirName, root)
-      : { status: "resolved" as const, root: exec.cwd, stores: storesFor(exec.cwd, ctx.config) };
+      ? storesFor(exec.cwd, ctx.config, root !== undefined ? { root } : {})
+      : storesFor(exec.cwd, ctx.config);
 
   /**
    * Validate after acquiring the queue, check for a no-op before creating a
@@ -358,7 +374,7 @@ export function toolSpecs(ctx: ToolContext) {
       promptGuidelines: [...TOOL_COPY.memory_init.promptGuidelines],
       parameters: Type.Object({ root: ROOT_PARAMETER }),
       async execute(args: { root?: string }, exec: ToolExec): Promise<ToolResult> {
-        const target = targetStores(args.root, ["local"], exec);
+        const target = await targetStores(args.root, ["local"], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores.local;
         const mutation = await mutate(target.stores, "local", () => initializeMemory(store), false);
@@ -394,7 +410,7 @@ export function toolSpecs(ctx: ToolContext) {
           supersedes = resolvedSupersedes.ids;
         }
         const scope = args.scope ?? "local";
-        const target = targetStores(args.root, [scope], exec);
+        const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
         const mutation = await mutate(target.stores, scope,
@@ -436,7 +452,7 @@ export function toolSpecs(ctx: ToolContext) {
         if (args.slug !== undefined && !validNoteSlug(args.slug)) return failure("Invalid slug: use 1–80 letters/digits separated by hyphens, without date, path or extension.");
         if (args.title.length > MAX_DESCRIPTION) return failure(`Title too long (${args.title.length} chars, max ${MAX_DESCRIPTION}).`);
         const scope = args.scope ?? "local";
-        const target = targetStores(args.root, [scope], exec);
+        const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
         const mutation = await mutate(target.stores, scope, () => writeNote(store, args.title, args.content, args.slug));
@@ -469,7 +485,7 @@ export function toolSpecs(ctx: ToolContext) {
         const resolved = resolveUpdate(args);
         if (resolved.status === "error") return failure(resolved.message);
         const scope = args.scope ?? "local";
-        const target = targetStores(args.root, [scope], exec);
+        const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
         const mutation = await mutate(target.stores, scope, () => updateMemo(store, args.id, resolved.update, queue));
@@ -498,7 +514,7 @@ export function toolSpecs(ctx: ToolContext) {
       }),
       async execute(args: { id?: string; query?: string; path?: string; scope?: string; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const scopes = resolveScopes(args.scope);
-        const target = targetStores(args.root, scopes, exec);
+        const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
         const preparationError = await prepareReads(target.stores, scopes);
         if (preparationError) return failure(preparationError);
@@ -562,7 +578,7 @@ export function toolSpecs(ctx: ToolContext) {
       }),
       async execute(args: { query: string; scope?: string; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const scopes = resolveScopes(args.scope);
-        const target = targetStores(args.root, scopes, exec);
+        const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
         const preparationError = await prepareReads(target.stores, scopes);
         if (preparationError) return failure(preparationError);
@@ -586,7 +602,7 @@ export function toolSpecs(ctx: ToolContext) {
       }),
       async execute(args: { text: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const scope = args.scope ?? "local";
-        const target = targetStores(args.root, [scope], exec);
+        const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
         const mutation = await mutate(target.stores, scope, () => forgetEntries(store, args.text, queue), true, {
@@ -619,7 +635,7 @@ export function toolSpecs(ctx: ToolContext) {
       }),
       async execute(args: { recoveryId: string; scope?: string; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const scopes = resolveScopes(args.scope);
-        const target = targetStores(args.root, scopes, exec);
+        const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
         const result = await restoreEntry(
           target.stores,
@@ -643,9 +659,9 @@ export function toolSpecs(ctx: ToolContext) {
       promptSnippet: TOOL_COPY.memory_status.promptSnippet,
       parameters: Type.Object({ root: ROOT_PARAMETER }),
       async execute(args: { root?: string }, exec: ToolExec): Promise<ToolResult> {
-        const target = targetStores(args.root, ["local"], exec);
+        const target = await targetStores(args.root, ["local"], exec);
         if (target.status === "error") return failure(target.message);
-        return { text: await statusText(target.stores, ctx.config, target.root) };
+        return { text: await statusText(target, ctx.config) };
       },
     },
     {
@@ -660,7 +676,9 @@ export function toolSpecs(ctx: ToolContext) {
         root: ROOT_PARAMETER,
       }),
       async execute(args: { source?: string; target?: string; dryRun?: boolean; root?: string }, exec: ToolExec): Promise<ToolResult> {
-        const cwd = args.root?.trim() ? resolve(exec.cwd, expandHome(args.root.trim())) : exec.cwd;
+        const resolved = await storesFor(exec.cwd, ctx.config, args.root !== undefined ? { root: args.root } : {});
+        if (resolved.status === "error") return failure(resolved.message);
+        const cwd = resolved.root;
         const explicit = Boolean(args.source?.trim() || args.target?.trim());
         let source = args.source?.trim() ? resolve(cwd, expandHome(args.source.trim())) : legacySource(cwd);
         let target = args.target?.trim() ? resolve(cwd, expandHome(args.target.trim())) : join(cwd, ctx.config.dirName, "memory");

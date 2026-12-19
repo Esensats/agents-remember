@@ -19,7 +19,7 @@ test("CLI summary and show report superseded facts and links", async (t) => {
   const fixture = await makeFixture();
   t.after(() => rm(dirname(fixture.root), { recursive: true, force: true }));
   await writeStore(fixture.local, { index: INDEX });
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
 
   const summary = await summarize(ctx, false);
   assert.equal(summary.local.superseded, 1);
