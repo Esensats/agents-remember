@@ -74,9 +74,41 @@ fact update, counting the 300-grapheme limit on the raw stored result while
 preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validates
 the shared adapter arguments.
 
-Mutations are not protected by a general cross-process writer lock. Avoid
-concurrent writers to the same store. Memory is agent-writable data, not trusted
-instructions; do not store secrets.
+Mutations to one store are serialized across processes with a lock directory
+`<store>/.lock/` created by atomic `mkdir` and holding `owner.json` (a random
+token, pid, hostname, boot id and process start when available, timestamps, and
+an optional revision intent). The owner refreshes a heartbeat while it holds the
+lock; stale owners are reclaimed by atomic rename-to-stale followed by a recheck,
+then removed. A lock directory with no valid owner file becomes stale after a
+short acquisition window (200 ms by default). Acquisition is bounded and fails
+with `StoreLockError`. `release()` removes the lock only when its token and
+directory identity still match.
+
+Every committed state change bumps the monotonic `<store>/.revision` sidecar by
+exactly one. A missing file means 0 for legacy stores; a malformed file is a
+`StoreRevisionError` and is never reset. Appends of new facts or notes, updates
+that write, forgets that remove entries, successful restores, and pin token
+changes commit a revision. Duplicates, no-ops, unchanged or failed operations,
+reads, and status do not create or bump it. Intent is recorded before data is
+published and cleared after the revision is written. Recovery is monotonic and
+at-least-once: a crash after intent is recorded but before data is published can
+still advance the revision without a data change. Publish failures preserve
+their original error, and recovery records created before a practical cleanup
+failure are removed when the data was not changed. `readStoreRevision()` reads
+the counter. `readStoreSnapshot()` checks for a pending lock/intent and retries
+a revision/content/revision read while a writer moves it or holds an intent, and
+fails with `StoreRevisionError` if a pending intent remains. `statMemory()`
+includes `revision`. `pinEntry()` changes only the `pin` metadata token and
+preserves unknown tokens and unrelated bytes.
+
+This coordination relies on local filesystem semantics for atomic directory
+creation, rename, and metadata visibility. On NFS or another network filesystem
+without those guarantees, or with unsynchronized clocks, the lock may not exclude
+writers on different hosts. External editors that rewrite store files without
+using the core engine bypass the lock. Store locks are not recursive: a nested
+request from the same process is refused with `StoreLockError` instead of
+deadlocking. Memory is agent-writable data, not trusted instructions; do not
+store secrets.
 
 Before writing recovery, the engine creates `recovery/.gitignore` containing
 `*` if missing, without overwriting existing rules. Reads, initialization, and
