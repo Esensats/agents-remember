@@ -3,10 +3,24 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveStores, type Scope, type StorePaths } from "./store.ts";
+import { resolveProjectRoot, type ProjectRootPolicy } from "./project-root.ts";
 
 type WorkspaceResult =
   | { status: "resolved"; root: string; stores: Record<Scope, StorePaths> }
   | { status: "error"; message: string };
+
+export interface ResolveProjectStoresOptions {
+  /** Root policy. Defaults to `repo-shared`. */
+  policy?: ProjectRootPolicy;
+  /** True when the target was supplied explicitly by a tool. */
+  explicit?: boolean;
+  /**
+   * Explicit target workspace path, resolved against `cwd` with `~`, `~/` and
+   * shell-home forms expanded. When present it is treated as explicit unless
+   * `explicit: false` is passed.
+   */
+  root?: string;
+}
 
 type InitializationResult =
   | { status: "initialized" | "existing" }
@@ -20,7 +34,22 @@ function errorCode(error: unknown): string | undefined {
     typeof error.code === "string" ? error.code : undefined;
 }
 
-/** Resolve only existing workspaces; resolution itself never creates anything. */
+function expandedWorkspaceInput(input: string): { value: string } | { error: string } {
+  if (!input.trim()) return { error: "Workspace root must not be blank." };
+  if (input.includes("\0")) return { error: "Workspace root must not contain NUL characters." };
+  if (input.startsWith("~") && input !== "~" && !input.startsWith("~/")) {
+    return { error: "Unsupported workspace root: use ~ or ~/path, not ~username." };
+  }
+  const value = input === "~" ? homedir() : input.startsWith("~/")
+    ? join(homedir(), input.slice(2)) : input;
+  return { value };
+}
+
+/**
+ * Legacy directory-only resolver. It canonicalizes the selected directory and
+ * uses it as the bank root without applying Git repository or worktree rules.
+ * Prefer `resolveProjectStores` for project memory.
+ */
 export function resolveWorkspaceStores(
   cwd: string,
   globalDir: string,
@@ -28,14 +57,9 @@ export function resolveWorkspaceStores(
   root?: string,
 ): WorkspaceResult {
   const input = root ?? cwd;
-  if (!input.trim()) return { status: "error", message: "Workspace root must not be blank." };
-  if (input.includes("\0")) return { status: "error", message: "Workspace root must not contain NUL characters." };
-  if (input.startsWith("~") && input !== "~" && !input.startsWith("~/")) {
-    return { status: "error", message: "Unsupported workspace root: use ~ or ~/path, not ~username." };
-  }
-  const expanded = input === "~" ? homedir() : input.startsWith("~/")
-    ? join(homedir(), input.slice(2)) : input;
-  const candidate = root === undefined ? resolve(cwd) : resolve(cwd, expanded);
+  const normalized = expandedWorkspaceInput(input);
+  if ("error" in normalized) return { status: "error", message: normalized.error };
+  const candidate = root === undefined ? resolve(cwd) : resolve(cwd, normalized.value);
   try {
     const canonicalRoot = realpathSync(candidate);
     if (!statSync(canonicalRoot).isDirectory()) {
@@ -49,9 +73,47 @@ export function resolveWorkspaceStores(
   }
 }
 
-function workspaceRoot(store: StorePaths): string {
+/**
+ * Resolve project stores with the shared project-root policy. The canonical
+ * workspace root is attached to the local `StorePaths`; the global store path
+ * is independent of project root resolution.
+ */
+export async function resolveProjectStores(
+  cwd: string,
+  globalDir: string,
+  configDirName: string,
+  options: ResolveProjectStoresOptions = {},
+): Promise<WorkspaceResult> {
+  let target: string;
+  let explicit: boolean;
+  if (options.root !== undefined) {
+    const normalized = expandedWorkspaceInput(options.root);
+    if ("error" in normalized) return { status: "error", message: normalized.error };
+    target = resolve(cwd, normalized.value);
+    explicit = options.explicit ?? true;
+  } else {
+    const normalized = expandedWorkspaceInput(cwd);
+    if ("error" in normalized) return { status: "error", message: normalized.error };
+    target = resolve(cwd);
+    explicit = options.explicit === true;
+  }
+  const resolved = await resolveProjectRoot(target, {
+    policy: options.policy,
+    explicit,
+    configDirName,
+  });
+  if (resolved.status === "error") return resolved;
+  const stores = resolveStores(resolved.root, globalDir, configDirName);
+  workspaceRoots.set(stores.local, resolved.root);
+  return { status: "resolved", root: resolved.root, stores };
+}
+
+/** Canonical workspace root attached to a local store, or its legacy path fallback. */
+export function workspaceRootOf(store: StorePaths): string {
   return workspaceRoots.get(store) ?? dirname(dirname(store.dir));
 }
+
+const workspaceRoot = workspaceRootOf;
 
 function canonicalRootError(store: StorePaths): string | null {
   const root = workspaceRoot(store);
