@@ -162,6 +162,32 @@ stored result, including whitespace). Memo ID, timestamp, `pin` token, trailing
 whitespace and the rest of the file stay byte-identical, and the recovery format
 is unchanged, so `memory_restore` restores the earlier line exactly.
 
+A saved fact also reports up to three similar existing facts in the same scope
+without blocking the write. Similarity uses Unicode-aware token containment
+(NFKC normalization; Cyrillic and CJK facts included, with CJK runs compared as
+character bigrams). The calibrated threshold is 60% of the shorter token set
+with at least two shared content tokens; this rejects single-token and generic
+50% overlap false positives (for example unrelated facts sharing only a generic
+phrase), so pairs below the threshold get no warning. Notes and exact duplicates
+are excluded, and ties rank deterministically. To record that a new or edited
+fact replaces old facts, pass `supersedes: ["<id>"]` to `memory_write` or
+`memory_update`. Links are additive whitespace-delimited `supersedes <id>`
+tokens in the fact's metadata comment beside `pin`; punctuation such as
+`note-supersedes-tree` is untouched. Targets are validated against existing
+facts in the same scope (notes, self, missing and cross-scope targets are
+refused). `memory_read` by ID shows `Supersedes` and `Superseded by` lines,
+`memory_status` and the CLI summary count superseded facts. An update that
+changes only links still writes recovery and can be restored like any update.
+Forgetting an old fact by its ID strips supersedes pairs from query matching, so
+its replacement stays and the link becomes stale until the old fact is restored.
+Injected snapshots add no extra link marker, but each fact's raw metadata
+comment still appears there, so a linked fact's snapshot comment includes the
+`supersedes <id>` tokens just as it shows `pin`; `memory_search` and catalogue
+reads add no markers. **Known limit:** a metadata-only `supersedes` change is
+not reported by the `<system_reminder>` delta, which tracks fact text and pin
+changes; `memory_read` and `status` show the links. Notes never carry
+`supersedes`.
+
 ### Nested banks and cache-safe injection
 
 A workspace can hold child workspaces with stores of their own
@@ -258,11 +284,11 @@ target is refused, never merged. When source and target are the same directory
 
 | Capability | State |
 |---|---|
-| Facts (`memory_write`, ≤300 graphemes, trimmed-draft overflow hint, duplicate + cross-scope warning) | yes |
+| Facts (`memory_write`, ≤300 graphemes, trimmed-draft overflow hint, duplicate + cross-scope warning, same-scope similar warning, supersedes links) | yes |
 | Notes (`memory_store`, four-field frontmatter, slug rules, date prefix) | yes |
 | Catalogue reads, ID reads, path reads, substring filter | yes |
 | Ranked lexical search with matching-passage counts | yes |
-| In-place update (content, or literal find/replace for one fact) with preserved identity and recovery ID | yes |
+| In-place update (content, literal find/replace, or supersedes links for one fact) with preserved identity and recovery ID | yes |
 | Forget with recoverable snapshots | yes |
 | Restore / undo, refusing later edits | yes |
 | Status: paths, counts, bytes, recoveries, snapshot size | yes |

@@ -4,6 +4,22 @@
 
 ### Added
 
+- `memory_write` reports up to three similar existing facts in the same scope
+  with their IDs and lines, plus a hint to revise one with `memory_update` or
+  record a replacement with `supersedes`; saving is never blocked. The existing
+  cross-scope similar warning stays separate.
+- `memory_write` and `memory_update` accept an optional `supersedes` array of
+  fact IDs. Links are additive `supersedes <id>` metadata tokens beside `pin`,
+  validated to existing facts in the same scope (notes, self, missing and
+  cross-scope targets are refused, and notes never carry links). `memory_read`
+  by ID marks `Supersedes` / `Superseded by`, `memory_status` counts superseded
+  facts, metadata-only updates are recoverable, and forgetting an old fact by
+  ID keeps its replacement. Similarity is Unicode-aware (Cyrillic/CJK included)
+  with a 60% token-containment threshold that rejects single-token and generic
+  50% overlap false positives. Snapshots add no extra link marker (the raw
+  metadata comment still shows `supersedes <id>`); search adds no marker. Known
+  limit: metadata-only link changes are not reported by the delta reminder.
+
 - `memory_update` accepts `find` and `replace` as an alternative to `content`
   for facts. The edit is literal, must match exactly once, refuses notes and
   newlines in `find` or `replace`, counts the 300-grapheme limit on the raw

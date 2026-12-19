@@ -600,3 +600,49 @@ describe("migrate and status", () => {
     assert.match(host.synthetics.at(-1)!, /Usage: \/memory/);
   });
 });
+
+describe("facts: similar warning and supersedes", () => {
+  test("uses consistent schemas, similar output, links, read markers, and status", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+    const write = host.tools.get("memory_write")!.input.properties!;
+    assert.equal(write.supersedes?.type, "array");
+    assert.equal((write.supersedes as { items?: JsonSchema } | undefined)?.items?.type, "string");
+    assert.equal(host.tools.get("memory_update")!.input.properties!.supersedes?.type, "array");
+
+    const first = await host.call("memory_write", { content: "Deploy target is production server." });
+    const oldId = memoId(first);
+    const second = await host.call("memory_write", { content: "Deploy target is staging server." });
+    const secondText = success(second);
+    assert.match(secondText, /Similar fact\(s\) already in local memory/);
+    assert.ok(secondText.includes(`[${oldId}]`), secondText);
+    assert.match(secondText, /memory_update/);
+    assert.match(secondText, /supersedes/);
+    const newId = /Memo ID: ([a-f0-9]{8})/i.exec(secondText)![1];
+
+    const updated = await host.call("memory_update", { id: newId, supersedes: [oldId] });
+    assert.match(success(updated), /Updated memo/);
+    assert.match(await readFile(memoryFile(root), "utf8"), new RegExp(`\\[${newId}\\] supersedes ${oldId}`));
+    assert.match(success(await host.call("memory_read", { id: oldId })), new RegExp(`Superseded by \\[${newId}\\]\\.`));
+    assert.match(success(await host.call("memory_read", { id: newId })), new RegExp(`Supersedes \\[${oldId}\\]\\.`));
+    assert.match(success(await host.call("memory_status")), /1 superseded/);
+
+    failure(await host.call("memory_write", { content: "Bad link fact.", supersedes: "nope" }), /array/);
+    failure(await host.call("memory_write", { content: "Bad link fact.", supersedes: ["ffffffff"] }), /not found as an existing fact/);
+    const note = await host.call("memory_store", { title: "Deploy runbook notes", content: "Body", slug: "deploy-runbook" });
+    const noteId = memoId(note);
+    failure(await host.call("memory_write", { content: "Bad link fact.", supersedes: [noteId] }), /is a note/);
+    failure(await host.call("memory_update", { id: newId, supersedes: [newId] }), /cannot supersede itself/);
+    failure(await host.call("memory_update", { id: noteId, supersedes: [oldId] }), /Notes cannot carry supersedes/);
+
+    const forgot = await host.call("memory_forget", { text: oldId });
+    const forgetText = success(forgot);
+    assert.match(forgetText, /Removed 1/);
+    const forgetRecovery = /Recovery id: ([a-f0-9]{8})/i.exec(forgetText)![1];
+    assert.match(success(await host.call("memory_read", { id: newId })), new RegExp(`Supersedes \\[${oldId}\\]\\.`));
+    assert.doesNotMatch(await readFile(memoryFile(root), "utf8"), /Deploy target is production server\./);
+    assert.match(success(await host.call("memory_forget", { text: oldId })), /No entries matching/);
+    assert.match(success(await host.call("memory_restore", { recoveryId: forgetRecovery })), /Restored 1/);
+  });
+});

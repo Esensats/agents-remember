@@ -1,19 +1,17 @@
 import { existsSync, realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { sep } from "node:path";
+import { tokenize } from "./text.ts";
 import {
   entryId, noteReference, parseEntries, readMemoryText, readNotes, resolveNotePath,
   type MemoId, type Scope, type StorePaths,
 } from "./store.ts";
 
-const STOPWORDS = new Set([
-  "the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on",
-  "with", "as", "at", "by", "it", "its", "this", "that", "these", "those",
-  "be", "was", "were", "been", "do", "does", "did", "i", "we", "you", "he",
-  "she", "they", "my", "your", "our", "their", "should", "would", "could",
-  "can", "will", "not", "no", "yes", "if", "then", "than", "so", "but",
-  "from", "into", "about", "what", "when", "where", "which", "who", "how",
-]);
+const normalize = (text: string): string => text.normalize("NFKC").toLowerCase();
+const words = (text: string): string[] => normalize(text).match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
+
+export { tokenize };
+export { findSimilarFacts } from "./store.ts";
 
 export interface SearchHit {
   scope: Scope;
@@ -24,13 +22,6 @@ export interface SearchHit {
   score: number;
   /** Matching body lines in the note; at least 1 for description-only hits. */
   matchLines: number;
-}
-
-const normalize = (text: string): string => text.normalize("NFKC").toLowerCase();
-const words = (text: string): string[] => normalize(text).match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
-
-export function tokenize(query: string): string[] {
-  return words(query).filter((t) => t.length >= 2 && !STOPWORDS.has(t));
 }
 
 interface Query {

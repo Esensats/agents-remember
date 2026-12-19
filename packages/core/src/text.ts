@@ -15,6 +15,22 @@
 /** Maximum fact length, counted in user-perceived characters (graphemes). */
 export const FACT_LIMIT = 300;
 
+const STOPWORDS = new Set([
+  "the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on",
+  "with", "as", "at", "by", "it", "its", "this", "that", "these", "those",
+  "be", "was", "were", "been", "do", "does", "did", "i", "we", "you", "he",
+  "she", "they", "my", "your", "our", "their", "should", "would", "could",
+  "can", "will", "not", "no", "yes", "if", "then", "than", "so", "but",
+  "from", "into", "about", "what", "when", "where", "which", "who", "how",
+]);
+
+/** Lowercase, normalized words of two or more characters, without stopwords. */
+export function tokenize(text: string): string[] {
+  const normalized = text.normalize("NFKC").toLowerCase();
+  const words = normalized.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? [];
+  return words.filter((word) => word.length >= 2 && !STOPWORDS.has(word));
+}
+
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** Collapse runs of whitespace and trim, as fact storage does. */
@@ -100,6 +116,8 @@ export const UPDATE_FIND_PARAMETER_TEXT =
   "Literal text to replace in a fact; must match exactly once. Use with replace instead of content. Facts only.";
 export const UPDATE_REPLACE_PARAMETER_TEXT =
   "Literal replacement for find; may be empty. Single line only. Facts only.";
+export const SUPERSEDES_PARAMETER_TEXT =
+  "Optional IDs of existing facts in the same scope that this fact supersedes. Facts stay readable and memory_read marks the links. Empty list clears links; notes cannot be superseded.";
 
 /** The opening paragraph of the injected snapshot, above the two scopes. */
 export const SNAPSHOT_INTRO =
@@ -133,7 +151,8 @@ export const TOOL_COPY = {
   memory_write: {
     description:
       "Save one durable fact for future sessions: a preference, a decision with its reason, a lesson, or an environment quirk. " +
-      `One line, at most ${FACT_LIMIT} characters; use memory_store for longer knowledge. Creates the project store when it does not exist.`,
+      `One line, at most ${FACT_LIMIT} characters; use memory_store for longer knowledge. Creates the project store when it does not exist. ` +
+      "A saved fact reports similar existing facts, and supersedes links it to facts it replaces.",
     promptSnippet: "Save one durable fact (preference, decision, lesson)",
     promptGuidelines: [
       "Call memory_write when you finish learning something reusable: a corrected assumption, a project convention, a working command, a decision with its reason, or a quirk that cost you a detour. Write it so it stands alone without this conversation.",
@@ -164,7 +183,8 @@ export const TOOL_COPY = {
   memory_update: {
     description:
       "Replace one memo's content by its eight-character ID, keeping its ID, dates and note path. For a fact, give find and replace " +
-      "to change one literal match instead of content; notes need content. Read the memo first. Returns a recovery ID for memory_restore.",
+      "to change one literal match instead of content; notes need content. Read the memo first. Pass supersedes IDs on a fact to record replaced facts; " +
+      "omit content/find to change links only. Returns a recovery ID for memory_restore.",
     promptSnippet: "Revise one memo in place by its ID",
   },
   memory_forget: {

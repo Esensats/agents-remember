@@ -33,6 +33,7 @@ const schemaSource = `
   export const Type = {
     String: (options = {}) => ({ type: "string", ...options }),
     Boolean: (options = {}) => ({ type: "boolean", ...options }),
+    Array: (items, options = {}) => ({ type: "array", items, ...options }),
     Optional: (schema) => ({ ...schema, [optional]: true }),
     Object: (properties) => ({ type: "object", properties,
       required: Object.keys(properties).filter(key => !properties[key][optional]) }),
@@ -1231,5 +1232,59 @@ describe("command", () => {
     const f = await fixture(t);
     await f.command("");
     assert.match(f.notifications[0].message, new RegExp(basename(f.cwd)));
+  });
+});
+
+describe("facts: similar warning and supersedes", () => {
+  test("warns about similar facts, records supersedes links, marks reads, and reports status", async (t) => {
+    const f = await fixture(t);
+    const writeSchema = f.tools.get("memory_write")!.parameters.properties!.supersedes;
+    assert.equal(writeSchema?.type, "array");
+    assert.equal(writeSchema?.items?.type, "string");
+    assert.equal(f.tools.get("memory_update")!.parameters.properties!.supersedes?.type, "array");
+
+    const first = await f.call("memory_write", { content: "Deploy target is production server." });
+    const oldId = memoId(first);
+    const second = success(await f.call("memory_write", { content: "Deploy target is staging server." }));
+    assert.match(second, /Similar fact\(s\) already in local memory/);
+    assert.ok(second.includes(`[${oldId}]`), second);
+    assert.match(second, /memory_update/);
+    assert.match(second, /supersedes/);
+    const newId = memoId({ content: [{ type: "text", text: second }] });
+    assert.match(await readFile(memoryFile(f.cwd), "utf8"), /Deploy target is staging server\./);
+
+    const updated = await f.call("memory_update", { id: newId, supersedes: [oldId] });
+    const recovery = recoveryId({ content: [{ type: "text", text: success(updated) }] });
+    assert.match(await readFile(memoryFile(f.cwd), "utf8"), new RegExp(`\\[${newId}\\] supersedes ${oldId}`));
+    assert.match(success(await f.call("memory_read", { id: oldId })), new RegExp(`Superseded by \\[${newId}\\]\\.`));
+    assert.match(success(await f.call("memory_read", { id: newId })), new RegExp(`Supersedes \\[${oldId}\\]\\.`));
+    assert.match(success(await f.call("memory_status", {})), /1 superseded/);
+
+    assert.match(success(await f.call("memory_restore", { recoveryId: recovery })), /Restored 1/);
+    assert.doesNotMatch(success(await f.call("memory_read", { id: oldId })), /Superseded by/);
+    assert.doesNotMatch(await readFile(memoryFile(f.cwd), "utf8"), /supersedes/);
+
+    failure(await f.call("memory_write", { content: "Bad link fact.", supersedes: "nope" }), /array/);
+    failure(await f.call("memory_write", { content: "Bad link fact.", supersedes: ["zzzzzzzz"] }), /Invalid supersedes memo ID/);
+    failure(await f.call("memory_write", { content: "Bad link fact.", supersedes: ["ffffffff"] }), /not found as an existing fact/);
+    const note = await f.call("memory_store", { title: "Deploy runbook notes", content: "Body", slug: "deploy-runbook" });
+    const noteId = memoId({ content: [{ type: "text", text: success(note) }] });
+    failure(await f.call("memory_write", { content: "Bad link fact.", supersedes: [noteId] }), /is a note/);
+    failure(await f.call("memory_update", { id: newId, supersedes: [newId] }), /cannot supersede itself/);
+    failure(await f.call("memory_update", { id: noteId, supersedes: [oldId] }), /Notes cannot carry supersedes/);
+
+    const direct = await f.call("memory_write", { content: "Deploy target is production cluster.", supersedes: [oldId] });
+    const directId = memoId({ content: [{ type: "text", text: success(direct) }] });
+    assert.match(await readFile(memoryFile(f.cwd), "utf8"), new RegExp(`\\[${directId}\\] supersedes ${oldId}`));
+    assert.match(success(await f.call("memory_read", { id: oldId })), new RegExp(`Superseded by \\[${directId}\\]\\.`));
+
+    // Forgetting the old fact by ID does not delete the replacement whose metadata links it.
+    const forgot = await f.call("memory_forget", { text: oldId });
+    const forgetRecovery = recoveryId({ content: [{ type: "text", text: success(forgot) }] });
+    assert.match(success(await f.call("memory_read", { id: directId })), /production cluster/);
+    assert.doesNotMatch(await readFile(memoryFile(f.cwd), "utf8"), /Deploy target is production server\./);
+    assert.match(success(await f.call("memory_forget", { text: oldId })), /No entries matching/);
+    assert.match(success(await f.call("memory_restore", { recoveryId: forgetRecovery })), /Restored 1/);
+    assert.match(success(await f.call("memory_read", { id: oldId })), new RegExp(`Superseded by \\[${directId}\\]\\.`));
   });
 });

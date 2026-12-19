@@ -89,17 +89,19 @@ history.
 | Tool | Purpose | Default scope |
 |---|---|---|
 | `memory_init` | Create an empty project store on purpose | local |
-| `memory_write` | Save one durable fact, at most 300 characters; an over-limit write returns a trimmed draft | local |
+| `memory_write` | Save one durable fact, at most 300 characters; reports similar facts and accepts `supersedes` links; an over-limit write returns a trimmed draft | local |
 | `memory_store` | Save a Markdown note; `title` means its short description | local |
 | `memory_read` | Read facts/catalogue, filter, or fetch a memo by ID/path | both |
 | `memory_search` | Ranked lexical search over facts and note bodies | both |
-| `memory_update` | Replace one memo's content, or edit one fact by literal find/replace, preserving identity and path | local |
+| `memory_update` | Replace one memo's content, edit one fact by literal find/replace, or update fact `supersedes` links, preserving identity and path | local |
 | `memory_forget` | Recoverably remove matches by text/description/path/metadata | local |
 | `memory_restore` | Undo a deletion or update with its recovery ID | both |
-| `memory_status` | Inspect paths, counts, configuration, and snapshot size | both |
+| `memory_status` | Inspect paths, counts (including superseded facts), configuration, and snapshot size | both |
 | `memory_migrate` | Explicitly migrate a supported legacy store | explicit paths or local defaults |
 
 Fact length is counted in grapheme clusters (combining marks, ZWJ emoji and flags stay whole). An over-limit `memory_write` or fact `memory_update` reports the character count and overage, includes a trimmed draft cut at the last word boundary or grapheme boundary, and points to `memory_store` for multi-line text. Note bodies have no fact limit.
+
+A saved fact reports up to three similar existing facts in the same scope without blocking the write. Similarity uses Unicode-aware 60% token containment with at least two shared tokens (Cyrillic and CJK included) and notes/duplicates excluded; pairs below the threshold get no warning. Pass `supersedes: ["<id>"]` on `memory_write` or `memory_update` (or `[]` to clear) to link replaced facts as whitespace-delimited metadata tokens; targets must be existing facts in the same scope, and notes cannot carry links. `memory_read` by ID adds `Supersedes` / `Superseded by` lines and `memory_status` counts superseded facts. Snapshots add no extra marker, but the raw metadata comment (including `supersedes <id>`) still appears there; search adds no marker. A metadata-only link update is recoverable and is not reported by the delta reminder; forgetting the old fact by ID keeps its replacement.
 
 Reads work before a project store exists: a missing store reads as empty, and
 global memory stays visible. Writing does not need `memory_init` either: the
