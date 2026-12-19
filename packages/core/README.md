@@ -85,6 +85,31 @@ preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validate
 the shared adapter arguments, including an optional `supersedes` array of
 eight-hex memo IDs (duplicates are removed; `[]` clears links).
 
+`forgetMemo(store, id, queue?)` removes exactly one fact or note by its
+eight-hex metadata ID (`parseMemoId`); it never matches text or metadata
+substrings. For a fact it removes only that metadata comment and fact line,
+keeping every other byte of `MEMORY.md` intact, so neighbors that cite the ID
+in text or metadata or keep a stale `supersedes` link stay byte-identical.
+For a note it removes only that note file and any matching `MEMORY.md` index
+entry, leaving other files untouched. Before reading and again before removal
+it verifies that the note path is still inside `notesDir` with no symlink
+ancestors; unsafe note references that cannot round-trip through recovery and
+index entries whose metadata ID differs from the note ID are refused. It
+returns a `ForgetMemoResult`: `{ status: "forgotten", removed, recoveryId }` on
+success, or `{ status: "error", message, removed: [], recoveryId: null }` for
+malformed IDs (`Invalid memo ID...`), missing IDs (`No entry or note with id
+<id>.`), duplicate IDs (ambiguous; a note and its own index entry count as one
+memo), unsafe note paths and mismatched note index IDs. Successful removal runs
+under the store lock and the note queue, writes the existing `kind: "forget"`
+recovery record for only the removed entry or note, and bumps `.revision` once.
+Errors, duplicates, missing and refused targets change nothing and do not bump
+the revision; a failed publish is rolled back or keeps a usable recovery
+record. After a crash window where a forgotten note file is gone but its
+same-ID `MEMORY.md` index line remains, `restoreEntry` restores only the note
+bytes and does not duplicate the index line. Removed entries and note
+references that cannot round-trip through recovery (unsafe paths or embedded
+carriage returns) are refused before any change.
+
 `findSimilarFacts` ranks existing same-scope facts for a candidate without
 reading note bodies or returning note references. It uses Unicode-aware
 normalization consistent with the search tokenizer (NFKC, Unicode letters,

@@ -66,6 +66,9 @@ if (cfg.action === "append-one") {
 } else if (cfg.action === "forget-paused") {
   await waitStart();
   output = { result: await core.forgetEntries(store, cfg.query, queue) };
+} else if (cfg.action === "forget-memo-paused") {
+  await waitStart();
+  output = { result: await core.forgetMemo(store, cfg.id, queue) };
 } else if (cfg.action === "update-paused") {
   await waitStart();
   output = { result: await core.updateMemo(store, cfg.id, cfg.content, queue) };
@@ -219,6 +222,42 @@ test("cross-process: append waits for forget and both the remaining and appended
   assert.deepEqual(entries.map((entry) => entry.line).sort(), ["Appended fact C survives", "Keep fact B"].sort());
   assert.deepEqual(await readNotes(store), []);
   assert.equal(await readStoreRevision(store), 5);
+  assertNoLockLeftovers(await readdir(store.dir));
+});
+
+test("cross-process: append waits for exact-ID note forget and the remaining plus appended facts survive", async (t) => {
+  const { root, workspace, globalDir, store, workerPath } = await fixture(t);
+  const note = await writeNote(store, "Exact forget note", "Exact note body");
+  const fact = await appendEntry(store, "Keep fact citing " + `[${note.id}]`);
+  assert.equal(await readStoreRevision(store), 2);
+
+  const readyPath = join(root, "forget-memo.ready");
+  const releasePath = join(root, "forget-memo.release");
+  const markerBefore = join(root, "append-forget-memo.attempting");
+  const forgetting = spawnWorker(workerPath, {
+    workspace, globalDir, action: "forget-memo-paused", id: note.id,
+    pauseOn: note.notePath, readyPath, releasePath,
+  });
+  await waitForFile(readyPath);
+  const appending = spawnWorker(workerPath, {
+    workspace, globalDir, action: "append-one", content: "Appended fact after exact forget",
+    markerBefore, startAt: Date.now(),
+  });
+  await waitForFile(markerBefore);
+  await delay(150);
+  assert.equal(appending.child.exitCode, null, "append must wait behind the held store lock");
+  assert.equal(await readStoreRevision(store), 2, "no revision bump while exact forget is paused");
+  await writeFile(releasePath, "go");
+  const [forgetResult, appendResult] = await Promise.all([forgetting.result, appending.result]);
+  assert.equal(forgetResult.json.result.status, "forgotten");
+  assert.equal(forgetResult.json.result.removed.length, 1);
+  assert.equal(appendResult.json.result.duplicate, false);
+
+  assert.deepEqual(await readNotes(store), []);
+  const entries = parseEntries(await readMemoryText(store));
+  assert.deepEqual(entries.map((entry) => entry.line).sort(),
+    [fact.line, "Appended fact after exact forget"].sort());
+  assert.equal(await readStoreRevision(store), 4);
   assertNoLockLeftovers(await readdir(store.dir));
 });
 
