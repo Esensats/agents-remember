@@ -77,11 +77,14 @@ compaction entry. The entry is appended once when a session first freezes real
 content (up to 512 KiB; a larger snapshot stays in memory only) and is never
 rewritten by writes or reminders. After resume the section stays byte-identical
 and only changes since that baseline travel in the tail; the stored entry
-remains the freeze baseline. If the entry is missing (for example in sessions
-from 0.5.2 or earlier), corrupt, recorded for another working directory, older
-than a compaction, or Pi's projected `remember` section differs from its stored
-text, the adapter falls back to a fresh freeze and appends a new entry. A
-compaction forgets the old baseline, so the next request freezes and appends a
+remains the freeze baseline. Tail reminders are not persisted, so a change
+already announced in the tail is announced again after resume. If the entry is
+missing (for example in sessions from 0.5.2 or earlier), corrupt, oversized,
+recorded for another working directory, older than a compaction, Pi's projected
+`remember` section differs from its stored text (accounting for Pi's
+`<remember>` wrapper), or the projected section cannot be checked, the adapter
+falls back to a fresh freeze and appends a new entry. A compaction forgets the
+old baseline; the next prompt's `before_agent_start` then freezes and appends a
 new entry that later resumes use.
 
 The frozen snapshot text and its diff state, including memory facts and note

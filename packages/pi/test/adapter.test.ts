@@ -795,7 +795,7 @@ describe("session resume", () => {
     timestamp: new Date().toISOString(),
   });
 
-  test("restores the frozen section on startup, reload, resume, and fork", async (t) => {
+  test("restores the wrapped frozen section on startup, reload, resume, and fork", async (t) => {
     const f = await fixture(t);
     await f.start();
     await f.call("memory_write", { content: "Frozen resume fact." });
@@ -808,7 +808,9 @@ describe("session resume", () => {
     assert.equal(data.cwd, f.cwd);
     assert.equal(data.text, base);
     assert.equal(typeof data.globalText, "string");
-    f.addSystemMessage({ remember: base });
+    // Pi's buildSystemPromptSections wraps each named section in matching tags
+    // before persisting it in the session's system message.
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
 
     for (const reason of ["startup", "reload", "resume", "fork"]) {
       await f.shutdown({ reason });
@@ -969,6 +971,70 @@ describe("session resume", () => {
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
     assert.equal(f.appends.length, 4, "head mismatch triggers a new freeze");
+  });
+
+  test("a tail-announced change is announced again after resume", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline before tail." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    await f.call("memory_write", { content: "Tail-only change." });
+    await f.prompt();
+    const delivered = await f.reminder();
+    assert.match(delivered, /Tail-only change\./);
+    assert.equal(await f.reminder(), "", "the first session delivers the tail once");
+
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 1);
+    const again = await f.reminder();
+    assert.match(again, /Tail-only change\./, "tail blocks are not persisted");
+    assert.doesNotMatch(again, /Baseline before tail\./);
+    assert.equal(await f.reminder(), "");
+  });
+
+  test("rejects an oversized stored entry", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Size cap fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    const valid = f.appends[0].data as Record<string, unknown>;
+    const state = valid.state as { facts: Record<string, unknown>[]; notes: unknown[]; nested: unknown[] };
+    const oversized = {
+      ...valid,
+      state: {
+        ...state,
+        facts: [...state.facts, { line: "x".repeat(512 * 1024) }],
+      },
+    };
+
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push(frozenEntry(oversized, "custom-oversized"));
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 2, "oversized entry is rejected and a fresh one is appended");
+  });
+
+  test("fails closed when buildSessionProjection is unavailable", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Projection API fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    await f.shutdown();
+    delete f.ctx.sessionManager.buildSessionProjection;
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 2, "missing projection API forces a fresh freeze");
   });
 
   test("a failing session append never blocks the prompt", async (t) => {

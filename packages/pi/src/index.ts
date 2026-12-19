@@ -58,6 +58,16 @@ interface FrozenEntryData {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** UTF-8 bytes of a value's JSON form, or infinity when it cannot be serialized. */
+function jsonByteLength(value: unknown): number {
+  try {
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" ? Buffer.byteLength(serialized, "utf8") : Number.POSITIVE_INFINITY;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
 /** Validate the persisted diff state before a resumed session can use it. */
 function isFrozenState(value: unknown): value is SnapshotState {
   if (!isRecord(value) || !Array.isArray(value.facts) || !Array.isArray(value.notes) || !Array.isArray(value.nested)) {
@@ -78,6 +88,7 @@ function isFrozenState(value: unknown): value is SnapshotState {
 /** Parse one custom entry's payload; `null` means ignore it and freeze afresh. */
 function parseFrozenEntry(data: unknown, cwd: string): FrozenEntryData | null {
   if (!isRecord(data)) return null;
+  if (jsonByteLength(data) > MAX_FROZEN_ENTRY_BYTES) return null;
   if (data.v !== FROZEN_ENTRY_VERSION || data.cwd !== cwd) return null;
   if (typeof data.text !== "string" || data.text.length === 0) return null;
   if (typeof data.globalText !== "string") return null;
@@ -85,13 +96,23 @@ function parseFrozenEntry(data: unknown, cwd: string): FrozenEntryData | null {
   return { v: FROZEN_ENTRY_VERSION, cwd, text: data.text, state: data.state, globalText: data.globalText };
 }
 
+/** Pi stores wrapped named sections in the transcript; a raw value is accepted too. */
+function matchesProjectedSection(current: string, expected: string): boolean {
+  if (current === expected) return true;
+  const open = `<${SNAPSHOT_SECTION}>\n`;
+  const close = `\n</${SNAPSHOT_SECTION}>`;
+  return current.startsWith(open) && current.endsWith(close) &&
+    current.slice(open.length, -close.length) === expected;
+}
+
 /**
  * Confirm the session head really carries the frozen section before adopting
- * its baseline. Without the projection API, the validated entry is enough.
+ * its baseline. Without the projection API the check cannot pass, so a missing
+ * API fails closed to a fresh freeze.
  */
 function projectedRememberMatches(sessionManager: unknown, expected: string): boolean {
   const manager = sessionManager as { buildSessionProjection?: () => unknown } | null | undefined;
-  if (typeof manager?.buildSessionProjection !== "function") return true;
+  if (typeof manager?.buildSessionProjection !== "function") return false;
   try {
     const projection = manager.buildSessionProjection();
     if (!isRecord(projection) || !Array.isArray(projection.messages)) return false;
@@ -102,7 +123,7 @@ function projectedRememberMatches(sessionManager: unknown, expected: string): bo
       const value = message.sections[SNAPSHOT_SECTION];
       current = typeof value === "string" ? value : null;
     }
-    return current === expected;
+    return current !== null && matchesProjectedSection(current, expected);
   } catch {
     return false;
   }
@@ -208,7 +229,7 @@ export default function (pi: ExtensionAPI) {
   const persistFrozen = (cwd: string, state: SnapshotState, text: string, globalText: string): void => {
     try {
       const data: FrozenEntryData = { v: FROZEN_ENTRY_VERSION, cwd, text, state, globalText };
-      if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_FROZEN_ENTRY_BYTES) return;
+      if (jsonByteLength(data) > MAX_FROZEN_ENTRY_BYTES) return;
       (pi as { appendEntry?: (customType: string, data?: unknown) => void }).appendEntry?.(FROZEN_ENTRY_TYPE, data);
     } catch {
       // Session persistence is best effort: an unwritable session never blocks a prompt.
