@@ -365,14 +365,14 @@ export default function (pi: ExtensionAPI) {
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
     if (!ledger.has(sessionKey)) return { text: "", hints: [], deltaDelivered: false };
-    const fullDelta = ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText });
+    const fullDelta = ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text });
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
       acknowledged,
       maxLineChars: Math.min(240, config.deltaChars),
     });
     const plan = planReminder(
       fullDelta,
-      (maxChars) => ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText, maxChars }),
+      (maxChars) => ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text, maxChars }),
       hints,
       config.deltaChars,
     );
@@ -393,7 +393,7 @@ export default function (pi: ExtensionAPI) {
       reminder = plan.text;
       pending = reminder === ""
         ? null
-        : { state: inputs.state, globalText: inputs.globalText, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+        : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
     } catch {
       reminder = "";
       pending = null;
@@ -514,9 +514,9 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         const fresh = header === "" ? live : `${header}\n\n${live}`;
-        ledger.freeze(sessionKey, inputs.state, fresh, inputs.globalText);
+        ledger.freeze(sessionKey, inputs.state, fresh, inputs.global.text);
         acknowledged = freshAck;
-        persistFrozen(ctx.cwd, inputs.state, fresh, inputs.globalText);
+        persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
         frozen = fresh;
       } else {
         acknowledged = null;
@@ -534,7 +534,7 @@ export default function (pi: ExtensionAPI) {
       reminder = plan.text;
       pending = reminder === ""
         ? null
-        : { state: inputs.state, globalText: inputs.globalText, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+        : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
     }
 
     let notice = "";

@@ -104,7 +104,8 @@ its path is independent of project-root resolution.
 | `coordination.ts` | cross-process store lock, revision sidecar, and crash-recovery intent |
 | `notes.ts` | the four-field frontmatter subset, bounded header reads |
 | `search.ts` | query-local lexical ranking (no index, no embeddings, no model call) |
-| `inject.ts` | byte-stable, middle-truncated snapshot block, nested banks included |
+| `inject.ts` | compatibility `buildSnapshot` / `middleTruncate` helpers |
+| `snapshot.ts` | structured whole-entry snapshot renderer with per-section budgets, pinned-first selection, omission counts and usage |
 | `discover.ts` | bounded, cached search for child workspaces with a bank of their own |
 | `delta.ts` | the frozen baseline of a session, the `<system_reminder>` block for a later change, and the advance past a delivered block |
 | `text.ts` | the tool descriptions, prompts, section wording and fact-limit draft helpers every adapter shares |
@@ -271,6 +272,21 @@ finished walk is cached for 30 s per root and shared by concurrent callers.
 Measured on a 15 600-directory workspace: 57 directories and 5 ms at depth 3,
 against 5 473 directories and 795 ms unbounded.
 
+Snapshots are rendered by one host-neutral core function, `renderSnapshot()`,
+from structured catalogues and the nested scan. Facts, note titles and nested
+banks each have independent character and entry-count budgets per scope, so a
+full section never consumes another section's budget or the trust framing. Facts
+render pinned first and then newest-first; note titles render by modified date;
+tie-breaks are deterministic. Whole entries, metadata comments and note
+catalogue lines are never cut in half. Excluded entries produce one omission
+line per section with accurate counts, including pinned overflow. Known
+`#note` references are deduplicated from facts because the note-titles section
+lists every note; note bodies are never loaded for snapshot rendering. Each host
+keeps its own wrapper, headings and budget configuration. Output bytes for a
+freshly rendered snapshot changed when the adapters moved from 20/80 middle
+truncation to whole-entry rendering, while an existing frozen session snapshot
+stays byte-identical.
+
 Because the system prompt is the first bytes of every request, re-rendering the
 snapshot after each memory write would discard the provider's prompt cache for
 the whole conversation. So each session freezes its first snapshot:
@@ -374,7 +390,7 @@ target is refused, never merged. When source and target are the same directory
 | Status: paths, counts, bytes, recoveries, per-bank revisions, snapshot size | yes |
 | Version marker, refusal to adopt unmarked stores | yes |
 | `root` per call for another workspace | yes |
-| Byte-stable snapshot, 20/80 middle truncation, budgets | yes |
+| Byte-stable snapshot, whole-entry per-section budgets, pinned-first ordering, omission counts | yes |
 | Legacy store migration (`memory_migrate`, `/memory migrate`) | yes, via `packages/migrators` |
 | `/memory` slash command | `status` and `migrate` in both; Pi also has `update` |
 | Exit summary | **never implemented** (excluded by request) |
@@ -445,7 +461,8 @@ npm run build && npm run smoke
 - **Command** — `/memory [status|migrate]`.
 - **Config** — `dirName` (`.agents`), `globalDir` (`$DSH_HOME/memory` when empty),
   `projectRootPolicy` (`repo-shared`), `injectCharsGlobal`, `injectCharsLocal`,
-  `autoInject`, `autoInit`.
+  optional per-section facts/notes character and entry budgets, `autoInject`,
+  `autoInit`.
 
 ```yaml
 - id: remember
@@ -496,6 +513,8 @@ channel.
 - **Config** — `REMEMBER_DIR_NAME` (`.agents`), `REMEMBER_GLOBAL_DIR`
   (`~/.pi/agent/memory`), `REMEMBER_PROJECT_ROOT_POLICY` (`repo-shared`),
   `REMEMBER_INJECT_CHARS_GLOBAL`, `REMEMBER_INJECT_CHARS_LOCAL`,
+  optional facts/notes character and entry-count overrides (see the
+  [Pi adapter guide](packages/pi/README.md#configuration)),
   `REMEMBER_AUTO_INJECT` (`1` by default), `REMEMBER_AUTO_INIT` (`1` by default).
 
 ```sh

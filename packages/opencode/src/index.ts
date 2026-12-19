@@ -182,14 +182,14 @@ export default {
       inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     ): ReminderPlanResult => {
       if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
-      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText });
+      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text });
       const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
         acknowledged: acknowledged.get(sessionID) ?? null,
         maxLineChars: Math.min(240, config.deltaChars),
       });
       const plan = planReminder(
         fullDelta,
-        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText, maxChars }),
+        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text, maxChars }),
         hints,
         config.deltaChars,
       );
@@ -238,7 +238,7 @@ export default {
             );
             const header = packed.text;
             const fresh = header === "" ? live : `${header}\n\n${live}`;
-            ledger.freeze(event.sessionID, inputs.state, fresh, inputs.globalText);
+            ledger.freeze(event.sessionID, inputs.state, fresh, inputs.global.text);
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               inputs.revisions, inputs.revisions, packed.delivered,
             ) ?? inputs.revisions);
@@ -254,7 +254,7 @@ export default {
             await ctx.session.synthetic({ sessionID: event.sessionID, text: plan.text });
             delivered.set(event.sessionID, plan.text);
             if (plan.deltaDelivered) {
-              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.globalText });
+              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.global.text });
             }
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               acknowledged.get(event.sessionID), ledger.snapshotAt(event.sessionID), plan.hints,

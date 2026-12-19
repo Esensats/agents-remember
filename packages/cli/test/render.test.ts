@@ -28,6 +28,7 @@ test("summary renders stores, versions and snapshot sizes", async () => {
   assert.match(text, /\bpi\b/);
   assert.match(text, /snapshot \(pi \+ local\)/);
   assert.match(text, /global \d+\/3,000/);
+  assert.match(text, /\d+\/\d+ entries/);
   assert.doesNotMatch(text, /\x1b\[/);
 });
 
@@ -96,8 +97,20 @@ test("JSON projections are stable and serializable", async () => {
   assert.match(show.body, /Layout/);
   const search = searchJson(await runSearch(ctx, "proxy", "local", 5)) as { hits: { id: string }[] };
   assert.equal(search.hits[0].id, "4f4cadfe");
-  const snapshot = snapshotJson(await snapshotFor(ctx, ctx.global, "pi", true)) as { text: string };
+  const snapshot = snapshotJson(await snapshotFor(ctx, ctx.global, "pi", true)) as {
+    text: string;
+    usage: { shown: number; total: number; truncated: boolean; local: { facts: { shown: number } } };
+    budgets: { local: { facts: { maxEntries: number } } };
+  };
   assert.match(snapshot.text, /^<remember>/);
+  assert.equal(snapshot.usage.shown, snapshot.usage.total);
+  assert.ok(snapshot.usage.local.facts.shown > 0);
+  assert.equal(snapshot.budgets.local.facts.maxEntries, 8);
+  const summarySnapshots = (summaryJson(await summarize(ctx, false)) as {
+    snapshots: { usage?: { shown: number }; budgets?: { local: { facts: { maxEntries: number } } } }[];
+  }).snapshots;
+  assert.equal(summarySnapshots[0]?.usage?.shown, snapshot.usage.shown);
+  assert.equal(summarySnapshots[0]?.budgets?.local.facts.maxEntries, 8);
   const recovery = recoveryJson(await readRecovery(ctx, "local")) as { records: { id: string }[] };
   assert.equal(recovery.records[0].id, "1a2b3c4d");
   for (const value of [summary, listingJson(listing), show, search, snapshot, recovery]) {

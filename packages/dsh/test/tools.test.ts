@@ -27,7 +27,7 @@ const hooks = registerHooks({
 after(() => hooks.deregister());
 
 const { toolSpecs, readSnapshotInputs, renderSnapshot } = await import(new URL("../src/tools.ts", import.meta.url).href);
-const { storesFor } = await import(new URL("../src/context.ts", import.meta.url).href);
+const { snapshotBudgets, storesFor } = await import(new URL("../src/context.ts", import.meta.url).href);
 
 const memoryDir = (root: string) => join(root, ".agents", "memory");
 const memoryFile = (root: string) => join(memoryDir(root), "MEMORY.md");
@@ -439,6 +439,54 @@ describe("DSH project root policy", () => {
     assert.equal(existsSync(join(paths.repoSub!, ".agents")), false);
     assert.equal(existsSync(join(paths.plain!, ".agents")), false);
     assert.equal(existsSync(globalDir), false);
+  });
+
+  test("config maps onto independent per-section snapshot budgets", async () => {
+    const defaults = snapshotBudgets({
+      dirName: ".agents",
+      globalDir: "",
+      injectCharsGlobal: 3000,
+      injectCharsLocal: 3000,
+      autoInject: true,
+      nested: true,
+      nestedDepth: 2,
+      injectCharsNested: 600,
+      deltaChars: 900,
+      autoInit: true,
+    });
+    assert.equal(defaults.local.facts.maxChars, 3000);
+    assert.equal(defaults.local.notes.maxChars, 3000);
+    assert.equal(defaults.local.facts.maxEntries, 8);
+    assert.equal(defaults.nested.maxChars, 600);
+    assert.equal(defaults.nested.maxEntries, 6);
+    const mapped = snapshotBudgets({
+      dirName: ".agents",
+      globalDir: "",
+      injectCharsGlobal: 3000,
+      injectCharsLocal: 900,
+      injectCharsFactsLocal: 150,
+      injectFactsEntriesLocal: 2,
+      injectNotesEntriesLocal: 1,
+      injectEntriesNested: 3,
+      autoInject: true,
+      nested: true,
+      nestedDepth: 2,
+      injectCharsNested: 600,
+      deltaChars: 900,
+      autoInit: true,
+      // Schema defaults use 0 to mean "unset".
+      injectCharsFactsGlobal: 0,
+      injectCharsNotesGlobal: 0,
+      injectFactsEntriesGlobal: 0,
+      injectNotesEntriesGlobal: 0,
+    });
+    assert.equal(mapped.local.facts.maxChars, 150);
+    assert.equal(mapped.local.notes.maxChars, 900);
+    assert.equal(mapped.local.facts.maxEntries, 2);
+    assert.equal(mapped.local.notes.maxEntries, 1);
+    assert.equal(mapped.global.facts.maxChars, 3000);
+    assert.equal(mapped.global.facts.maxEntries, 8);
+    assert.equal(mapped.nested.maxEntries, 3);
   });
 
   test("invalid project root policy is rejected with a clear error", async () => {

@@ -95,8 +95,19 @@ freezes the matching baseline without a duplicate. `memory_status` reports
 `revision N` for local, global and every nested bank; missing `.revision` reads
 0 and reads/status never create it, while malformed or symlinked sidecars
 report an error and never inject a false empty snapshot.
-Each scope has a default 3,000-character budget, with middle truncation for large
-stores. A workspace whose project `MEMORY.md` does not exist yet receives a short
+Snapshots use core's structured whole-entry renderer: facts, note titles and
+nested banks have independent character and entry-count budgets per scope, whole
+entries with metadata comments are never cut, pinned facts come first and then
+newest-first, note titles sort by modified date, and each truncated section adds
+one accurate omission line (including pinned overflow). Known `#note` references
+are deduplicated from facts because note titles list every note. `injectCharsGlobal`
+and `injectCharsLocal` each cap that scope's facts and notes sections by default
+(3,000 characters each; facts and notes default to 8 entries each). Optional
+per-section config sets independent caps and entry counts (see Configuration).
+Newly rendered snapshots have different bytes than the older 20/80
+middle-truncated block; a committed frozen snapshot stays byte-identical.
+`memory_status` reports per-section snapshot usage. A workspace whose project
+`MEMORY.md` does not exist yet receives a short
 cue instead, so a fresh workspace learns that memory is worth writing; a store
 that exists but cannot be read is not empty and never gets that cue.
 
@@ -153,14 +164,21 @@ index are involved. Tool output is bounded and truncation is reported.
 | `nested` | `true` — list child workspaces that keep a bank |
 | `nestedDepth` | `2` — directory levels below the workspace |
 | `injectCharsNested` | `600` — budget of the nested section |
+| `injectEntriesNested` | `6` — nested banks shown at most |
 | `deltaChars` | `900` — budget of one `<system_reminder>` |
 | `globalDir` | `$DSH_HOME/memory` when empty |
-| `injectCharsGlobal` | `3000` |
-| `injectCharsLocal` | `3000` |
+| `injectCharsGlobal` | `3000` — cap for global facts and notes sections |
+| `injectCharsLocal` | `3000` — cap for local facts and notes sections |
+| `injectCharsFactsGlobal` / `injectCharsFactsLocal` | unset (`0` in schema) — uses the scope cap |
+| `injectCharsNotesGlobal` / `injectCharsNotesLocal` | unset (`0` in schema) — uses the scope cap |
+| `injectFactsEntriesGlobal` / `injectFactsEntriesLocal` | `8` |
+| `injectNotesEntriesGlobal` / `injectNotesEntriesLocal` | `8` |
 | `autoInject` | `true` |
 | `autoInit` | `true` — the first local write creates the project store |
 
-Budgets must be positive numbers; invalid values fall back to the default. Set
+Budgets must be positive numbers; invalid values fall back to the scope or core
+default (the DSH schema uses `0` for an unset per-section override). Each section
+keeps whole entries; a character budget also counts its own omission line. Set
 `autoInject: false` to disable injection, not the tools. Set `autoInit: false` to
 require `memory_init` before the first write; reads stay available either way.
 

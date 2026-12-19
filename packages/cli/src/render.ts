@@ -102,7 +102,10 @@ function snapshotLine(snapshot: SnapshotInfo, style: Style): string {
     `local ${withCommas(snapshot.localChars)}/${withCommas(snapshot.localBudget)}, ` +
     `nested ${withCommas(snapshot.nestedChars)}/${withCommas(snapshot.nestedBudget)}`;
   const total = snapshot.chars === 0 ? style.dim("empty") : `${withCommas(snapshot.chars)} chars`;
-  return `${style.heading("snapshot")} (${snapshot.globalLabel} + local)  ${total} — ${style.dim(sizes)}`;
+  const omitted = snapshot.usage.total - snapshot.usage.shown;
+  const usage = `${snapshot.usage.shown}/${snapshot.usage.total} entries` +
+    (omitted > 0 ? `, ${omitted} omitted` : "");
+  return `${style.heading("snapshot")} (${snapshot.globalLabel} + local)  ${total} — ${style.dim(`${sizes} · ${usage}`)}`;
 }
 
 export function renderListing(listing: Listing, style: Style): string {
@@ -251,6 +254,8 @@ export function summaryJson(summary: StoreSummary): unknown {
       globalBudget: snapshot.globalBudget,
       localBudget: snapshot.localBudget,
       nestedBudget: snapshot.nestedBudget,
+      budgets: snapshot.budgets,
+      usage: snapshot.usage,
     })),
     warnings: summary.warnings,
   };
@@ -299,6 +304,8 @@ export function snapshotJson(snapshot: SnapshotInfo): unknown {
     globalBudget: snapshot.globalBudget,
     localBudget: snapshot.localBudget,
     nestedBudget: snapshot.nestedBudget,
+    budgets: snapshot.budgets,
+    usage: snapshot.usage,
     warnings: snapshot.warnings,
   };
 }

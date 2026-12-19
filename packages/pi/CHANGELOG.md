@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Optional per-section snapshot budget overrides:
+  `REMEMBER_INJECT_FACTS_CHARS_GLOBAL` / `_LOCAL`,
+  `REMEMBER_INJECT_NOTES_CHARS_GLOBAL` / `_LOCAL`,
+  `REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL` / `_LOCAL`,
+  `REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL` / `_LOCAL` and
+  `REMEMBER_INJECT_ENTRIES_NESTED`. Facts and notes default to 8 entries each
+  and the nested section to 6 entries; unset character overrides fall back to
+  the scope cap.
+- `memory_status` reports per-section snapshot usage (`shown/total`, omitted and
+  pinned-omitted counts, truncation) plus totals straight from core's renderer.
+
+### Changed
+
+- Pi renders snapshots with core's structured whole-entry `renderSnapshot()`
+  from structured catalogues and the nested scan instead of the pre-rendered
+  string `buildSnapshot` / 20/80 `middleTruncate` path. Facts, metadata comments
+  and note catalogue lines stay whole; facts and note titles have independent
+  character and entry-count budgets per scope; facts render pinned first then
+  newest-first; note titles sort by modified date; known `#note` references are
+  deduplicated from facts because the note-titles section lists every note.
+  Excluded entries produce one omission line per section with accurate omitted
+  and pinned-overflow counts, and the trust framing and headings stay outside
+  content budgets.
+- `REMEMBER_INJECT_CHARS_GLOBAL` and `REMEMBER_INJECT_CHARS_LOCAL` now cap the
+  facts and notes sections of that scope separately instead of one combined
+  truncated string. Existing stores need no migration. Newly rendered snapshots
+  have different bytes (section subheadings, pinned-first order, note-title
+  lines and omission lines); an existing frozen session entry is restored
+  unchanged and keeps its bytes, and delta/stale-hint lifecycle is unchanged.
+
 ## 0.6.0
 
 ### Added

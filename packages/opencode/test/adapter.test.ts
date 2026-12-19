@@ -505,6 +505,84 @@ describe("injection", () => {
     assert.match(host.synthetics[1], /Tests run with node --test\./);
   });
 
+  test("structured snapshot keeps whole entries, prioritizes pinned facts, and reports usage", async () => {
+    const root = await workspace();
+    const time = "2026-11-01T10:00:00Z";
+    const noteHeader = (description: string, id: string, modified: string) => [
+      "---",
+      `description: "${description}"`,
+      `memory-id: "${id}"`,
+      `created-date: "${time}"`,
+      `last-modified-date: "${modified}"`,
+      "---",
+      "",
+      "",
+    ].join("\n");
+    const localDir = join(root, ".agents", "memory");
+    await mkdir(join(localDir, "notes"), { recursive: true });
+    await writeFile(join(localDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(localDir, "MEMORY.md"), [
+      "<!-- 2026-11-01T10:00Z [aaaa0001] -->",
+      "Oldest unpinned local.",
+      "<!-- 2026-11-02T10:00Z [aaaa0002] pin -->",
+      "Pinned local fact.",
+      "<!-- 2026-11-03T10:00Z [aaaa0003] -->",
+      "Newer unpinned local.",
+      "<!-- 2026-11-04T10:00Z [aaaa0004] -->",
+      "Newest unpinned local.",
+      "",
+    ].join("\n"));
+    await writeFile(
+      join(localDir, "notes", "2026-11-01-old.md"),
+      `${noteHeader("Old local note", "bbbb0001", "2026-11-01T10:00Z")}Old body.\n`,
+    );
+    await writeFile(
+      join(localDir, "notes", "2026-11-02-new.md"),
+      `${noteHeader("New local note", "bbbb0002", "2026-11-02T10:00Z")}New body.\n`,
+    );
+    const globalDir = join(root, "global-memory");
+    await mkdir(join(globalDir, "notes"), { recursive: true });
+    await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(globalDir, "MEMORY.md"), [
+      "<!-- 2026-11-01T10:00Z [cccc0001] -->",
+      "Global first fact.",
+      "<!-- 2026-11-02T10:00Z [cccc0002] pin -->",
+      "Global pinned fact.",
+      "",
+    ].join("\n"));
+
+    const host = fakeHost(root, {
+      globalDir,
+      injectFactsEntriesLocal: 2,
+      injectNotesEntriesLocal: 1,
+      injectFactsEntriesGlobal: 1,
+    });
+    await adapter.setup(host.ctx);
+    const [system] = await host.inject();
+    assert.match(system.text, /^<remember>/);
+    assert.match(system.text, /## Global memory/);
+    assert.match(system.text, /## Project memory \(opencode-remember-[^)]+\)/);
+    assert.match(system.text, /### Facts/);
+    assert.match(system.text, /### Note titles/);
+    const pinnedIndex = system.text.indexOf("Pinned local fact.");
+    const newestIndex = system.text.indexOf("Newest unpinned local.");
+    assert.ok(pinnedIndex >= 0 && newestIndex > pinnedIndex);
+    assert.doesNotMatch(system.text, /Newer unpinned local\./);
+    assert.doesNotMatch(system.text, /Oldest unpinned local\./);
+    assert.doesNotMatch(system.text, /aaaa0003/);
+    assert.match(system.text, /\[2 older facts not shown: memory_read\(\{query\}\)\]/);
+    assert.match(system.text, /- \[bbbb0002\] \[\[notes\/2026-11-02-new\.md\]\] New local note/);
+    assert.doesNotMatch(system.text, /bbbb0001/);
+    assert.match(system.text, /\[1 older note not shown: memory_read\(\{query\}\)\]/);
+    assert.match(system.text, /Global pinned fact\./);
+    assert.doesNotMatch(system.text, /Global first fact\./);
+    assert.doesNotMatch(system.text, /New body\./, "note bodies stay on disk");
+
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
+    assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+  });
+
   test("nested banks are listed in the snapshot, not merged into it", async () => {
     const root = await workspace();
     await mkdir(join(root, "repos", "petri", ".agents", "memory"), { recursive: true });
@@ -775,13 +853,26 @@ describe("project root policy", () => {
     const contextUrl = packageRoot
       ? pathToFileURL(join(packageRoot, "node_modules/@seangle/opencode-remember/dist/context.js")).href
       : new URL("../src/context.ts", import.meta.url).href;
-    const { loadConfig } = await import(contextUrl);
+    const { loadConfig, snapshotBudgets } = await import(contextUrl);
     assert.equal(loadConfig({}).projectRootPolicy, "repo-shared");
     assert.equal(loadConfig({ projectRootPolicy: "directory" }).projectRootPolicy, "directory");
     assert.throws(
       () => loadConfig({ projectRootPolicy: "bogus" }),
       /Unknown project root policy: "bogus"/,
     );
+    const mapped = snapshotBudgets(loadConfig({
+      injectCharsLocal: 900,
+      injectCharsFactsLocal: 150,
+      injectFactsEntriesLocal: 2,
+      injectNotesEntriesLocal: 1,
+      injectEntriesNested: 3,
+    }));
+    assert.equal(mapped.local.facts.maxChars, 150);
+    assert.equal(mapped.local.notes.maxChars, 900, "unset section cap keeps the scope cap");
+    assert.equal(mapped.local.facts.maxEntries, 2);
+    assert.equal(mapped.local.notes.maxEntries, 1);
+    assert.equal(mapped.nested.maxEntries, 3);
+    assert.equal(snapshotBudgets(loadConfig({})).nested.maxChars, 600);
   });
 
   test("explicit worktree and existing subdirectory roots keep their own nested scan", async (t) => {

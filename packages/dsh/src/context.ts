@@ -1,11 +1,13 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_SNAPSHOT_BUDGETS,
   parseProjectRootPolicy,
   resolveProjectStores,
   type ProjectRootPolicy,
   type ProjectStoresResolution,
   type ResolvedProjectStores,
+  type SnapshotBudgets,
 } from "@seangle/remember-core";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
@@ -21,6 +23,17 @@ export interface RememberConfig {
   globalDir: string;
   injectCharsGlobal: number;
   injectCharsLocal: number;
+  /** Optional per-section character caps; unset or non-positive falls back to the scope cap. */
+  injectCharsFactsGlobal?: number;
+  injectCharsNotesGlobal?: number;
+  injectCharsFactsLocal?: number;
+  injectCharsNotesLocal?: number;
+  /** Whole entries shown per section; defaults follow `DEFAULT_SNAPSHOT_BUDGETS`. */
+  injectFactsEntriesGlobal?: number;
+  injectNotesEntriesGlobal?: number;
+  injectFactsEntriesLocal?: number;
+  injectNotesEntriesLocal?: number;
+  injectEntriesNested?: number;
   autoInject: boolean;
   /**
    * Canonical project-root policy. `repo-shared` (default) maps repository
@@ -53,6 +66,41 @@ function expandHome(input: string): string {
 /** The global store lives beside the harness home unless the profile overrides it. */
 export function globalDirectory(config: RememberConfig): string {
   return config.globalDir.trim() ? expandHome(config.globalDir.trim()) : join(resolveDshHome(), "memory");
+}
+
+function positive(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+/** Map adapter config onto core's independent per-section snapshot budgets. */
+export function snapshotBudgets(config: RememberConfig): SnapshotBudgets {
+  const defaults = DEFAULT_SNAPSHOT_BUDGETS;
+  return {
+    global: {
+      facts: {
+        maxChars: positive(config.injectCharsFactsGlobal, config.injectCharsGlobal),
+        maxEntries: positive(config.injectFactsEntriesGlobal, defaults.global.facts.maxEntries),
+      },
+      notes: {
+        maxChars: positive(config.injectCharsNotesGlobal, config.injectCharsGlobal),
+        maxEntries: positive(config.injectNotesEntriesGlobal, defaults.global.notes.maxEntries),
+      },
+    },
+    local: {
+      facts: {
+        maxChars: positive(config.injectCharsFactsLocal, config.injectCharsLocal),
+        maxEntries: positive(config.injectFactsEntriesLocal, defaults.local.facts.maxEntries),
+      },
+      notes: {
+        maxChars: positive(config.injectCharsNotesLocal, config.injectCharsLocal),
+        maxEntries: positive(config.injectNotesEntriesLocal, defaults.local.notes.maxEntries),
+      },
+    },
+    nested: {
+      maxChars: positive(config.injectCharsNested, defaults.nested.maxChars),
+      maxEntries: positive(config.injectEntriesNested, defaults.nested.maxEntries),
+    },
+  };
 }
 
 /** Validate and return the configured policy (default `repo-shared`). */

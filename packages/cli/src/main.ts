@@ -44,7 +44,13 @@ Options
 
 Environment
   REMEMBER_DIR_NAME, REMEMBER_GLOBAL_DIR, REMEMBER_PROJECT_ROOT_POLICY,
-  REMEMBER_INJECT_CHARS_GLOBAL, REMEMBER_INJECT_CHARS_LOCAL
+  REMEMBER_NESTED, REMEMBER_NESTED_DEPTH,
+  REMEMBER_INJECT_CHARS_GLOBAL, REMEMBER_INJECT_CHARS_LOCAL,
+  REMEMBER_INJECT_CHARS_NESTED, REMEMBER_INJECT_FACTS_CHARS_GLOBAL/_LOCAL,
+  REMEMBER_INJECT_NOTES_CHARS_GLOBAL/_LOCAL,
+  REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL/_LOCAL,
+  REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL/_LOCAL,
+  REMEMBER_INJECT_ENTRIES_NESTED
 
 Store locations
   local   <project-root>/<dir-name>/memory     (.agents/memory by default)
@@ -142,7 +148,14 @@ async function main(argv: string[]): Promise<number> {
     if (args.json) printJson(snapshotJson(info));
     else process.stdout.write(`${renderSnapshot(info, style)}\n`);
     printWarnings(info.warnings);
-    if (args.stats) process.stderr.write(`remember: ${info.chars} chars (${formatSizes(info)})\n`);
+    if (args.stats) {
+      const usage = info.usage;
+      const omitted = usage.total - usage.shown;
+      process.stderr.write(
+        `remember: ${info.chars} chars (${formatSizes(info)}; ` +
+        `${usage.shown}/${usage.total} entries shown, ${omitted} omitted${usage.truncated ? ", truncated" : ""})\n`,
+      );
+    }
     return info.text.length > 0 ? 0 : 1;
   }
 

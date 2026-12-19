@@ -50,6 +50,16 @@ export const Config = z.object({
   globalDir: z.string().default(""),
   injectCharsGlobal: z.number().default(3000),
   injectCharsLocal: z.number().default(3000),
+  // Character overrides use 0 to mean "use the scope cap"; non-positive values fall back.
+  injectCharsFactsGlobal: z.number().default(0),
+  injectCharsNotesGlobal: z.number().default(0),
+  injectCharsFactsLocal: z.number().default(0),
+  injectCharsNotesLocal: z.number().default(0),
+  injectFactsEntriesGlobal: z.number().default(8),
+  injectNotesEntriesGlobal: z.number().default(8),
+  injectFactsEntriesLocal: z.number().default(8),
+  injectNotesEntriesLocal: z.number().default(8),
+  injectEntriesNested: z.number().default(6),
   autoInject: z.boolean().default(true),
   projectRootPolicy: z.union([
     z.const("repo-shared"),
@@ -166,7 +176,7 @@ export function apply(ctx: any, config: RememberConfig) {
     if (!ledger.has(key)) return { text: "", hints: [], deltaDelivered: false };
     const fullDelta = live === ""
       ? ""
-      : ledger.delta(key, inputs.state, { globalText: inputs.globalText });
+      : ledger.delta(key, inputs.state, { globalText: inputs.global.text });
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(key), {
       acknowledged: acknowledged.get(key) ?? null,
       maxLineChars: Math.min(240, config.deltaChars),
@@ -175,7 +185,7 @@ export function apply(ctx: any, config: RememberConfig) {
       fullDelta,
       (maxChars) => live === ""
         ? ""
-        : ledger.delta(key, inputs.state, { globalText: inputs.globalText, maxChars }),
+        : ledger.delta(key, inputs.state, { globalText: inputs.global.text, maxChars }),
       hints,
       config.deltaChars,
     );
@@ -318,7 +328,7 @@ export function apply(ctx: any, config: RememberConfig) {
       pendingChanges.set(key, {
         digest,
         state: inputs.state,
-        globalText: inputs.globalText,
+        globalText: inputs.global.text,
         hints: plan.hints,
         deltaDelivered: plan.deltaDelivered,
       });
@@ -357,7 +367,7 @@ export function apply(ctx: any, config: RememberConfig) {
     const digest = digestOf(text);
     if (seen.has(digest)) {
       // The snapshot is already in the committed surface: adopt it as baseline.
-      ledger.freeze(key, inputs.state, head, inputs.globalText);
+      ledger.freeze(key, inputs.state, head, inputs.global.text);
       acknowledged.set(key, inputs.revisions);
       return decision;
     }
@@ -394,7 +404,7 @@ export function apply(ctx: any, config: RememberConfig) {
       digest: blockDigest,
       head: headText,
       state: inputs.state,
-      globalText: inputs.globalText,
+      globalText: inputs.global.text,
       ack: freshAck,
     });
     return { ...decision, messages: decision.messages.toSpliced(lastClaimedIndex + 1, 0, message) };
