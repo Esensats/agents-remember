@@ -1511,3 +1511,174 @@ describe("project root policy", () => {
     assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "relative root read retires the notice");
   });
 });
+
+describe("store revisions and stale hints", () => {
+  const readRevision = async (dir: string): Promise<number> => {
+    const core = await import("@seangle/remember-core");
+    return core.readStoreRevision({ dir });
+  };
+
+  test("status shows revision per bank; reads and no-ops create no sidecar; mutations bump once", async (t) => {
+    const f = await fixture(t);
+    const initial = success(await f.call("memory_status", {}));
+    assert.match(initial, /local: .*revision 0/);
+    assert.match(initial, /global: .*revision 0/);
+    assert.equal(existsSync(join(memoryDir(f.cwd), ".revision")), false);
+    assert.equal(existsSync(join(f.globalDir, ".revision")), false);
+    success(await f.call("memory_read", {}));
+    assert.match(success(await f.call("memory_write", { content: "   " })), /nothing saved/);
+    success(await f.call("memory_forget", { text: "no-such-entry" }));
+    assert.equal(existsSync(join(memoryDir(f.cwd), ".revision")), false);
+
+    await f.call("memory_init", {});
+    assert.equal(await readRevision(memoryDir(f.cwd)), 0, "empty init writes no revision");
+    const first = await f.call("memory_write", { content: "Revision bump fact." });
+    const id = memoId(first);
+    assert.equal(await readRevision(memoryDir(f.cwd)), 1);
+    assert.equal(await readFile(join(memoryDir(f.cwd), ".revision"), "utf8"), "1\n");
+
+    success(await f.call("memory_write", { content: "Revision bump fact." }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 1, "duplicate writes do not bump");
+    success(await f.call("memory_update", { id, content: "Revision bump fact, edited." }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 2);
+    success(await f.call("memory_update", { id, content: "Revision bump fact, edited." }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 2, "unchanged update does not bump");
+    const note = await f.call("memory_store", { title: "Revision note", content: "Body.", slug: "revision-note" });
+    assert.equal(await readRevision(memoryDir(f.cwd)), 3);
+    success(await f.call("memory_store", { title: "Revision note", content: "Other." }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 3, "duplicate note does not bump");
+    const forgot = await f.call("memory_forget", { text: "Revision note" });
+    const recovery = recoveryId({ content: [{ type: "text", text: success(forgot) }] });
+    assert.equal(await readRevision(memoryDir(f.cwd)), 4);
+    success(await f.call("memory_forget", { text: "Revision note" }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 4, "no-match forget does not bump");
+    success(await f.call("memory_restore", { recoveryId: recovery }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 5);
+    success(await f.call("memory_restore", { recoveryId: recovery }));
+    assert.equal(await readRevision(memoryDir(f.cwd)), 5, "missing recovery does not bump");
+
+    success(await f.call("memory_write", { scope: "global", content: "Global revision fact." }));
+    assert.equal(await readRevision(f.globalDir), 1);
+    const status = success(await f.call("memory_status", {}));
+    assert.match(status, /local: .*revision 5/);
+    assert.match(status, /global: .*revision 1/);
+    assert.equal(existsSync(join(memoryDir(f.cwd), ".lock")), false);
+    // A bonus unused note id reference keeps the note path shape checked by other tests.
+    assert.ok(memoId(note));
+  });
+
+  test("nested status lines show each bank's revision; a nested write bumps only its bank", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await mkdir(join(cwd, "repos", "petri", ".agents", "memory"), { recursive: true });
+        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+        await writeFile(
+          join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"),
+          "<!-- 2026-11-01T10:00:00Z [abcdabcd] -->\nPetri fact.\n",
+        );
+      },
+    });
+    await f.start();
+    const status = success(await f.call("memory_status", {}));
+    assert.match(status, /repos\/petri — 1 fact, 0 notes, \d+ bytes .*revision 0/);
+    const nestedDir = join(f.cwd, "repos", "petri", ".agents", "memory");
+    assert.equal(existsSync(join(nestedDir, ".revision")), false);
+
+    success(await f.call("memory_write", { root: "repos/petri", content: "Nested revision fact." }));
+    assert.equal(await readRevision(nestedDir), 1);
+    assert.equal(await readRevision(memoryDir(f.cwd)), 0);
+    assert.match(success(await f.call("memory_read", { root: "repos/petri", scope: "local" })), /Nested revision fact\./);
+    assert.match(success(await f.call("memory_status", {})), /repos\/petri — \d+ facts?, 0 notes, \d+ bytes .*revision 1/);
+  });
+
+  test("mutations route through the core store lock without the host path queue and serialize", async (t) => {
+    const f = await fixture(t);
+    const hostStub = await import("@earendil-works/pi-coding-agent") as unknown as { queueCalls?: string[] };
+    const before = hostStub.queueCalls?.length ?? 0;
+    const writes = await Promise.all(Array.from({ length: 6 }, (_, index) =>
+      f.call("memory_write", { content: `Concurrent adapter fact ${index}.` })));
+    for (const result of writes) assert.match(success(result), /Saved to local memory/);
+    assert.equal(await readRevision(memoryDir(f.cwd)), 6);
+    assert.equal(existsSync(join(memoryDir(f.cwd), ".lock")), false);
+    if (hostStub.queueCalls !== undefined) {
+      assert.equal(hostStub.queueCalls.length, before, "adapter must not wrap core mutations in the host queue");
+    }
+    await f.call("memory_read", {});
+    await f.call("memory_status", {});
+    if (hostStub.queueCalls !== undefined) assert.equal(hostStub.queueCalls.length, before);
+  });
+
+  test("frozen snapshot keeps bytes on equality, tails one bounded hint after a write or external revision bump", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline fact for stale hint." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Baseline fact for stale hint\./);
+    assert.equal(await f.reminder(), "", "an unchanged revision emits no hint");
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "");
+
+    await f.call("memory_write", { content: "Later fact after freeze." });
+    const afterWrite = await f.prompt();
+    assert.equal(afterWrite.remember, base, "frozen head bytes stay identical");
+    const reminder = await f.reminder();
+    assert.match(reminder, /Later fact after freeze\./);
+    assert.match(reminder, /local: memory revision 2 \(snapshot at 1\); re-read memory with memory_read or memory_status\./);
+    assert.ok(reminder.length <= 900);
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "a delivered hint is not repeated");
+
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: memoryDir(f.cwd) }, 3);
+    assert.equal((await f.prompt()).remember, base);
+    const external = await f.reminder();
+    assert.match(external, /local: memory revision 3 \(snapshot at 1\)/);
+    assert.equal(await f.reminder(), "", "delivered external bump hint clears after advance");
+  });
+
+  test("a read or status clears a pending stale hint; global and nested banks report separately", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await mkdir(join(cwd, "repos", "petri", ".agents", "memory"), { recursive: true });
+        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"), "Nested baseline fact.\n");
+      },
+    });
+    const core = await import("@seangle/remember-core");
+    await f.start();
+    await f.call("memory_write", { content: "Local baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    await f.reminder();
+
+    await core.writeStoreRevision({ dir: memoryDir(f.cwd) }, 2);
+    await core.writeStoreRevision({ dir: f.globalDir }, 1);
+    await core.writeStoreRevision({ dir: join(f.cwd, "repos", "petri", ".agents", "memory") }, 1);
+    await f.prompt();
+    const hint = await f.reminder();
+    assert.match(hint, /local: memory revision 2 \(snapshot at 1\)/);
+    assert.match(hint, /global: memory revision 1 \(snapshot at 0\)/);
+    assert.match(hint, /nested repos\/petri: memory revision 1 \(snapshot at 0\)/);
+    assert.ok(hint.length <= 900);
+
+    await f.prompt();
+    await f.reminder();
+    await core.writeStoreRevision({ dir: memoryDir(f.cwd) }, 3);
+    success(await f.call("memory_read", {}));
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "reading current memory acknowledges the pending hint");
+  });
+
+  test("stale hints stay within a small delta budget", async (t) => {
+    const f = await fixture(t, { env: { REMEMBER_DELTA_CHARS: "160" } });
+    const core = await import("@seangle/remember-core");
+    await f.start();
+    await f.call("memory_write", { content: "Small budget baseline." });
+    await f.prompt();
+    await f.reminder();
+    await core.writeStoreRevision({ dir: memoryDir(f.cwd) }, 2);
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /memory revision 2 \(snapshot at 1\)/);
+    assert.ok(reminder.length <= 160, `${reminder.length} chars`);
+  });
+});

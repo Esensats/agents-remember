@@ -816,3 +816,126 @@ describe("project root policy", () => {
     assert.match(shadowed, /memory_migrate only converts legacy \.pi\/memory/);
   });
 });
+
+describe("store revisions and stale hints", () => {
+  const readRevision = async (dir: string): Promise<number> => {
+    const core = await import("@seangle/remember-core");
+    return core.readStoreRevision({ dir });
+  };
+
+  test("status shows revision per bank; reads and no-ops create no sidecar; mutations bump once", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+
+    const initial = success(await host.call("memory_status"));
+    assert.match(initial, /local: .*revision 0/);
+    assert.match(initial, /global: .*revision 0/);
+    assert.equal(existsSync(join(memoryDir(root), ".revision")), false);
+    assert.equal(existsSync(join(globalDir, ".revision")), false);
+    success(await host.call("memory_read"));
+    success(await host.call("memory_write", { content: "  " }));
+    success(await host.call("memory_forget", { text: "no such entry" }));
+    assert.equal(existsSync(join(memoryDir(root), ".revision")), false);
+
+    await host.call("memory_init");
+    assert.equal(await readRevision(memoryDir(root)), 0);
+    const written = await host.call("memory_write", { content: "Revision fact." });
+    const id = memoId(written);
+    assert.equal(await readRevision(memoryDir(root)), 1);
+    assert.equal(await readFile(join(memoryDir(root), ".revision"), "utf8"), "1\n");
+    success(await host.call("memory_write", { content: "Revision fact." }));
+    assert.equal(await readRevision(memoryDir(root)), 1);
+    success(await host.call("memory_update", { id, content: "Revision fact edited." }));
+    assert.equal(await readRevision(memoryDir(root)), 2);
+    const note = await host.call("memory_store", { title: "Revision note", content: "Body.", slug: "revision-note" });
+    assert.equal(await readRevision(memoryDir(root)), 3);
+    const forgot = await host.call("memory_forget", { text: "Revision note" });
+    const recovery = textOf(forgot).match(/Recovery id: ([a-f0-9]{8})/i)![1];
+    assert.equal(await readRevision(memoryDir(root)), 4);
+    success(await host.call("memory_restore", { recoveryId: recovery }));
+    assert.equal(await readRevision(memoryDir(root)), 5);
+    success(await host.call("memory_write", { scope: "global", content: "Global revision fact." }));
+    assert.equal(await readRevision(globalDir), 1);
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /local: .*revision 5/);
+    assert.match(status, /global: .*revision 1/);
+    assert.equal(existsSync(join(memoryDir(root), ".lock")), false);
+    assert.ok(memoId(note));
+  });
+
+  test("concurrent adapter mutations serialize through the core store lock", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    const writes = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+      host.call("memory_write", { content: `Concurrent opencode fact ${index}.` })));
+    for (const result of writes) assert.match(success(result), /Saved to local memory/);
+    assert.equal(await readRevision(memoryDir(root)), 5);
+    assert.equal(existsSync(join(memoryDir(root), ".lock")), false);
+  });
+
+  test("frozen prompt stays byte-identical; one bounded stale hint reaches the tail and clears", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Baseline opencode fact." });
+    const [first] = await host.inject();
+    assert.match(first.text, /Baseline opencode fact\./);
+    assert.deepEqual(host.synthetics, []);
+
+    await host.call("memory_write", { content: "Later opencode fact." });
+    const [frozen] = await host.inject();
+    assert.equal(frozen.text, first.text, "the frozen head stays byte-identical");
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /^<system_reminder>/);
+    assert.match(host.synthetics[0], /Later opencode fact\./);
+    assert.match(host.synthetics[0], /local: memory revision 2 \(snapshot at 1\)/);
+    assert.ok(host.synthetics[0].length <= 900);
+    await host.inject();
+    assert.equal(host.synthetics.length, 1, "a delivered hint is not repeated");
+
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 3);
+    await host.inject();
+    assert.equal(host.synthetics.length, 2);
+    assert.match(host.synthetics[1], /local: memory revision 3 \(snapshot at 1\)/);
+    await host.inject();
+    assert.equal(host.synthetics.length, 2);
+
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 4);
+    success(await host.call("memory_read"));
+    const [afterRead] = await host.inject();
+    assert.equal(afterRead.text, first.text);
+    assert.equal(host.synthetics.length, 2, "a read clears the pending stale hint");
+  });
+
+  test("global and nested bank revisions surface in status and stale hints", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    await mkdir(join(root, "repos", "petri", ".agents", "memory"), { recursive: true });
+    await writeFile(join(root, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+    await writeFile(join(root, "repos", "petri", ".agents", "memory", "MEMORY.md"), "Nested opencode fact.\n");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /repos\/petri — 1 fact, 0 notes, \d+ bytes .*revision 0/);
+    await host.call("memory_write", { content: "Parent opencode fact." });
+    const [first] = await host.inject();
+    await host.call("memory_write", { scope: "global", content: "Global opencode fact." });
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /global: memory revision 1 \(snapshot at 0\)/);
+    assert.match(host.synthetics[0], /global memory changed/);
+
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: join(root, "repos", "petri", ".agents", "memory") }, 1);
+    const [stillFrozen] = await host.inject();
+    assert.equal(stillFrozen.text, first.text);
+    assert.equal(host.synthetics.length, 2);
+    assert.match(host.synthetics[1], /nested repos\/petri: memory revision 1 \(snapshot at 0\)/);
+    assert.match(success(await host.call("memory_status")), /repos\/petri — \d+ facts?, 0 notes, \d+ bytes .*revision 1/);
+  });
+});

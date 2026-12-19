@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   advertisedNestedScan,
   appendEntry,
@@ -13,6 +13,7 @@ import {
   FACT_LIMIT,
   factTooLong,
   findSimilar,
+  formatStaleHints,
   forgetEntries,
   initializeMemory,
   parseEntries,
@@ -21,6 +22,8 @@ import {
   readCatalogueWithEntries,
   readMemoryText,
   readMemo,
+  readStoreRevision,
+  readStoreSnapshot,
   resolveNotePath,
   restoreEntry,
   ROOT_PARAMETER_TEXT,
@@ -49,6 +52,7 @@ import {
   type NestedScan,
   type Scope,
   type Snapshot,
+  type SnapshotRevisions,
   type SnapshotState,
   type StorePaths,
   stateFromCatalogue,
@@ -152,15 +156,13 @@ function restoreHint(recoveryId: string, scope: Scope, root?: string): string {
   return `Undo with memory_restore(${JSON.stringify(args)}).`;
 }
 
-/** Per-path promise chain: the host provides no file-mutation queue of its own. */
-function createQueue() {
-  const tails = new Map<string, Promise<unknown>>();
-  return function queue<T>(path: string, operation: () => Promise<T>): Promise<T> {
-    const previous = tails.get(path) ?? Promise.resolve();
-    const next = previous.then(operation, operation);
-    tails.set(path, next.catch(() => undefined));
-    return next;
-  };
+/** Store-directory revision, or "unavailable" when the sidecar is malformed. */
+async function revisionOfStoreDir(dir: string): Promise<number | string> {
+  try {
+    return await readStoreRevision({ dir });
+  } catch {
+    return "unavailable";
+  }
 }
 
 /** Default legacy source for a workspace, matching pi-remember's layout. */
@@ -198,8 +200,8 @@ export async function statusText(resolved: ResolvedStores, config: RememberConfi
   for (const scope of ["global", "local"] as const) {
     const stat = await statMemory(stores[scope]);
     lines.push(stat.exists
-      ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s)`
-      : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}`);
+      ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s), revision ${stat.revision}`
+      : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}, revision ${stat.revision}`);
   }
   for (const warning of shadowWarnings(resolved.shadows, stores.local.dir)) {
     lines.push(`warning: ${warning}`);
@@ -213,7 +215,8 @@ export async function statusText(resolved: ResolvedStores, config: RememberConfi
     lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${root}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
       `${scan?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
     for (const store of scan?.stores ?? []) {
-      lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile})`);
+      const revision = await revisionOfStoreDir(dirname(store.memoryFile));
+      lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile}), revision ${revision}`);
     }
   } else {
     lines.push("nested: off (the nested option turns it on)");
@@ -237,7 +240,34 @@ export interface SnapshotInputs {
   globalText: string;
   localText: string;
   state: SnapshotState;
+  /** Revisions from the same consistent read as state, local and global. */
+  revisions: SnapshotRevisions;
   nested?: NestedScan;
+}
+
+/** Read the revision of one store directory without creating anything. */
+export async function revisionOf(dir: string): Promise<number | string> {
+  return revisionOfStoreDir(dir);
+}
+
+/** Read current local/global/nested revisions only, without catalogue bodies. */
+export async function readCurrentRevisions(
+  stores: Record<Scope, StorePaths>,
+  nested?: NestedScan,
+): Promise<SnapshotRevisions> {
+  const nestedRevisions: Record<string, number> = {};
+  for (const store of nested?.stores ?? []) {
+    try {
+      nestedRevisions[store.rel] = await readStoreRevision({ dir: dirname(store.memoryFile) });
+    } catch {
+      // An unreadable nested sidecar cannot clear or repeat a hint.
+    }
+  }
+  const [local, global] = await Promise.all([
+    readStoreRevision({ dir: stores.local.dir }).catch(() => 0),
+    readStoreRevision({ dir: stores.global.dir }).catch(() => 0),
+  ]);
+  return { local, global, nested: nestedRevisions };
 }
 
 /** Read both stores and the nested banks in one pass; never throws on a bad store. */
@@ -249,24 +279,41 @@ export async function readSnapshotInputs(
   const read = async (store: StorePaths) => {
     try {
       await assertCurrentStoreVersion(store);
-      return await readCatalogueWithEntries(store);
+      return await readStoreSnapshot(store);
     } catch {
       return null;
     }
   };
   const root = workspaceRootOf(stores.local);
-  const [globalCatalogue, localCatalogue, nested] = await Promise.all([
+  const [globalSnapshot, localSnapshot, nested] = await Promise.all([
     read(stores.global),
     read(stores.local),
     nestedFor(root, config),
   ]);
-  const local = localCatalogue ?? { text: "", facts: [], notes: [] };
+  const local = localSnapshot ?? { revision: 0, text: "", facts: [], notes: [] };
+  const revisions = await readCurrentRevisions(stores, nested);
+  if (localSnapshot !== null) revisions.local = localSnapshot.revision;
+  if (globalSnapshot !== null) revisions.global = globalSnapshot.revision;
   return {
-    globalText: globalCatalogue?.text ?? "",
+    globalText: globalSnapshot?.text ?? "",
     localText: local.text,
-    state: stateFromCatalogue(local, advertisedNestedScan(nested)),
+    revisions,
+    state: stateFromCatalogue(local, advertisedNestedScan(nested), revisions),
     nested,
   };
+}
+
+/** Bounded stale-snapshot hint for one request, or "" when current matches. */
+export function staleHintFor(
+  current: SnapshotRevisions,
+  snapshotAt: SnapshotRevisions | null,
+  acknowledged: SnapshotRevisions | null,
+  maxChars: number,
+): string {
+  return formatStaleHints(current, snapshotAt, {
+    acknowledged,
+    maxChars: Math.max(0, Math.min(240, maxChars)),
+  });
 }
 
 /** Render a snapshot from inputs the caller chose: live reads, or a frozen state. */
@@ -284,8 +331,6 @@ export function renderSnapshot(
 
 /** Map the model-facing tools onto the host-agnostic engine. */
 export function toolSpecs(ctx: ToolContext) {
-  const queue = createQueue();
-
   /** Resolve stores for one call without changing the session's injected memory. */
   const targetStores = async (root: string | undefined, scopes: Scope[], exec: ToolExec) => {
     const base = await ctx.cwdOf(exec);
@@ -296,8 +341,8 @@ export function toolSpecs(ctx: ToolContext) {
   };
 
   /**
-   * Validate after acquiring the queue, check for a no-op before creating a
-   * store, mark a new store, then run the mutation.
+   * Validate before creating a store, check for a no-op, mark a new store, then
+   * run the mutation through the core locked API.
    */
   const mutate = async <T>(
     stores: Record<Scope, StorePaths>,
@@ -309,46 +354,44 @@ export function toolSpecs(ctx: ToolContext) {
       preflight?: () => Promise<string | null> | string | null;
     } = {},
   ): Promise<{ status: "ok"; value: T } | { status: "error"; message: string }> => {
-    return queue(stores[scope].memoryFile, async () => {
-      const store = stores[scope];
-      if (requireInit) {
-        const createsStore = scope === "local" && ctx.config.autoInit;
-        // Root and marker validation first; without autoInit a missing index
-        // stays an error. Nothing is created before the no-op check.
-        const accessError = workspaceAccessError(stores, [scope], !createsStore);
-        if (accessError) return { status: "error" as const, message: accessError };
-        try {
-          await assertCurrentStoreVersion(store);
-        } catch (cause) {
-          return { status: "error" as const, message: String(cause) };
-        }
-        if (options.preflight) {
-          const preflightError = await options.preflight();
-          if (preflightError) return { status: "error" as const, message: preflightError };
-        }
-        if (options.noop) {
-          const value = await options.noop();
-          if (value !== undefined) return { status: "ok" as const, value };
-        }
-        if (createsStore) {
-          const error = await prepareWriteTarget(stores, scope, { autoInit: true });
-          if (error) return { status: "error" as const, message: error };
-        }
-      } else {
-        const error = workspaceAccessError(stores, [scope], false);
-        if (error) return { status: "error" as const, message: error };
-      }
+    const store = stores[scope];
+    if (requireInit) {
+      const createsStore = scope === "local" && ctx.config.autoInit;
+      // Root and marker validation first; without autoInit a missing index
+      // stays an error. Nothing is created before the no-op check.
+      const accessError = workspaceAccessError(stores, [scope], !createsStore);
+      if (accessError) return { status: "error", message: accessError };
       try {
-        // Mark a brand-new store before the first write, otherwise the
-        // post-write check sees content without a marker and refuses it.
-        await ensureStoreVersion(store, { create: true });
+        await assertCurrentStoreVersion(store);
       } catch (cause) {
-        return { status: "error" as const, message: String(cause) };
+        return { status: "error", message: String(cause) };
       }
-      const value = await operation();
-      await ensureStoreVersion(store);
-      return { status: "ok" as const, value };
-    });
+      if (options.preflight) {
+        const preflightError = await options.preflight();
+        if (preflightError) return { status: "error", message: preflightError };
+      }
+      if (options.noop) {
+        const value = await options.noop();
+        if (value !== undefined) return { status: "ok", value };
+      }
+      if (createsStore) {
+        const error = await prepareWriteTarget(stores, scope, { autoInit: true });
+        if (error) return { status: "error", message: error };
+      }
+    } else {
+      const error = workspaceAccessError(stores, [scope], false);
+      if (error) return { status: "error", message: error };
+    }
+    try {
+      // Mark a brand-new store before the first write, otherwise the
+      // post-write check sees content without a marker and refuses it.
+      await ensureStoreVersion(store, { create: true });
+    } catch (cause) {
+      return { status: "error", message: String(cause) };
+    }
+    const value = await operation();
+    await ensureStoreVersion(store);
+    return { status: "ok", value };
   };
 
   /** Reads validate lazily; a store that does not exist yet reads as empty, not as an error. */
@@ -359,7 +402,7 @@ export function toolSpecs(ctx: ToolContext) {
       const error = workspaceAccessError(stores, [scope], false);
       if (error) return error;
       try {
-        await queue(stores[scope].memoryFile, () => assertCurrentStoreVersion(stores[scope]));
+        await assertCurrentStoreVersion(stores[scope]);
       } catch (cause) {
         return String(cause);
       }
@@ -511,7 +554,7 @@ export function toolSpecs(ctx: ToolContext) {
         if (target.status === "error") return { text: target.message };
         const { stores } = target;
         const store = stores[scope];
-        const mutation = await mutate(stores, scope, () => updateMemo(store, args.id, resolved.update, queue));
+        const mutation = await mutate(stores, scope, () => updateMemo(store, args.id, resolved.update));
         if (mutation.status === "error") return { text: mutation.message };
         const result = mutation.value;
         if (result.status === "error") return { text: result.message };
@@ -625,7 +668,7 @@ export function toolSpecs(ctx: ToolContext) {
         if (target.status === "error") return { text: target.message };
         const { stores } = target;
         const store = stores[scope];
-        const mutation = await mutate(stores, scope, () => forgetEntries(store, args.text, queue), true, {
+        const mutation = await mutate(stores, scope, () => forgetEntries(store, args.text), true, {
           noop: async () => {
             if (!args.text.trim()) return { removed: [], recoveryId: null };
             const q = args.text.toLowerCase();
@@ -659,7 +702,7 @@ export function toolSpecs(ctx: ToolContext) {
         const result = await restoreEntry(
           stores,
           args.recoveryId,
-          queue,
+          undefined,
           scopes,
           (store) => workspaceAccessError(stores, [store.scope]),
           ensureStoreVersion,

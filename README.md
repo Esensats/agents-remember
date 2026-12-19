@@ -273,9 +273,20 @@ the whole conversation. So each session freezes its first snapshot:
   note when the global scope moved — appended at the end of the request;
 - the block is sent once. After a host appends it, the baseline advances past
   what it carried (`SnapshotLedger.advance`), so the next request names only
-  newer changes instead of repeating a standing instruction; `Pi` and `OpenCode`
-  advance the baseline, `DSH` de-dupes the block by digest instead, and a report
-  a host could not deliver is simply rendered again;
+  newer changes instead of repeating a standing instruction; `DSH` also keeps
+  its surface digest dedupe, and a report a host could not deliver is simply
+  rendered again;
+- each frozen snapshot captures the local, global and nested bank revisions from
+  the same consistent read as its catalogue. When the current revisions still
+  match, the injected bytes gain nothing. When any differs, one bounded hint per
+  changed bank — `memory revision N (snapshot at M); re-read memory with
+  memory_read or memory_status.`, prefixed with the bank scope — rides inside
+  the same `deltaChars`-bounded tail block. A delivered block advances the
+  acknowledged revision; a successful `memory_read`, `memory_search` or
+  `memory_status` also clears a pending hint. A fresh block that races with a
+  mutation carries the hint once in its header because its head is not cached
+  yet. Missing `.revision` means 0 for legacy stores, and reads or status never
+  create the sidecar;
 - the append never touches the head. `Pi` adds it from `context_with_system`,
   whose list is sent as returned; the `context` hook instead makes Pi replay the
   prompt and tool declarations into one leading system message, which moves the
@@ -295,7 +306,11 @@ at-least-once: a crash after intent but before publishing data can still advance
 the revision without a data change. This relies on local filesystem semantics
 for atomic mkdir and rename; NFS or another network filesystem without those
 guarantees, or external editors that bypass the core engine, are not coordinated.
-Store locks are not recursive.
+Store locks are not recursive. Adapters route every mutating call through
+core's locked mutation APIs and hold no process-local path or note queues
+outside the core lock, so concurrent adapter calls serialize once inside core
+without a double-lock deadlock. Reads and status never create `.revision` or
+`.lock`; a missing `.revision` reads 0.
 
 Timestamps are UTC ISO 8601 truncated to the minute (`2026-10-23T03:09Z`).
 Stores written earlier may contain seconds or fractional seconds; those values
@@ -338,7 +353,7 @@ target is refused, never merged. When source and target are the same directory
 | In-place update (content, literal find/replace, or supersedes links for one fact) with preserved identity and recovery ID | yes |
 | Forget with recoverable snapshots | yes |
 | Restore / undo, refusing later edits | yes |
-| Status: paths, counts, bytes, recoveries, snapshot size | yes |
+| Status: paths, counts, bytes, recoveries, per-bank revisions, snapshot size | yes |
 | Version marker, refusal to adopt unmarked stores | yes |
 | `root` per call for another workspace | yes |
 | Byte-stable snapshot, 20/80 middle truncation, budgets | yes |
@@ -453,7 +468,7 @@ channel.
   the named system-prompt section `remember`. Pi wraps that section in
   `<remember>…</remember>` and patches the transcript only when its bytes change,
   so the snapshot is stable between runs and refreshes exactly once after a write.
-- **Tools** — the same ten tools, with Pi's `withFileMutationQueue` serializing
+- **Tools** — the same ten tools, with core's locked mutation APIs serializing
   mutations and `truncateTail` bounding output.
 - **Migration** — the first run of a session in a workspace with a legacy
   `.pi/memory` store carries the same `<remember-migration>` notice; `/memory

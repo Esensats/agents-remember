@@ -25,11 +25,23 @@ export interface StateNote {
   modified: string;
 }
 
+/** Store revisions captured with a snapshot, when known. */
+export interface SnapshotRevisions {
+  /** Local store revision at snapshot capture. */
+  local: number;
+  /** Global store revision at snapshot capture. */
+  global: number;
+  /** Nested-bank revisions at snapshot capture, keyed by discovered relative label. */
+  nested?: Record<string, number>;
+}
+
 /** The memory a snapshot was rendered from, in the form the diff needs. */
 export interface SnapshotState {
   facts: MemoryEntry[];
   notes: StateNote[];
   nested: { rel: string; facts: number; notes: number }[];
+  /** Store revisions captured with the same read, when available. */
+  revisions?: SnapshotRevisions;
 }
 
 /** A fact whose pin state changed between two states, without a new identity. */
@@ -84,13 +96,39 @@ function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["
 }
 
 /** Read one store into the state the snapshot and its diff are built from. */
-export async function captureState(store: StorePaths, nested?: NestedScan | NestedStore[]): Promise<SnapshotState> {
-  return stateFromCatalogue(await readCatalogueWithEntries(store), nested);
+export async function captureState(
+  store: StorePaths,
+  nested?: NestedScan | NestedStore[],
+  revisions?: SnapshotRevisions,
+): Promise<SnapshotState> {
+  return stateFromCatalogue(await readCatalogueWithEntries(store), nested, revisions);
 }
 
 /** The same state, from a catalogue that was already read for the snapshot text. */
-export function stateFromCatalogue(catalogue: Catalogue, nested?: NestedScan | NestedStore[]): SnapshotState {
-  return { facts: catalogue.facts, notes: notesOf(catalogue.notes), nested: nestedOf(nested) };
+export function stateFromCatalogue(
+  catalogue: Catalogue,
+  nested?: NestedScan | NestedStore[],
+  revisions?: SnapshotRevisions,
+): SnapshotState {
+  const state: SnapshotState = { facts: catalogue.facts, notes: notesOf(catalogue.notes), nested: nestedOf(nested) };
+  if (revisions !== undefined) {
+    state.revisions = {
+      local: revisions.local,
+      global: revisions.global,
+      ...(revisions.nested === undefined ? {} : { nested: { ...revisions.nested } }),
+    };
+  }
+  return state;
+}
+
+/** Copy revisions so a frozen snapshot keeps its own numbers. */
+function copyRevisions(revisions: SnapshotRevisions | undefined): SnapshotRevisions | undefined {
+  if (revisions === undefined) return undefined;
+  return {
+    local: revisions.local,
+    global: revisions.global,
+    ...(revisions.nested === undefined ? {} : { nested: { ...revisions.nested } }),
+  };
 }
 
 /** A fact's identity: its memo ID, or its normalized line for entries without one. */
@@ -250,6 +288,84 @@ export function formatDelta(delta: SnapshotDelta, options: DeltaFormatOptions): 
 export interface DeltaRenderOptions {
   /** Ignored by the diff, but a change here adds one line: the global scope is not diffed. */
   globalText?: string;
+  /** Optional per-call budget override; default is the ledger's `maxChars`. */
+  maxChars?: number;
+}
+
+const DEFAULT_STALE_HINT_CHARS = 240;
+
+/**
+ * One bounded stale-snapshot line, or `""` when `current` equals `snapshotAt`.
+ * The text names the current store revision and the revision the frozen
+ * snapshot was rendered from. It stays on one line and never exceeds maxChars.
+ */
+export function formatStaleHint(
+  current: number,
+  snapshotAt: number,
+  maxChars: number = DEFAULT_STALE_HINT_CHARS,
+): string {
+  if (current === snapshotAt) return "";
+  if (!Number.isSafeInteger(current) || current < 0 ||
+      !Number.isSafeInteger(snapshotAt) || snapshotAt < 0) return "";
+  const cap = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (cap === 0) return "";
+  const line = `memory revision ${current} (snapshot at ${snapshotAt}); re-read memory with memory_read or memory_status.`;
+  if (line.length <= cap) return line;
+  return cap === 1 ? "…" : `${line.slice(0, cap - 1)}…`;
+}
+
+export interface StaleHintsOptions {
+  /** Revisions the session already knows about; equal current values are not repeated. */
+  acknowledged?: SnapshotRevisions | null;
+  /** Total character budget for the returned hint block. Default 240. */
+  maxChars?: number;
+  /** Include nested-bank revision hints. Default true. */
+  includeNested?: boolean;
+}
+
+/**
+ * Bounded stale-hint block for one frozen snapshot. Returns `""` when every
+ * bank revision equals the frozen snapshot revision or the current revision
+ * was already acknowledged. Each line names its bank scope.
+ */
+export function formatStaleHints(
+  current: SnapshotRevisions | null | undefined,
+  snapshotAt: SnapshotRevisions | null | undefined,
+  options: StaleHintsOptions = {},
+): string {
+  if (current === undefined || current === null || snapshotAt === undefined || snapshotAt === null) return "";
+  const requested = options.maxChars === undefined ? DEFAULT_STALE_HINT_CHARS : options.maxChars;
+  const maxChars = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+  if (maxChars === 0) return "";
+  const acknowledged = options.acknowledged ?? undefined;
+  const lines: string[] = [];
+  const add = (label: string, now: number, at: number, ack: number | undefined) => {
+    if (now === at) return;
+    if (ack !== undefined && now === ack) return;
+    const used = lines.reduce((total, line) => total + line.length + 1, 0);
+    const remaining = maxChars - used - (lines.length > 0 ? 1 : 0);
+    const prefix = `${label}: `;
+    if (remaining <= prefix.length) return;
+    const hint = formatStaleHint(now, at, remaining - prefix.length);
+    if (hint !== "") lines.push(`${prefix}${hint}`);
+  };
+  if (typeof current.local === "number" && typeof snapshotAt.local === "number") {
+    add("local", current.local, snapshotAt.local, acknowledged?.local);
+  }
+  if (typeof current.global === "number" && typeof snapshotAt.global === "number") {
+    add("global", current.global, snapshotAt.global, acknowledged?.global);
+  }
+  if (options.includeNested !== false && snapshotAt.nested !== undefined) {
+    const currentNested = current.nested ?? {};
+    const rels = Object.keys(currentNested).sort();
+    for (const rel of rels) {
+      const now = currentNested[rel];
+      const at = snapshotAt.nested[rel] ?? 0;
+      add(`nested ${rel}`, now, at, acknowledged?.nested?.[rel]);
+    }
+  }
+  const result = lines.join("\n");
+  return result.length <= maxChars ? result : result.slice(0, maxChars);
 }
 
 export interface LedgerOptions {
@@ -261,6 +377,8 @@ export interface LedgerOptions {
 
 interface Frozen {
   state: SnapshotState;
+  /** Revisions of the frozen head; `advance` does not move this. */
+  snapshotAt?: SnapshotRevisions;
   /** Text of the snapshot rendered from `state`, so the host can compare bytes. */
   text?: string;
   /** Global catalogue at freeze time; any change is reported as one line. */
@@ -294,6 +412,11 @@ export class SnapshotLedger {
     return this.#frozen.get(session)?.text ?? null;
   }
 
+  /** Store revisions captured when this session's snapshot was frozen. */
+  snapshotAt(session: string): SnapshotRevisions | null {
+    return copyRevisions(this.#frozen.get(session)?.snapshotAt) ?? null;
+  }
+
   has(session: string): boolean {
     return this.#frozen.has(session);
   }
@@ -301,8 +424,10 @@ export class SnapshotLedger {
   /** Keep `state` as this session's baseline. Returns the state, so callers can render it. */
   freeze(session: string, state: SnapshotState, text?: string, globalText?: string): SnapshotState {
     this.#frozen.delete(session);
+    const snapshotAt = copyRevisions(state.revisions);
     this.#frozen.set(session, {
       state,
+      ...(snapshotAt === undefined ? {} : { snapshotAt }),
       ...(text === undefined ? {} : { text }),
       ...(globalText === undefined ? {} : { globalText }),
     });
@@ -345,7 +470,9 @@ export class SnapshotLedger {
   delta(session: string, current: SnapshotState, options: DeltaRenderOptions = {}): string {
     const frozen = this.#frozen.get(session);
     if (frozen === undefined) return "";
-    const block = formatDelta(diffStates(frozen.state, current), { maxChars: this.#maxChars });
+    const block = formatDelta(diffStates(frozen.state, current), {
+      maxChars: options.maxChars ?? this.#maxChars,
+    });
     const globalMoved = options.globalText !== undefined && frozen.globalText !== undefined &&
       options.globalText !== frozen.globalText;
     if (!globalMoved) return block;

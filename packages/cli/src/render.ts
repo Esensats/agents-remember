@@ -45,10 +45,10 @@ function countLabel(count: number, singular: string, plural = `${singular}s`): s
 function storeStatus(info: StoreInfo): string {
   if (info.error) return `error: ${info.error}`;
   if (info.needsMigration) return "needs migration (content without remember.json)";
-  if (!info.exists) return "no memory yet";
+  if (!info.exists) return `no memory yet · revision ${info.revision}`;
   const version = info.version === null ? "unversioned" : `v${info.version}`;
   return `${countLabel(info.facts, "fact")} · ${countLabel(info.notes, "note")} · ` +
-    `${countLabel(info.recovery, "recovery file")} · ${version} · ${info.superseded} superseded`;
+    `${countLabel(info.recovery, "recovery file")} · ${version} · ${info.superseded} superseded · revision ${info.revision}`;
 }
 
 export function renderSummary(summary: StoreSummary, style: Style): string {
@@ -79,7 +79,7 @@ export function renderSummary(summary: StoreSummary, style: Style): string {
     lines.push("");
     lines.push(`${style.heading("nested")}  ${style.dim(`${summary.nested.length} bank(s) below ${summary.workspace}`)}`);
     for (const store of summary.nested) {
-      lines.push(`  ${store.rel} — ${store.facts} fact(s), ${store.notes} note(s), ${withCommas(store.bytes)} bytes`);
+      lines.push(`  ${store.rel} — ${store.facts} fact(s), ${store.notes} note(s), ${withCommas(store.bytes)} bytes · revision ${store.revision}`);
     }
   }
 
@@ -147,14 +147,14 @@ export function renderListing(listing: Listing, style: Style): string {
 export function renderShow(result: ShowResult, style: Style): string {
   const lines: string[] = [];
   if (result.kind === "note") {
-    lines.push(`${style.heading("note")} ${style.accent(result.id)} ${style.dim(`[${result.storeLabel}]`)}`);
+    lines.push(`${style.heading("note")} ${style.accent(result.id)} ${style.dim(`[${result.storeLabel}] · revision ${result.revision}`)}`);
     lines.push(style.bold(result.description));
     lines.push(style.dim(result.rel));
     lines.push(style.dim(`created ${result.created} · modified ${result.modified}`));
     lines.push("");
     lines.push(result.body.trim());
   } else {
-    lines.push(`${style.heading("fact")} ${style.accent(result.id ?? "—")} ${style.dim(`[${result.storeLabel}]`)}`);
+    lines.push(`${style.heading("fact")} ${style.accent(result.id ?? "—")} ${style.dim(`[${result.storeLabel}] · revision ${result.revision}`)}`);
     lines.push(result.line);
     lines.push(style.dim(`${result.created ?? "unknown"} · ${result.storePath}`));
     if (result.meta) lines.push(style.dim(result.meta));
@@ -219,6 +219,7 @@ export interface JsonStore {
   notes: number;
   recovery: number;
   bytes: number;
+  revision: number;
   error: string | null;
 }
 
@@ -226,7 +227,8 @@ function storeJson(store: StoreInfo): JsonStore {
   return {
     label: store.label, scope: store.scope, path: store.dir, exists: store.exists,
     version: store.version, needsMigration: store.needsMigration,
-    facts: store.facts, superseded: store.superseded, notes: store.notes, recovery: store.recovery, bytes: store.bytes,
+    facts: store.facts, superseded: store.superseded, notes: store.notes, recovery: store.recovery,
+    bytes: store.bytes, revision: store.revision,
     error: store.error,
   };
 }

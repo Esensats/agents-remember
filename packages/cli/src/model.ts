@@ -1,10 +1,10 @@
 import { existsSync, lstatSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   advertisedNestedScan, assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
-  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreVersion, resolveNotePath,
+  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreVersion, resolveNotePath,
   resolveProjectStores, searchStores, shadowWarnings, statMemory, storeHasContent, supersededBy, supersedesIds,
   type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type Scope, type SearchHit, type ShadowedBank, type StorePaths,
 } from "@seangle/remember-core";
@@ -318,6 +318,8 @@ export interface StoreInfo {
   notes: number;
   recovery: number;
   bytes: number;
+  /** Committed mutation revision; missing `.revision` reads 0 and creates nothing. */
+  revision: number;
   error: string | null;
 }
 
@@ -335,12 +337,13 @@ export async function describeStore(label: string, paths: StorePaths): Promise<S
       label, scope: paths.scope, dir: paths.dir, exists: stat.exists,
       version, needsMigration: version === null && hasContent,
       facts: stat.entries, superseded: stat.superseded, notes: stat.notesCount, recovery: stat.recoveryCount, bytes: stat.bytes,
+      revision: stat.revision,
       error: null,
     };
   } catch (error) {
     return {
       label, scope: paths.scope, dir: paths.dir, exists: false,
-      version: null, needsMigration: false, facts: 0, superseded: 0, notes: 0, recovery: 0, bytes: 0,
+      version: null, needsMigration: false, facts: 0, superseded: 0, notes: 0, recovery: 0, bytes: 0, revision: 0,
       error: errorMessage(error),
     };
   }
@@ -355,7 +358,7 @@ export interface StoreSummary {
   globalLabel: string | null;
   snapshots: SnapshotInfo[];
   /** Child workspaces with a bank of their own, when discovery is on. */
-  nested: { rel: string; facts: number; notes: number; bytes: number }[];
+  nested: { rel: string; facts: number; notes: number; bytes: number; revision: number }[];
   warnings: string[];
 }
 
@@ -383,13 +386,22 @@ export async function summarize(ctx: Context, wrap = true): Promise<StoreSummary
   if (ctx.ambiguousGlobal) {
     warnings.push(`several global stores found (${present.map((candidate) => candidate.label).join(", ")}); scoped commands need --global-dir`);
   }
+  const nested = await Promise.all((scan?.stores ?? []).map(async (store) => {
+    let revision = 0;
+    try {
+      revision = await readStoreRevision({ dir: dirname(store.memoryFile) });
+    } catch {
+      // Keep the summary usable when one nested sidecar is unreadable.
+    }
+    return {
+      rel: store.rel, facts: store.facts, notes: store.notes, bytes: store.bytes, revision,
+    };
+  }));
   return {
     workspace: ctx.root, dirName: ctx.dirName, local, candidates,
     ambiguousGlobal: ctx.ambiguousGlobal, globalLabel: ctx.globalLabel,
     snapshots,
-    nested: (scan?.stores ?? []).map((store) => ({
-      rel: store.rel, facts: store.facts, notes: store.notes, bytes: store.bytes,
-    })),
+    nested,
     warnings,
   };
 }
@@ -505,12 +517,12 @@ export type ShowResult =
   | {
       kind: "note"; id: string; scope: Scope; rel: string; path: string;
       description: string; created: string; modified: string; body: string;
-      storeLabel: string;
+      storeLabel: string; revision: number;
     }
   | {
       kind: "fact"; scope: Scope; id: string | null; created: string | null;
       line: string; meta: string | null; storePath: string; storeLabel: string;
-      supersedes: string[]; supersededBy: string[];
+      supersedes: string[]; supersededBy: string[]; revision: number;
     };
 
 function requireFound<T extends { status: string }>(result: T, fallback: string): Extract<T, { status: "found" }> {
@@ -527,6 +539,7 @@ export async function readItem(ctx: Context, input: string, filter: ScopeFilter)
   if (id) {
     const found = requireFound(await readMemo(ctx.stores, input, scopes), `Memo not found: ${input}.`);
     const label = scopeLabel(ctx, found.store.scope);
+    const revision = await readStoreRevision({ dir: found.store.dir });
     if (found.noteRel && found.notePath) {
       const parsed = parseNote(found.noteText ?? "");
       const metadata: NoteMetadata | undefined = parsed?.metadata;
@@ -535,7 +548,7 @@ export async function readItem(ctx: Context, input: string, filter: ScopeFilter)
         description: metadata?.description ?? found.entry.line,
         created: metadata?.created ?? "", modified: metadata?.modified ?? "",
         body: (parsed?.body ?? found.noteText ?? "").replace(/\s+$/, ""),
-        storeLabel: label,
+        storeLabel: label, revision,
       };
     }
     const factId = entryId(found.entry);
@@ -547,6 +560,7 @@ export async function readItem(ctx: Context, input: string, filter: ScopeFilter)
       supersedes: supersedesIds(found.entry),
       supersededBy: factId === null ? [] : supersededBy(entries, factId)
         .map((entry) => entryId(entry)).filter((value): value is NonNullable<typeof value> => value !== null),
+      revision,
     };
   }
 
@@ -555,12 +569,13 @@ export async function readItem(ctx: Context, input: string, filter: ScopeFilter)
   const text = await readFile(resolved.absPath, "utf8");
   const parsed = parseNote(text);
   if (!parsed) throw new CliError(`Note has no valid frontmatter: ${input}`, 1);
+  const revision = await readStoreRevision({ dir: resolved.store.dir });
   return {
     kind: "note", id: parsed.metadata.id, scope: resolved.store.scope,
     rel: relPath(resolved.rel), path: resolved.absPath,
     description: parsed.metadata.description, created: parsed.metadata.created,
     modified: parsed.metadata.modified, body: parsed.body.replace(/\s+$/, ""),
-    storeLabel: scopeLabel(ctx, resolved.store.scope),
+    storeLabel: scopeLabel(ctx, resolved.store.scope), revision,
   };
 }
 

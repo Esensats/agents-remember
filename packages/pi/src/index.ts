@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import {
   advertiseRoot,
   describeCounts,
@@ -12,6 +11,7 @@ import {
   ensureStoreVersion,
   readStoreVersion,
   type NestedStore,
+  type SnapshotRevisions,
   type SnapshotState,
 } from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
@@ -20,8 +20,10 @@ import { loadConfig, storesFor, type RememberConfig } from "./context.ts";
 import {
   detectForWorkspace,
   formatReport,
+  readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
+  staleHintFor,
   statusText,
   toolSpecs,
 } from "./tools.ts";
@@ -48,6 +50,9 @@ const MUTATING = new Set([
   "memory_forget", "memory_restore", "memory_migrate",
 ]);
 
+/** Tools whose result already shows current memory, so an undelivered stale hint clears. */
+const READ_CLEARING = new Set(["memory_read", "memory_search", "memory_status"]);
+
 /** The frozen prompt section and the baseline it was rendered from. */
 interface FrozenEntryData {
   v: 1;
@@ -70,6 +75,17 @@ function jsonByteLength(value: unknown): number {
   }
 }
 
+function isRevisionNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isFrozenRevisions(value: unknown): value is SnapshotRevisions {
+  if (!isRecord(value) || !isRevisionNumber(value.local) || !isRevisionNumber(value.global)) return false;
+  if (value.nested === undefined) return true;
+  return isRecord(value.nested) &&
+    Object.values(value.nested).every((revision) => isRevisionNumber(revision));
+}
+
 /** Validate the persisted diff state before a resumed session can use it. */
 function isFrozenState(value: unknown): value is SnapshotState {
   if (!isRecord(value) || !Array.isArray(value.facts) || !Array.isArray(value.notes) || !Array.isArray(value.nested)) {
@@ -84,7 +100,8 @@ function isFrozenState(value: unknown): value is SnapshotState {
   const nestedOk = value.nested.every((store) =>
     isRecord(store) && typeof store.rel === "string" &&
     typeof store.facts === "number" && typeof store.notes === "number");
-  return factsOk && notesOk && nestedOk;
+  const revisionsOk = value.revisions === undefined || isFrozenRevisions(value.revisions);
+  return factsOk && notesOk && nestedOk && revisionsOk;
 }
 
 /** Parse one custom entry's payload; `null` means ignore it and freeze afresh. */
@@ -173,7 +190,9 @@ export default function (pi: ExtensionAPI) {
   let sessionKey = "session";
   let reminder = "";
   /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
-  let pending: { state: SnapshotState; globalText: string } | null = null;
+  let pending: { state: SnapshotState; globalText: string; revisions: SnapshotRevisions } | null = null;
+  /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
+  let acknowledged: SnapshotRevisions | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
   let nestedStores: NestedStore[] = [];
   const nestedNotices = new Map<string, string>();
@@ -319,10 +338,31 @@ export default function (pi: ExtensionAPI) {
       if (data === null || frozenIndex <= lastCompaction) return false;
       if (!projectedRememberMatches(manager, data.text)) return false;
       ledger.freeze(sessionKey, data.state, data.text, data.globalText);
+      acknowledged = ledger.snapshotAt(sessionKey);
       return true;
     } catch {
       return false;
     }
+  };
+
+  const hintBudget = (): number => Math.max(0, Math.min(240, config.deltaChars - 40));
+
+  /** Bounded tail block: change delta plus any unacknowledged stale-revision hint. */
+  const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string => {
+    if (!ledger.has(sessionKey)) return "";
+    const stale = staleHintFor(inputs.revisions, ledger.snapshotAt(sessionKey), acknowledged, hintBudget());
+    const deltaBudget = Math.max(0, config.deltaChars - (stale === "" ? 0 : stale.length + 2));
+    const delta = ledger.delta(sessionKey, inputs.state, {
+      globalText: inputs.globalText,
+      maxChars: deltaBudget,
+    });
+    if (stale === "") return delta;
+    if (delta === "") {
+      const wrapped = `<system_reminder>\n${stale}\n</system_reminder>`;
+      return wrapped.length <= config.deltaChars ? wrapped : stale.slice(0, config.deltaChars);
+    }
+    const combined = delta.replace(/<\/system_reminder>$/, `${stale}\n</system_reminder>`);
+    return combined.length <= config.deltaChars ? combined : delta;
   };
 
   /** Recompute the change block after a memory write, so the next request is current. */
@@ -335,13 +375,26 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-      reminder = ledger.has(sessionKey)
-        ? ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText })
-        : "";
-      pending = reminder === "" ? null : { state: inputs.state, globalText: inputs.globalText };
+      reminder = composeReminder(inputs);
+      pending = reminder === ""
+        ? null
+        : { state: inputs.state, globalText: inputs.globalText, revisions: inputs.revisions };
     } catch {
       reminder = "";
       pending = null;
+    }
+  };
+
+  /** A read or status tool already gave the model current memory: drop a pending stale hint. */
+  const acknowledgeCurrent = async (cwd: string): Promise<void> => {
+    try {
+      const resolved = await storesFor(cwd, config);
+      if (resolved.status !== "resolved") return;
+      const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+      acknowledged = inputs.revisions;
+      await refreshReminder(cwd);
+    } catch {
+      // Advisory: never fail a read over hint tracking.
     }
   };
 
@@ -353,6 +406,7 @@ export default function (pi: ExtensionAPI) {
     noticeWorkspace = null;
     reminder = "";
     pending = null;
+    acknowledged = null;
     clearNestedNotices();
     if (config.autoInject) restoreFrozen(ctx);
     // Adopt a store that already exists without a marker (e.g. a copied tree),
@@ -365,7 +419,7 @@ export default function (pi: ExtensionAPI) {
     const stores = resolved.stores;
     for (const scope of ["global", "local"] as const) {
       try {
-        await withFileMutationQueue(stores[scope].memoryFile, () => ensureStoreVersion(stores[scope]));
+        await ensureStoreVersion(stores[scope]);
       } catch (error) {
         if (ctx.hasUI) ctx.ui.notify(`pi-remember: ${scope} memory unavailable: ${String(error)}`, "warning");
       }
@@ -377,6 +431,7 @@ export default function (pi: ExtensionAPI) {
     ledger.forget(keyOf(ctx));
     reminder = "";
     pending = null;
+    acknowledged = null;
     clearNestedNotices();
   });
 
@@ -384,6 +439,7 @@ export default function (pi: ExtensionAPI) {
     ledger.forget(sessionKey);
     reminder = "";
     pending = null;
+    acknowledged = null;
     clearNestedNotices();
   });
 
@@ -398,6 +454,7 @@ export default function (pi: ExtensionAPI) {
       delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
       reminder = "";
       pending = null;
+      acknowledged = null;
       return;
     }
     const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
@@ -409,15 +466,25 @@ export default function (pi: ExtensionAPI) {
       // Freeze only real content: an empty store leaves nothing at the head to
       // protect, and its first real snapshot may then appear without waste.
       if (live !== "") {
-        ledger.freeze(sessionKey, inputs.state, live, inputs.globalText);
-        persistFrozen(ctx.cwd, inputs.state, live, inputs.globalText);
-        frozen = live;
+        // If the store advanced between the read and this freeze, tell the
+        // model in the fresh block's header once; the head is not cached yet.
+        const after = await readCurrentRevisions(resolved.stores, inputs.nested);
+        const header = staleHintFor(after, inputs.revisions, null, hintBudget());
+        const fresh = header === "" ? live : `${header}\n\n${live}`;
+        ledger.freeze(sessionKey, inputs.state, fresh, inputs.globalText);
+        acknowledged = header === "" ? ledger.snapshotAt(sessionKey) : after;
+        persistFrozen(ctx.cwd, inputs.state, fresh, inputs.globalText);
+        frozen = fresh;
+      } else {
+        acknowledged = null;
       }
       reminder = "";
       pending = null;
     } else {
-      reminder = ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText });
-      pending = reminder === "" ? null : { state: inputs.state, globalText: inputs.globalText };
+      reminder = composeReminder(inputs);
+      pending = reminder === ""
+        ? null
+        : { state: inputs.state, globalText: inputs.globalText, revisions: inputs.revisions };
     }
 
     let notice = "";
@@ -478,6 +545,7 @@ export default function (pi: ExtensionAPI) {
     ];
     if (pending !== null) {
       ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
+      acknowledged = pending.revisions;
       pending = null;
       reminder = "";
     }
@@ -503,7 +571,10 @@ export default function (pi: ExtensionAPI) {
           const result = await (spec.execute as (args: unknown, exec: { cwd: string; signal?: AbortSignal }) => Promise<{ text: string; isError?: boolean }>)(
             params, { cwd: toolCtx.cwd, signal },
           );
-          if (result.isError !== true && MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
+          if (result.isError !== true) {
+            if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
+            else if (READ_CLEARING.has(spec.name)) await acknowledgeCurrent(toolCtx.cwd);
+          }
           return {
             content: [{ type: "text" as const, text: result.text }],
             details: {},
@@ -524,6 +595,7 @@ export default function (pi: ExtensionAPI) {
     status: async (ctx) => {
       const resolved = await storesFor(ctx.cwd, config);
       if (resolved.status === "error") return `pi-remember: ${resolved.message}`;
+      await acknowledgeCurrent(ctx.cwd);
       return statusText(resolved, config);
     },
     migrate: async (ctx) => {

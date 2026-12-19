@@ -1,14 +1,16 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Context } from "@opencode/plugin";
-import { EMPTY_SNAPSHOT_TEXT, SnapshotLedger, ensureStoreVersion, readStoreVersion } from "@seangle/remember-core";
+import { EMPTY_SNAPSHOT_TEXT, SnapshotLedger, ensureStoreVersion, readStoreVersion, type SnapshotRevisions } from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
 import { loadConfig, storesFor, type RememberConfig } from "./context.ts";
 import {
   detectForWorkspace,
   formatReport,
+  readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
+  staleHintFor,
   statusText,
   toolSpecs,
 } from "./tools.ts";
@@ -56,6 +58,8 @@ export default {
   async setup(ctx: Context) {
     const config = loadConfig(ctx.options);
     const migrationNotice = createMigrationNotice();
+    const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
+    const hintBudget = (): number => Math.max(0, Math.min(240, config.deltaChars - 40));
 
     /** The session's workspace, not the plugin's location: sessions can move. */
     const cwdOf = async (sessionID: string): Promise<string> => {
@@ -78,6 +82,18 @@ export default {
           execute: async (args, toolCtx) => {
             try {
               const result = await spec.execute(args as never, { sessionID: toolCtx.sessionID, signal: toolCtx.signal });
+              if (result.isError !== true && readClearing.has(spec.name)) {
+                try {
+                  const cwd = await cwdOf(toolCtx.sessionID);
+                  const resolved = await storesFor(cwd, config);
+                  if (resolved.status === "resolved") {
+                    const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+                    acknowledged.set(toolCtx.sessionID, inputs.revisions);
+                  }
+                } catch {
+                  // Advisory: never fail a read over stale-hint tracking.
+                }
+              }
               return result.isError
                 ? { content: result.text, metadata: { isError: true } }
                 : { content: result.text };
@@ -117,6 +133,12 @@ export default {
               return reply(`Migration refused: ${(error as Error).message}`);
             }
           }
+          try {
+            const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+            acknowledged.set(sessionID, inputs.revisions);
+          } catch {
+            // Advisory: status still reports what it can.
+          }
           return reply(await statusText(resolved, config));
         },
       });
@@ -127,6 +149,33 @@ export default {
     const delivered = new Map<string, string>();
     /** The cwd each session had when its snapshot was frozen. */
     const frozenAt = new Map<string, string>();
+    /** Revisions the session already saw in its frozen head, a tail, or a read. */
+    const acknowledged = new Map<string, SnapshotRevisions>();
+
+    const composeReminder = (
+      sessionID: string,
+      inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
+    ): string => {
+      if (!ledger.has(sessionID)) return "";
+      const stale = staleHintFor(
+        inputs.revisions,
+        ledger.snapshotAt(sessionID),
+        acknowledged.get(sessionID) ?? null,
+        hintBudget(),
+      );
+      const deltaBudget = Math.max(0, config.deltaChars - (stale === "" ? 0 : stale.length + 2));
+      const delta = ledger.delta(sessionID, inputs.state, {
+        globalText: inputs.globalText,
+        maxChars: deltaBudget,
+      });
+      if (stale === "") return delta;
+      if (delta === "") {
+        const wrapped = `<system_reminder>\n${stale}\n</system_reminder>`;
+        return wrapped.length <= config.deltaChars ? wrapped : stale.slice(0, config.deltaChars);
+      }
+      const combined = delta.replace(/<\/system_reminder>$/, `${stale}\n</system_reminder>`);
+      return combined.length <= config.deltaChars ? combined : delta;
+    };
 
     await ctx.session.hook("context", async (event) => {
       if (!config.autoInject) return;
@@ -151,6 +200,7 @@ export default {
         if (frozenAt.get(event.sessionID) !== resolved.root) {
           ledger.forget(event.sessionID);
           delivered.delete(event.sessionID);
+          acknowledged.delete(event.sessionID);
           frozenAt.set(event.sessionID, resolved.root);
         }
 
@@ -160,17 +210,26 @@ export default {
           // Freeze only real content: an empty store leaves nothing at the head
           // to protect, and its first real snapshot may appear without waste.
           if (live !== "") {
-            ledger.freeze(event.sessionID, inputs.state, live, inputs.globalText);
-            frozen = live;
+            // If the store moved between the read and this freeze, the fresh
+            // block carries one header hint; its head is not cached yet.
+            const after = await readCurrentRevisions(stores, inputs.nested);
+            const header = staleHintFor(after, inputs.revisions, null, hintBudget());
+            const fresh = header === "" ? live : `${header}\n\n${live}`;
+            ledger.freeze(event.sessionID, inputs.state, fresh, inputs.globalText);
+            acknowledged.set(event.sessionID, header === "" ? inputs.revisions : after);
+            frozen = fresh;
+          } else {
+            acknowledged.delete(event.sessionID);
           }
         } else {
-          const reminder = ledger.delta(event.sessionID, inputs.state, { globalText: inputs.globalText });
+          const reminder = composeReminder(event.sessionID, inputs);
           if (reminder !== "" && reminder !== delivered.get(event.sessionID)) {
             // Durable and appended: the transcript itself keeps the change, so
             // the baseline advances and the next block holds only what is new.
             await ctx.session.synthetic({ sessionID: event.sessionID, text: reminder });
             delivered.set(event.sessionID, reminder);
-            ledger.freeze(event.sessionID, inputs.state, frozen, inputs.globalText);
+            ledger.advance(event.sessionID, inputs.state, { globalText: inputs.globalText });
+            acknowledged.set(event.sessionID, inputs.revisions);
           }
         }
 

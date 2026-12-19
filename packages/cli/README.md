@@ -32,7 +32,10 @@ remember browse                  # interactive explorer
 ```
 
 The summary and `ls` count superseded facts; `show <id>` on a fact prints its
-`Supersedes` and `Superseded by` links.
+`Supersedes` and `Superseded by` links. `summary`, `ls` and `show` also report
+each bank's monotonic revision (`revision N`), including nested banks in the
+summary. A store without `.revision` shows `revision 0`; the CLI is read-only
+and never creates the revision sidecar, marker or lock.
 
 `ls`, `search`, `recovery`, `snapshot` exit `1` when nothing was found, `2` on a
 usage or store error, `0` otherwise.
@@ -127,8 +130,10 @@ remember search "proxy" --json | jq -r '.hits[] | "\(.score) \(.file)"'
 ```
 
 `summary` reports `local`, `globals`, per-store `facts`/`notes`/`recovery`,
-`version`, `needsMigration`, and one snapshot entry per discovered global store
-with `chars`, `globalChars` and `localChars`.
+`version`, `needsMigration`, `revision` (also per nested bank), and one snapshot
+entry per discovered global store with `chars`, `globalChars` and `localChars`.
+`ls --json` includes each store's `revision`; `show --json` includes the shown
+store's `revision`.
 
 ## Relationship to `/memory`
 

@@ -69,8 +69,23 @@ survives writes. Rendering never moves the baseline, so once a host has appended
 a block it calls `advance(session, state, { globalText })` with the state that
 block was rendered from: the next `delta()` then names only newer changes, and a
 block the host could not deliver is rendered again. Only `freeze()` and
-`advance()` move a baseline. `captureState()` and `stateFromCatalogue()` build
-the diffable state from a catalogue that is already read.
+`advance()` move a baseline; `maxChars` can override the ledger budget for one
+call. `captureState()` and `stateFromCatalogue()` build the diffable state from
+a catalogue that is already read, with optional `SnapshotRevisions`
+(`local`, `global`, and nested bank revisions) captured alongside the data.
+`SnapshotLedger.snapshotAt(session)` returns the revisions captured at
+`freeze()`; `advance()` moves only the delta baseline and never rewrites that
+frozen-head revision.
+
+`formatStaleHint(current, snapshotAt, maxChars?)` returns `""` when the two
+revisions are equal, otherwise one bounded line:
+`memory revision N (snapshot at M); re-read memory with memory_read or
+memory_status.` `formatStaleHints()` builds the bounded, scope-labelled block
+for local, global and nested banks and skips revisions already acknowledged.
+Adapters put that hint inside the same bounded tail reminder as the delta for a
+frozen snapshot, clear it after delivery or a current read/status, and only put
+it in a fresh block's header when a mutation raced that first render. Equality
+adds no bytes.
 
 Facts are capped at `FACT_LIMIT` (300 grapheme clusters) in `appendEntry` and
 fact updates in `updateMemo`. `trimFactDraft` and `factTooLong` provide the
