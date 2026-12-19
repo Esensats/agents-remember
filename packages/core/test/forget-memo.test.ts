@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
 import fs, {
-  chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile,
+  chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -441,4 +441,213 @@ test("forgetMemo publish failure leaves data, revision and recovery records unch
   assert.equal(result.status, "forgotten");
   assert.equal(await readMemoryText(local), rest);
   assert.equal(await readStoreRevision(local), 1);
+});
+
+
+test("forgetMemo refuses a notes directory swapped to an outside symlink in the note queue", async (t) => {
+  const { root, local } = await fixture(t);
+  const note = await writeNote(local, "Symlink swap sentinel", "Inside private body");
+  const original = await readFile(note.notePath!, "utf8");
+  const name = note.noteRel!.slice("notes/".length);
+  const outside = join(root, "outside-notes");
+  await mkdir(outside, { recursive: true });
+  const outsideFile = join(outside, name);
+  await writeFile(outsideFile, "OUTSIDE SECRET MUST SURVIVE\n", "utf8");
+  const backup = join(local.dir, "notes-backup");
+  let swapped = false;
+  const queue = async <T>(_path: string, operation: () => Promise<T>): Promise<T> => {
+    if (!swapped) {
+      swapped = true;
+      await rename(local.notesDir, backup);
+      await symlink(outside, local.notesDir);
+    }
+    return operation();
+  };
+  const beforeRevision = await readStoreRevision(local);
+  const result = await forgetMemo(local, note.id!, queue);
+  assert.equal(swapped, true);
+  assert.equal(result.status, "error");
+  if (result.status === "error") assert.match(result.message, /symlink|unsafe|outside/i);
+  assert.equal(await readFile(outsideFile, "utf8"), "OUTSIDE SECRET MUST SURVIVE\n");
+  assert.deepEqual(await readdir(outside), [name]);
+  assert.equal(await readFile(join(backup, name), "utf8"), original);
+  assert.equal(await readStoreRevision(local), beforeRevision);
+  assert.equal(existsSync(local.recoveryDir), false);
+  await rm(local.notesDir);
+  await rename(backup, local.notesDir);
+});
+
+test("forgetMemo rechecks the note path immediately before removal and rolls back after a queue-wait swap", async (t) => {
+  const { root, stores, local } = await fixture(t);
+  const note = await writeNote(local, "Late swap sentinel", "Late inside body");
+  const original = await readFile(note.notePath!, "utf8");
+  const name = note.noteRel!.slice("notes/".length);
+  const outside = join(root, "late-outside");
+  await mkdir(outside, { recursive: true });
+  const outsideFile = join(outside, name);
+  await writeFile(outsideFile, "LATE OUTSIDE SECRET\n", "utf8");
+  const backup = join(local.dir, "late-notes-backup");
+  let swapped = false;
+  const realWrite = fs.writeFile;
+  const mock = t.mock.method(fs, "writeFile", (async (path, data, options) => {
+    if (!swapped && typeof path === "string" && path.startsWith(local.recoveryDir) &&
+        path.includes(".json.")) {
+      await realWrite(path, data, options);
+      swapped = true;
+      await rename(local.notesDir, backup);
+      await symlink(outside, local.notesDir);
+      return;
+    }
+    return realWrite(path, data, options);
+  }) as typeof fs.writeFile);
+  syncBuiltinESMExports();
+  try {
+    const beforeRevision = await readStoreRevision(local);
+    await assert.rejects(forgetMemo(local, note.id!), /symlink|unsafe|outside/i);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    assert.equal(swapped, true);
+    assert.equal(await readFile(outsideFile, "utf8"), "LATE OUTSIDE SECRET\n");
+    assert.deepEqual(await readdir(outside), [name]);
+    assert.equal(await readStoreRevision(local), beforeRevision);
+    const json = (await readdir(local.recoveryDir)).filter((file) => file.endsWith(".json"));
+    assert.deepEqual(json, []);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (swapped) {
+      await rm(local.notesDir);
+      await rename(backup, local.notesDir);
+    }
+  }
+  assert.equal(await readFile(note.notePath!, "utf8"), original);
+  assert.equal((await readMemo(stores, note.id!)).status, "found");
+});
+
+test("forgetMemo note removal permission failure keeps the index, note, revision and recovery clean", async (t) => {
+  const { local } = await fixture(t);
+  const noteMeta = { description: "Locked note", id: "1234abcd" as const,
+    created: "2026-01-02T01:02Z", modified: "2026-01-02T01:02Z" };
+  const noteText = serializeNote(noteMeta, "Locked body\n");
+  const noteRel = "notes/locked.md";
+  const notePath = join(local.dir, noteRel);
+  await put(notePath, noteText);
+  const indexMeta = "<!-- 2026-01-02T01:02Z [1234abcd] -->";
+  const indexLine = `#note [[${noteRel}]] Locked note`;
+  const other = "<!-- 2026-01-02T01:03Z [abcdef01] -->";
+  const original = `${indexMeta}\r\n${indexLine}\r\n\r\n${other}\r\nKeep fact\r\n`;
+  await put(local.memoryFile, original);
+  await chmod(local.notesDir, 0o500);
+  try {
+    await assert.rejects(forgetMemo(local, "1234abcd"), /EACCES|EPERM|permission/i);
+  } finally {
+    await chmod(local.notesDir, 0o700);
+  }
+  assert.equal(await readMemoryText(local), original);
+  assert.equal(await readFile(notePath, "utf8"), noteText);
+  assert.equal(await readStoreRevision(local), 0);
+  const recoveryFiles = existsSync(local.recoveryDir) ? await readdir(local.recoveryDir) : [];
+  assert.deepEqual(recoveryFiles.filter((file) => file.endsWith(".json")), []);
+});
+
+test("forgetMemo failure replacing MEMORY.md after note removal restores the note and removes the recovery record", async (t) => {
+  const { root, local } = await fixture(t);
+  const noteMeta = { description: "Rollback note", id: "2468ace0" as const,
+    created: "2026-01-02T01:02Z", modified: "2026-01-02T01:02Z" };
+  const noteText = serializeNote(noteMeta, "Rollback body\r\n");
+  const noteRel = "notes/rollback.md";
+  const notePath = join(local.dir, noteRel);
+  await put(notePath, noteText);
+  await chmod(notePath, 0o640);
+  const indexMeta = "<!-- 2026-01-02T01:02Z [2468ace0] -->";
+  const original = `${indexMeta}\r\n#note [[${noteRel}]] Rollback note\r\n`;
+  await put(local.memoryFile, original);
+  const before = await snapshot(root);
+  const failure = new Error("simulated memory replacement failure");
+  const realRename = fs.rename;
+  let intercepted = false;
+  const mock = t.mock.method(fs, "rename", (async (from, to) => {
+    if (!intercepted && to === local.memoryFile) {
+      intercepted = true;
+      throw failure;
+    }
+    return realRename(from, to);
+  }) as typeof fs.rename);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(forgetMemo(local, "2468ace0"), (error: unknown) => error === failure);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal(intercepted, true);
+  assert.equal(await readFile(notePath, "utf8"), noteText);
+  assert.equal((await stat(notePath)).mode & 0o777, 0o640);
+  assert.equal(await readMemoryText(local), original);
+  assert.equal(await readStoreRevision(local), 0);
+  const recoveryFiles = existsSync(local.recoveryDir) ? await readdir(local.recoveryDir) : [];
+  assert.deepEqual(recoveryFiles.filter((file) => file.endsWith(".json")), []);
+  assert.deepEqual((await snapshot(root))[relative(root, "project/.agents/memory/.revision")], undefined);
+});
+
+for (const [label, filename] of [
+  ["backslash", "notes/bad\\name.md"],
+  ["newline", "notes/bad\nname.md"],
+  ["closing-brackets", "notes/bad]]name.md"],
+] as const) {
+  test(`forgetMemo refuses unsafe note reference (${label}) without deleting or recording it`, async (t) => {
+    const { local } = await fixture(t);
+    const metadata = { description: `Unsafe ${label} note`, id: "2468bdf0" as const,
+      created: "2026-01-02T01:02Z", modified: "2026-01-02T01:02Z" };
+    const path = join(local.dir, filename);
+    const text = serializeNote(metadata, "Unsafe body stays\n");
+    await put(path, text);
+    assert.equal((await readNotes(local)).length, 1);
+    const result = await forgetMemo(local, "2468bdf0");
+    assert.equal(result.status, "error");
+    if (result.status === "error") assert.match(result.message, /Unsafe note reference/);
+    assert.equal(await readFile(path, "utf8"), text);
+    assert.equal(await readStoreRevision(local), 0);
+    assert.equal(existsSync(local.recoveryDir), false);
+  });
+}
+
+test("forgetMemo refuses a note whose MEMORY.md index entry carries a different memo ID", async (t) => {
+  const { root, local } = await fixture(t);
+  const noteMeta = { description: "Mismatch note", id: "1234abcd" as const,
+    created: "2026-01-02T01:02Z", modified: "2026-01-02T01:02Z" };
+  const noteRel = "notes/mismatch.md";
+  const notePath = join(local.dir, noteRel);
+  const noteText = serializeNote(noteMeta, "Mismatch body\n");
+  await put(notePath, noteText);
+  const wrongMeta = "<!-- 2026-01-02T01:02Z [8765fedc] -->";
+  const indexLine = `#note [[${noteRel}]] Mismatch note`;
+  const original = `${wrongMeta}\r\n${indexLine}\r\n\r\n${meta("abcdef01")}\r\nKeep fact\r\n`;
+  await put(local.memoryFile, original);
+  const before = await snapshot(root);
+  const result = await forgetMemo(local, "1234abcd");
+  assert.equal(result.status, "error");
+  if (result.status === "error") assert.match(result.message, /different memo ID|refusing/i);
+  assert.deepEqual(await snapshot(root), before);
+  assert.equal(await readStoreRevision(local), 0);
+  assert.equal(existsSync(local.recoveryDir), false);
+});
+
+test("forgetMemo handles a note that vanishes while waiting in the note queue", async (t) => {
+  const { stores, local } = await fixture(t);
+  const note = await writeNote(local, "Vanishing queue note", "Will vanish");
+  const beforeRevision = await readStoreRevision(local);
+  let vanished = false;
+  const queue = async <T>(_path: string, operation: () => Promise<T>): Promise<T> => {
+    if (!vanished) {
+      vanished = true;
+      await rm(note.notePath!);
+    }
+    return operation();
+  };
+  const result = await forgetMemo(local, note.id!, queue);
+  assert.equal(vanished, true);
+  assert.equal(result.status, "error");
+  if (result.status === "error") assert.equal(result.message, `No entry or note with id ${note.id}.`);
+  assert.equal(await readStoreRevision(local), beforeRevision);
+  assert.equal(existsSync(local.recoveryDir), false);
+  assert.equal((await readMemo(stores, note.id!)).status, "error");
 });

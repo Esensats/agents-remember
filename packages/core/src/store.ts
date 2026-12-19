@@ -797,12 +797,75 @@ function entryBlockSpan(
   return { start, end };
 }
 
-function removeEntryBlock(
+function removeEntryBlocks(
   text: string,
-  span: { start: number; end: number; metaStart?: number },
+  spans: readonly { start: number; end: number; metaStart?: number }[],
 ): string {
-  const block = entryBlockSpan(text, span);
-  return text.slice(0, block.start) + text.slice(block.end);
+  const blocks = spans.map((span) => entryBlockSpan(text, span))
+    .sort((a, b) => b.start - a.start);
+  let next = text;
+  for (const block of blocks) next = next.slice(0, block.start) + next.slice(block.end);
+  return next;
+}
+
+type NotePathCheck =
+  | { status: "ok" }
+  | { status: "missing" }
+  | { status: "unsafe"; message: string };
+
+/** Recheck that a note path is still inside notesDir with no symlink ancestors. */
+function checkSafeNotePath(store: StorePaths, path: string): NotePathCheck {
+  try {
+    assertNoRedirect(store, path);
+    const notesDir = resolve(store.notesDir);
+    const target = resolve(path);
+    const rel = relative(notesDir, target);
+    if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+      throw new MemoryConflictError("Note path is outside its notes directory; refusing to use it.");
+    }
+    assertNoRedirect(store, notesDir);
+    const notesInfo = lstatSync(notesDir);
+    if (notesInfo.isSymbolicLink() || !notesInfo.isDirectory()) {
+      throw new MemoryConflictError("Notes directory is not a real directory; refusing to use it.");
+    }
+    const info = lstatSync(path);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new MemoryConflictError("Note path is not a regular file; refusing to use it.");
+    }
+    const realNotes = realpathSync(notesDir);
+    const realTarget = realpathSync(path);
+    if (!realTarget.startsWith(realNotes + sep)) {
+      throw new MemoryConflictError("Note path resolves outside its notes directory; refusing to use it.");
+    }
+    return { status: "ok" };
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return { status: "missing" };
+    return {
+      status: "unsafe",
+      message: `Unsafe note path: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** Refuse note references that cannot round-trip through a forget recovery record. */
+function noteRecoveryPreflight(
+  store: StorePaths,
+  rel: string,
+  metadata: NoteRecord["metadata"],
+): string | null {
+  try {
+    recoveryNoteTarget(store, rel);
+    const entry = noteEntry(rel, metadata);
+    if (!isMemoryEntry(entry) || !isRecoveryMeta(entry.meta) ||
+        noteReference(entry) !== rel || entryId(entry) !== metadata.id) {
+      return `Unsafe note reference ${JSON.stringify(rel)} for memo ${metadata.id}; refusing to forget it.`;
+    }
+    return null;
+  } catch (error) {
+    return `Unsafe note reference ${JSON.stringify(rel)} for memo ${metadata.id}; refusing to forget it: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
 }
 
 export type ForgetMemoResult =
@@ -821,8 +884,14 @@ async function publishForgetMemo(
     memoryNext?: string;
     notes?: { rel: string; text: string; mode: number }[];
     notePath?: string;
+    noteId?: MemoId;
   },
 ): Promise<ForgetMemoResult> {
+  if (options.notePath !== undefined) {
+    const check = checkSafeNotePath(store, options.notePath);
+    if (check.status === "missing") return forgetMemoError(`No entry or note with id ${options.noteId}.`);
+    if (check.status === "unsafe") return forgetMemoError(check.message);
+  }
   const recoveryId = randomUUID().slice(0, 8);
   const record = {
     id: recoveryId,
@@ -836,11 +905,37 @@ async function publishForgetMemo(
     await ensureRecoveryDirectory(store);
     const recordPath = join(store.recoveryDir, `${recoveryId}.json`);
     await createFileExclusive(recordPath, JSON.stringify(record, null, 2));
+    let noteRemoved = false;
     try {
-      if (options.memoryNext !== undefined) await replaceFile(store.memoryFile, options.memoryNext);
-      if (options.notePath !== undefined) await rm(options.notePath);
+      if (options.notePath !== undefined) {
+        const check = checkSafeNotePath(store, options.notePath);
+        if (check.status !== "ok") {
+          throw new MemoryConflictError(check.status === "missing"
+            ? `No entry or note with id ${options.noteId}.`
+            : check.message);
+        }
+        await rm(options.notePath);
+        noteRemoved = true;
+      }
+      if (options.memoryNext !== undefined) {
+        await replaceFile(store.memoryFile, options.memoryNext);
+      }
     } catch (error) {
-      try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
+      let rolledBack = true;
+      if (noteRemoved && options.notePath !== undefined && options.noteId !== undefined &&
+          options.notes?.[0] !== undefined) {
+        try {
+          const check = checkSafeNotePath(store, options.notePath);
+          if (check.status === "unsafe") throw new MemoryConflictError(check.message);
+          if (check.status === "missing") await mkdir(resolve(options.notePath, ".."), { recursive: true });
+          await createFileExclusive(options.notePath, options.notes[0].text, options.notes[0].mode);
+        } catch {
+          rolledBack = false;
+        }
+      }
+      if (rolledBack) {
+        try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
+      }
       throw error;
     }
   });
@@ -874,14 +969,27 @@ export async function forgetMemo(
     if (noteMatches.length > 1) return ambiguous();
     if (noteMatches.length === 1) {
       const note = noteMatches[0];
-      const matchingIndex = entryMatches.filter((span) => noteReference(span.entry) === note.rel);
+      const referencing = spans.filter((span) => noteReference(span.entry) === note.rel);
+      const mismatched = referencing.find((span) => {
+        const entryMemoId = metadataSlotId(span.entry);
+        return entryMemoId !== null && entryMemoId !== memoId;
+      });
+      if (mismatched !== undefined) {
+        return forgetMemoError(`Note ${note.rel} has an index entry with a different memo ID (${
+          metadataSlotId(mismatched.entry)
+        }), not ${memoId}; refusing to forget it.`);
+      }
+      const matchingIndex = referencing.filter((span) => metadataSlotId(span.entry) === memoId);
+      const unownedIndex = referencing.filter((span) => metadataSlotId(span.entry) === null);
       const otherEntries = entryMatches.filter((span) => noteReference(span.entry) !== note.rel);
       if (matchingIndex.length > 1 || otherEntries.length > 0) return ambiguous();
-      const indexSpan = matchingIndex[0];
+      const indexSpans = [...matchingIndex, ...unownedIndex];
+      const unsafeRel = noteRecoveryPreflight(store, note.rel, note.metadata);
+      if (unsafeRel !== null) return forgetMemoError(unsafeRel);
       return queue(note.path, async () => {
-        if (lstatSync(note.path).isSymbolicLink()) {
-          return forgetMemoError("Selected note became a symlink; retry after inspecting it.");
-        }
+        const beforeRead = checkSafeNotePath(store, note.path);
+        if (beforeRead.status === "missing") return forgetMemoError(`No entry or note with id ${memoId}.`);
+        if (beforeRead.status === "unsafe") return forgetMemoError(beforeRead.message);
         let noteText: string;
         try {
           noteText = await readFile(note.path, "utf8");
@@ -895,12 +1003,26 @@ export async function forgetMemo(
         if (!parsed || parsed.metadata.id !== memoId) {
           return forgetMemoError("Selected note identity changed; read it again before forgetting it.");
         }
-        const mode = (await stat(note.path)).mode & 0o777;
+        const afterRead = checkSafeNotePath(store, note.path);
+        if (afterRead.status === "missing") return forgetMemoError(`No entry or note with id ${memoId}.`);
+        if (afterRead.status === "unsafe") return forgetMemoError(afterRead.message);
+        const unsafeEntry = noteRecoveryPreflight(store, note.rel, parsed.metadata);
+        if (unsafeEntry !== null) return forgetMemoError(unsafeEntry);
+        let mode: number;
+        try {
+          mode = (await stat(note.path)).mode & 0o777;
+        } catch (error) {
+          if (isObject(error) && error.code === "ENOENT") {
+            return forgetMemoError(`No entry or note with id ${memoId}.`);
+          }
+          throw error;
+        }
         return publishForgetMemo(store, handle, {
           entries: [noteEntry(note.rel, parsed.metadata)],
           notes: [{ rel: note.rel, text: noteText, mode }],
-          ...(indexSpan === undefined ? {} : { memoryNext: removeEntryBlock(text, indexSpan) }),
+          ...(indexSpans.length === 0 ? {} : { memoryNext: removeEntryBlocks(text, indexSpans) }),
           notePath: note.path,
+          noteId: memoId,
         });
       });
     }
@@ -908,7 +1030,7 @@ export async function forgetMemo(
     if (entryMatches.length > 1) return ambiguous();
     if (entryMatches.length === 0) return forgetMemoError(`No entry or note with id ${memoId}.`);
     const span = entryMatches[0];
-    const memoryNext = removeEntryBlock(text, span);
+    const memoryNext = removeEntryBlocks(text, [span]);
     if (noteReference(span.entry) !== null) {
       // An orphaned note reference has no note file; omit snapshots so undo restores the line.
       return publishForgetMemo(store, handle, { entries: [span.entry], memoryNext });

@@ -81,16 +81,20 @@ substrings. For a fact it removes only that metadata comment and fact line,
 keeping every other byte of `MEMORY.md` intact, so neighbors that cite the ID
 in text or metadata or keep a stale `supersedes` link stay byte-identical.
 For a note it removes only that note file and any matching `MEMORY.md` index
-entry, leaving other files untouched. It returns a `ForgetMemoResult`:
-`{ status: "forgotten", removed, recoveryId }` on success, or
-`{ status: "error", message, removed: [], recoveryId: null }` for malformed
-IDs (`Invalid memo ID...`), missing IDs (`No entry or note with id <id>.`) and
-duplicate IDs (ambiguous; a note and its own index entry count as one memo).
-Successful removal runs under the store lock and the note queue, writes the
-existing `kind: "forget"` recovery record for only the removed entry or note,
-and bumps `.revision` once. Errors, duplicates and missing targets change
-nothing and do not bump the revision; `restoreEntry` restores that entry or
-note.
+entry, leaving other files untouched. Before reading and again before removal
+it verifies that the note path is still inside `notesDir` with no symlink
+ancestors; unsafe note references that cannot round-trip through recovery and
+index entries whose metadata ID differs from the note ID are refused. It
+returns a `ForgetMemoResult`: `{ status: "forgotten", removed, recoveryId }` on
+success, or `{ status: "error", message, removed: [], recoveryId: null }` for
+malformed IDs (`Invalid memo ID...`), missing IDs (`No entry or note with id
+<id>.`), duplicate IDs (ambiguous; a note and its own index entry count as one
+memo), unsafe note paths and mismatched note index IDs. Successful removal runs
+under the store lock and the note queue, writes the existing `kind: "forget"`
+recovery record for only the removed entry or note, and bumps `.revision` once.
+Errors, duplicates, missing and refused targets change nothing and do not bump
+the revision; a failed publish is rolled back or keeps a usable recovery
+record, and `restoreEntry` restores that entry or note.
 
 `findSimilarFacts` ranks existing same-scope facts for a candidate without
 reading note bodies or returning note references. It uses Unicode-aware
