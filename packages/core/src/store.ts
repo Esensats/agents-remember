@@ -3,7 +3,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
-import { factTooLong, normalizeFact } from "./text.ts";
+import { factTooLong, normalizeFact, rawFactTooLong } from "./text.ts";
 export type { NoteMetadata } from "./notes.ts";
 
 export type Scope = "global" | "local";
@@ -762,17 +762,93 @@ export type UpdateResult =
   | { status: "unchanged"; entry: MemoryEntry }
   | { status: "error"; message: string };
 
+/** Literal single-match edit for one fact line. */
+export interface FactEdit {
+  find: string;
+  replace: string;
+}
+
+export type MemoUpdate = string | FactEdit;
+
+export type ResolvedUpdate =
+  | { status: "ok"; update: MemoUpdate }
+  | { status: "error"; message: string };
+
+/** Validate memory_update arguments shared by every adapter and core. */
+export function resolveUpdate(args: unknown): ResolvedUpdate {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    return { status: "error", message: "Give either content or both find and replace." };
+  }
+  const { content, find, replace } = args as { content?: unknown; find?: unknown; replace?: unknown };
+  const hasContent = content !== undefined;
+  const hasFind = find !== undefined;
+  const hasReplace = replace !== undefined;
+  if (hasContent) {
+    if (hasFind || hasReplace) return { status: "error", message: "Give either content or both find and replace." };
+    if (typeof content !== "string") return { status: "error", message: "content must be a string." };
+    return { status: "ok", update: content };
+  }
+  if (hasFind || hasReplace) {
+    if (!hasFind || !hasReplace) return { status: "error", message: "Give either content or both find and replace." };
+    if (typeof find !== "string" || typeof replace !== "string") {
+      return { status: "error", message: "find and replace must be strings." };
+    }
+    if (find.length === 0) return { status: "error", message: "find must not be empty." };
+    if (/[\r\n]/.test(find) || /[\r\n]/.test(replace)) {
+      return { status: "error", message: "find and replace must be single lines; newlines are not allowed." };
+    }
+    return { status: "ok", update: { find, replace } };
+  }
+  return { status: "error", message: "Give either content or both find and replace." };
+}
+
 /** Called under the scope's memory-file mutation queue by the extension. */
 export async function updateMemo(
-  store: StorePaths, id: string, content: string,
+  store: StorePaths, id: string, input: MemoUpdate,
   queue: MutationQueue = async (_path, operation) => operation(),
 ): Promise<UpdateResult> {
-  if (!content.trim()) return { status: "error", message: "Empty content — nothing updated." };
+  const resolved = typeof input === "string"
+    ? resolveUpdate({ content: input })
+    : resolveUpdate(input);
+  if (resolved.status === "error") return resolved;
+  const update = resolved.update;
+  if (typeof update === "string" && !update.trim()) {
+    return { status: "error", message: "Empty content — nothing updated." };
+  }
   const memo = await readMemo({ local: store, global: store }, id, [store.scope]);
   if (memo.status === "error") return memo;
   let before: string;
   let after: string;
-  if (memo.noteText !== undefined) {
+  if (typeof update !== "string") {
+    if (memo.noteText !== undefined) {
+      return { status: "error", message: "find and replace edits facts only; use content to update a note." };
+    }
+    const line = memo.text.slice(memo.start, memo.end);
+    let count = 0;
+    let first = -1;
+    for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
+      if (first === -1) first = pos;
+      count++;
+    }
+    if (count === 0) return { status: "error", message: `No match for find in memo ${id}; nothing changed.` };
+    if (count > 1) {
+      return { status: "error", message: `find matches ${count} times in memo ${id}; add surrounding context so it matches once. Nothing changed.` };
+    }
+    after = line.slice(0, first) + update.replace + line.slice(first + update.find.length);
+    const checked = after.trim();
+    if (!checked) return { status: "error", message: "Empty content — nothing updated." };
+    if (noteReference({ line: checked })) {
+      return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
+    }
+    if (checked.startsWith("<!--") && checked.endsWith("-->")) {
+      return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
+    }
+    const lengthError = rawFactTooLong(after);
+    if (lengthError) return { status: "error", message: lengthError };
+    before = line;
+    if (line === after) return { status: "unchanged", entry: memo.entry };
+  } else if (memo.noteText !== undefined) {
+    const content = update;
     before = memo.noteText;
     const parsed = parseNote(before);
     if (parsed) {
@@ -785,7 +861,7 @@ export async function updateMemo(
       after = `${prefix}${content.trim()}\n`;
     }
   } else {
-    after = normalizeFact(content);
+    after = normalizeFact(update);
     const lengthError = factTooLong(after);
     if (lengthError) return { status: "error", message: lengthError };
     if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
@@ -807,7 +883,7 @@ export async function updateMemo(
     await createFileExclusive(join(store.recoveryDir, `${recoveryId}.json`), JSON.stringify(record, null, 2));
     await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? after :
       memo.text.slice(0, memo.start) + after + memo.text.slice(memo.end));
-    return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after }, recoveryId };
+    return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after.replace(/\s+$/, "") }, recoveryId };
   };
   return memo.notePath ? queue(memo.notePath, apply) : apply();
 }

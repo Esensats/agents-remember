@@ -149,6 +149,16 @@ whitespace) and a hint to use `memory_store` for multi-line text. The draft has
 no ellipsis and fits the limit as is. Note bodies are not subject to the fact
 limit.
 
+`memory_update` accepts either `content` or, for a fact only, `find` and
+`replace`. `find` is literal and must match the raw fact line exactly once: no
+regex, no whitespace normalization, and overlapping occurrences count separately.
+Zero or several matches refuse with nothing changed; a newline in `replace` is
+refused. The result passes the same fact validation (non-empty, not a note
+reference or metadata comment, and the 300-grapheme limit counted on the raw
+stored result, including whitespace). Memo ID, timestamp, `pin` token, trailing
+whitespace and the rest of the file stay byte-identical, and the recovery format
+is unchanged, so `memory_restore` restores the earlier line exactly.
+
 ### Nested banks and cache-safe injection
 
 A workspace can hold child workspaces with stores of their own
@@ -239,7 +249,7 @@ target is refused, never merged. When source and target are the same directory
 | Notes (`memory_store`, four-field frontmatter, slug rules, date prefix) | yes |
 | Catalogue reads, ID reads, path reads, substring filter | yes |
 | Ranked lexical search with matching-passage counts | yes |
-| In-place update with preserved identity and recovery ID | yes |
+| In-place update (content, or literal find/replace for one fact) with preserved identity and recovery ID | yes |
 | Forget with recoverable snapshots | yes |
 | Restore / undo, refusing later edits | yes |
 | Status: paths, counts, bytes, recoveries, snapshot size | yes |

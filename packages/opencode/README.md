@@ -93,7 +93,7 @@ history.
 | `memory_store` | Save a Markdown note; `title` means its short description | local |
 | `memory_read` | Read facts/catalogue, filter, or fetch a memo by ID/path | both |
 | `memory_search` | Ranked lexical search over facts and note bodies | both |
-| `memory_update` | Replace one memo's content, preserving identity and path | local |
+| `memory_update` | Replace one memo's content, or edit one fact by literal find/replace, preserving identity and path | local |
 | `memory_forget` | Recoverably remove matches by text/description/path/metadata | local |
 | `memory_restore` | Undo a deletion or update with its recovery ID | both |
 | `memory_status` | Inspect paths, counts, configuration, and snapshot size | both |

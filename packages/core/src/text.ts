@@ -49,16 +49,29 @@ export function trimFactDraft(content: string): string {
   return prefix.slice(0, cut).join("");
 }
 
+function tooLongMessage(count: number, draft: string): string {
+  const over = count - FACT_LIMIT;
+  return `Fact is too long for the index (${count} chars, max ${FACT_LIMIT}, ${over} over). ` +
+    `Trimmed draft (resend as is):\n${draft}\n` +
+    "Use memory_store for multi-line text or detailed knowledge.";
+}
+
 /** Model-facing rejection when a fact exceeds FACT_LIMIT, or null when it fits. */
 export function factTooLong(content: string): string | null {
   const fact = normalizeFact(content);
   const count = countFactGraphemes(fact);
   if (count <= FACT_LIMIT) return null;
-  const over = count - FACT_LIMIT;
-  const draft = trimFactDraft(fact);
-  return `Fact is too long for the index (${count} chars, max ${FACT_LIMIT}, ${over} over). ` +
-    `Trimmed draft (resend as is):\n${draft}\n` +
-    "Use memory_store for multi-line text or detailed knowledge.";
+  return tooLongMessage(count, trimFactDraft(fact));
+}
+
+/**
+ * Rejection for a stored fact line counted as-is, without normalizing
+ * whitespace. Find/replace edits raw lines, so the limit applies to that result.
+ */
+export function rawFactTooLong(line: string): string | null {
+  const count = countFactGraphemes(line);
+  if (count <= FACT_LIMIT) return null;
+  return tooLongMessage(count, trimFactDraft(line));
 }
 
 /** A tool's copy: what the model reads instead of the implementation. */
@@ -79,6 +92,14 @@ export const SCOPE_WRITE_TEXT = "local = this project (default); global = facts 
 
 /** `scope` for tools that read. */
 export const SCOPE_READ_TEXT = "Defaults to both: this project and global.";
+
+/** `memory_update` parameters: either content, or find + replace for one fact. */
+export const UPDATE_CONTENT_PARAMETER_TEXT =
+  "Replacement fact or full Markdown note body; omit frontmatter. Omit when using find and replace on a fact.";
+export const UPDATE_FIND_PARAMETER_TEXT =
+  "Literal text to replace in a fact; must match exactly once. Use with replace instead of content. Facts only.";
+export const UPDATE_REPLACE_PARAMETER_TEXT =
+  "Literal replacement for find; may be empty. Single line only. Facts only.";
 
 /** The opening paragraph of the injected snapshot, above the two scopes. */
 export const SNAPSHOT_INTRO =
@@ -142,8 +163,8 @@ export const TOOL_COPY = {
   },
   memory_update: {
     description:
-      "Replace one memo's content by its eight-character ID, keeping its ID, dates and note path. Read the memo first. " +
-      "Returns a recovery ID for memory_restore.",
+      "Replace one memo's content by its eight-character ID, keeping its ID, dates and note path. For a fact, give find and replace " +
+      "to change one literal match instead of content; notes need content. Read the memo first. Returns a recovery ID for memory_restore.",
     promptSnippet: "Revise one memo in place by its ID",
   },
   memory_forget: {

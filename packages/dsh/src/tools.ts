@@ -28,6 +28,10 @@ import {
   searchStores,
   statMemory,
   TOOL_COPY,
+  UPDATE_CONTENT_PARAMETER_TEXT,
+  UPDATE_FIND_PARAMETER_TEXT,
+  UPDATE_REPLACE_PARAMETER_TEXT,
+  resolveUpdate,
   updateMemo,
   validNoteSlug,
   workspaceAccessError,
@@ -436,17 +440,21 @@ export function toolSpecs(ctx: ToolContext) {
       description: TOOL_COPY.memory_update.description,
       parameters: {
         id: { type: "string", required: true, description: "Exact memo ID from index metadata or a tool result (not a recovery ID)." },
-        content: { type: "string", required: true, description: "Replacement fact or full Markdown note body; omit frontmatter." },
+        content: { type: "string", description: UPDATE_CONTENT_PARAMETER_TEXT },
+        find: { type: "string", description: UPDATE_FIND_PARAMETER_TEXT },
+        replace: { type: "string", description: UPDATE_REPLACE_PARAMETER_TEXT },
         scope: SCOPE_WRITE,
         root: ROOT_PARAMETER,
       },
-      async execute(args: { id: string; content: string; scope?: Scope; root?: string }, exec: ToolExec) {
+      async execute(args: { id: string; content?: string; find?: string; replace?: string; scope?: Scope; root?: string }, exec: ToolExec) {
+        const resolved = resolveUpdate(args);
+        if (resolved.status === "error") return { text: resolved.message };
         const scope = args.scope ?? "local";
         const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return { text: target.message };
         const { stores } = target;
         const store = stores[scope];
-        const mutation = await mutate(stores, scope, () => updateMemo(store, args.id, args.content, queue));
+        const mutation = await mutate(stores, scope, () => updateMemo(store, args.id, resolved.update, queue));
         if (mutation.status === "error") return { text: mutation.message };
         const result = mutation.value;
         if (result.status === "error") return { text: result.message };

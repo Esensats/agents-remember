@@ -66,6 +66,14 @@ Facts are capped at `FACT_LIMIT` (300 grapheme clusters) in `appendEntry` and
 fact updates in `updateMemo`. `trimFactDraft` and `factTooLong` provide the
 shared trimmed-draft rejection message used by every adapter.
 
+`updateMemo` accepts a replacement content string or a `{find, replace}` edit.
+`find` is literal, non-empty and must match the raw fact line exactly once;
+`replace` may be empty but not contain a newline. Find/replace edits facts only
+(refusing notes with a pointer to `content`) and validates the result like any
+fact update, counting the 300-grapheme limit on the raw stored result while
+preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validates
+the shared adapter arguments.
+
 Mutations are not protected by a general cross-process writer lock. Avoid
 concurrent writers to the same store. Memory is agent-writable data, not trusted
 instructions; do not store secrets.

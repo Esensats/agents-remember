@@ -188,6 +188,14 @@ describe("tool registration", () => {
     assert.match(String((host.tools.get("memory_write")!.input.properties?.content as JsonSchema | undefined)?.description), /max 300 chars/);
     assert.deepEqual(host.tools.get("memory_read")!.input.required, undefined);
     assert.deepEqual(host.tools.get("memory_search")!.input.required, ["query"]);
+    const update = host.tools.get("memory_update")!;
+    assert.deepEqual(update.input.required, ["id"]);
+    const updateProps = update.input.properties ?? {};
+    assert.ok(updateProps.content);
+    assert.ok(updateProps.find);
+    assert.ok(updateProps.replace);
+    assert.match(update.description, /find and replace/);
+    assert.match(String(updateProps.find.description), /match exactly once/i);
   });
 
   test("registers the /memory command", async () => {
@@ -316,6 +324,39 @@ describe("facts", () => {
 
     success(await host.call("memory_restore", { recoveryId: recovery[1] }));
     assert.match(await readFile(memoryFile(root), "utf8"), /Fridays/);
+  });
+
+  test("edits one literal fact match by find and replace and restores it", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+    await host.call("memory_init");
+    const id = memoId(await host.call("memory_write", { content: "Host is git.seangles.top with port 22." }));
+    const original = await readFile(memoryFile(root), "utf8");
+
+    const updated = success(await host.call("memory_update", { id, find: "git.seangles.top", replace: "git.example.test" }));
+    const recovery = updated.match(/Recovery ID: ([a-f0-9]{8})/i);
+    assert.ok(recovery, updated);
+    const changed = await readFile(memoryFile(root), "utf8");
+    assert.match(changed, /Host is git\.example\.test with port 22\./);
+
+    failure(await host.call("memory_update", { id, find: "", replace: "x" }), /find must not be empty/);
+    failure(await host.call("memory_update", { id, find: "Host" }), /Give either content or both find and replace\./);
+    failure(await host.call("memory_update", { id, content: "Content", find: "Host", replace: "X" }), /Give either content or both find and replace\./);
+    failure(await host.call("memory_update", { id, find: "missing", replace: "x" }), /No match.*nothing changed/i);
+    failure(await host.call("memory_update", { id, find: "o", replace: "x" }), /2 times.*context.*Nothing changed/is);
+    failure(await host.call("memory_update", { id, find: "Host", replace: "two\nlines" }), /single line|newline/i);
+    failure(await host.call("memory_update", { id, find: "Host\n", replace: "x" }), /single line|newline/i);
+    failure(await host.call("memory_update", { id, find: "Host", replace: "x".repeat(310) }), /too long/);
+    assert.equal(await readFile(memoryFile(root), "utf8"), changed);
+    assert.match(success(await host.call("memory_update", { id, find: "git.example.test", replace: "git.example.test" })), /unchanged/);
+    assert.equal(await readFile(memoryFile(root), "utf8"), changed);
+
+    const noteId = memoId(await host.call("memory_store", { title: "Note refusal topic", content: "Body text", slug: "note-refusal-topic" }));
+    failure(await host.call("memory_update", { id: noteId, find: "Body", replace: "Changed" }), /facts only.*content/is);
+
+    success(await host.call("memory_restore", { recoveryId: recovery[1] }));
+    assert.equal(await readFile(memoryFile(root), "utf8"), original);
   });
 
   test("keeps global and local scopes separate", async () => {
