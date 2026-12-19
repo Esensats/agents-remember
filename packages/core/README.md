@@ -56,7 +56,9 @@ shared trimmed-draft rejection message used by every adapter.
 `find` is literal, non-empty and must match the raw fact line exactly once;
 `replace` may be empty but not contain a newline. Find/replace edits facts only
 (refusing notes with a pointer to `content`) and validates the result like any
-fact update. `resolveUpdate` validates the shared adapter arguments.
+fact update, counting the 300-grapheme limit on the raw stored result while
+preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validates
+the shared adapter arguments.
 
 Mutations are not protected by a general cross-process writer lock. Avoid
 concurrent writers to the same store. Memory is agent-writable data, not trusted

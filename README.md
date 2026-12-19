@@ -154,9 +154,10 @@ limit.
 regex, no whitespace normalization, and overlapping occurrences count separately.
 Zero or several matches refuse with nothing changed; a newline in `replace` is
 refused. The result passes the same fact validation (non-empty, not a note
-reference or metadata comment, and the 300-grapheme limit). Memo ID, timestamp,
-`pin` token, the rest of the file and the recovery format stay unchanged, and
-`memory_restore` restores the earlier line exactly.
+reference or metadata comment, and the 300-grapheme limit counted on the raw
+stored result, including whitespace). Memo ID, timestamp, `pin` token, trailing
+whitespace and the rest of the file stay byte-identical, and the recovery format
+is unchanged, so `memory_restore` restores the earlier line exactly.
 
 ### Nested banks and cache-safe injection
 

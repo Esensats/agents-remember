@@ -346,7 +346,10 @@ describe("facts", () => {
     failure(await host.call("memory_update", { id, find: "missing", replace: "x" }), /No match.*nothing changed/i);
     failure(await host.call("memory_update", { id, find: "o", replace: "x" }), /2 times.*context.*Nothing changed/is);
     failure(await host.call("memory_update", { id, find: "Host", replace: "two\nlines" }), /single line|newline/i);
+    failure(await host.call("memory_update", { id, find: "Host\n", replace: "x" }), /single line|newline/i);
     failure(await host.call("memory_update", { id, find: "Host", replace: "x".repeat(310) }), /too long/);
+    assert.equal(await readFile(memoryFile(root), "utf8"), changed);
+    assert.match(success(await host.call("memory_update", { id, find: "git.example.test", replace: "git.example.test" })), /unchanged/);
     assert.equal(await readFile(memoryFile(root), "utf8"), changed);
 
     const noteId = memoId(await host.call("memory_store", { title: "Note refusal topic", content: "Body text", slug: "note-refusal-topic" }));

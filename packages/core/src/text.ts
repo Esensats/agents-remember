@@ -49,16 +49,29 @@ export function trimFactDraft(content: string): string {
   return prefix.slice(0, cut).join("");
 }
 
+function tooLongMessage(count: number, draft: string): string {
+  const over = count - FACT_LIMIT;
+  return `Fact is too long for the index (${count} chars, max ${FACT_LIMIT}, ${over} over). ` +
+    `Trimmed draft (resend as is):\n${draft}\n` +
+    "Use memory_store for multi-line text or detailed knowledge.";
+}
+
 /** Model-facing rejection when a fact exceeds FACT_LIMIT, or null when it fits. */
 export function factTooLong(content: string): string | null {
   const fact = normalizeFact(content);
   const count = countFactGraphemes(fact);
   if (count <= FACT_LIMIT) return null;
-  const over = count - FACT_LIMIT;
-  const draft = trimFactDraft(fact);
-  return `Fact is too long for the index (${count} chars, max ${FACT_LIMIT}, ${over} over). ` +
-    `Trimmed draft (resend as is):\n${draft}\n` +
-    "Use memory_store for multi-line text or detailed knowledge.";
+  return tooLongMessage(count, trimFactDraft(fact));
+}
+
+/**
+ * Rejection for a stored fact line counted as-is, without normalizing
+ * whitespace. Find/replace edits raw lines, so the limit applies to that result.
+ */
+export function rawFactTooLong(line: string): string | null {
+  const count = countFactGraphemes(line);
+  if (count <= FACT_LIMIT) return null;
+  return tooLongMessage(count, trimFactDraft(line));
 }
 
 /** A tool's copy: what the model reads instead of the implementation. */

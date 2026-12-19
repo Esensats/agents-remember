@@ -10,6 +10,7 @@ import {
   isPinned,
   parseEntries,
   readMemoryText,
+  rawFactTooLong,
   resolveStores,
   resolveUpdate,
   restoreEntry,
@@ -44,6 +45,8 @@ test("find/replace changes one span, keeps id/timestamp/pin, and recovery restor
   if (result.status !== "updated") return;
   assert.deepEqual(result.entry, { meta: pinned, line: "Host is git.example.test with port 22." });
   assert.equal(isPinned(result.entry), true);
+  assert.equal(await readMemoryText(store),
+    `${pinned}\nHost is git.example.test with port 22.\t  \n\n${otherMeta}\nAnother fact\n`);
   const records = parseEntries(await readMemoryText(store));
   assert.equal(records[0].meta, pinned);
   assert.match(records[0].meta!, /2026-12-11T19:32Z/);
@@ -56,7 +59,7 @@ test("find/replace changes one span, keeps id/timestamp/pin, and recovery restor
   assert.equal(record.kind, "update");
   assert.equal(record.memoId, "037433a2");
   assert.equal(record.before, originalLine);
-  assert.equal(record.after, "Host is git.example.test with port 22.");
+  assert.equal(record.after, "Host is git.example.test with port 22.\t  ");
   assert.equal(record.meta, pinned);
 
   const restored = await restoreEntry(stores, result.recoveryId, undefined, ["local"]);
@@ -143,6 +146,28 @@ test("newline in replace and invalid, mixed or incomplete arguments are refused"
     assert.equal(result.status, "error");
     if (result.status === "error") assert.match(result.message, /single line|newline/i);
   }
+  for (const find of ["One\n", "One\r", "\nOne"]) {
+    const result = await updateMemo(store, "4444dddd", { find, replace: "Two" });
+    assert.equal(result.status, "error");
+    if (result.status === "error") assert.match(result.message, /single line|newline/i);
+  }
+
+  for (const args of [
+    null,
+    undefined,
+    "content",
+    42,
+    [],
+    { content: 1 },
+    { find: 1, replace: "x" },
+    { find: "x", replace: 1 },
+  ]) {
+    const resolved = resolveUpdate(args);
+    assert.equal(resolved.status, "error", String(args));
+  }
+  assert.equal((resolveUpdate({ content: 1 }) as { message: string }).message, "content must be a string.");
+  assert.equal((resolveUpdate({ find: 1, replace: "x" }) as { message: string }).message, "find and replace must be strings.");
+  assert.equal((resolveUpdate({ find: "x", replace: 1 }) as { message: string }).message, "find and replace must be strings.");
 
   for (const args of [
     {},
@@ -167,7 +192,14 @@ test("newline in replace and invalid, mixed or incomplete arguments are refused"
   assert.deepEqual(resolveUpdate({ find: "", replace: "" }), { status: "error", message: "find must not be empty." });
   assert.deepEqual(resolveUpdate({ find: "One", replace: "" }), { status: "ok", update: { find: "One", replace: "" } });
 
-  for (const malformed of [{ find: "One" }, { content: "Two", find: "One", replace: "Two" }, { find: 1, replace: "x" }]) {
+  for (const malformed of [
+    { find: "One" },
+    { content: "Two", find: "One", replace: "Two" },
+    { find: 1, replace: "x" },
+    null,
+    undefined,
+    [],
+  ]) {
     const result = await updateMemo(store, "4444dddd", malformed as unknown as FactEdit);
     assert.equal(result.status, "error");
   }
@@ -213,6 +245,95 @@ test("find/replace overflow uses the shared draft message and records no recover
   const content = await updateMemo(store, "5555eeee", "Short content fact");
   assert.equal(content.status, "updated");
   if (content.status === "updated") assert.equal(content.entry.line, "Short content fact");
+});
+
+test("find/replace enforces the 300-grapheme limit on raw whitespace and grapheme boundaries", async (t) => {
+  const { root } = await fixture(t);
+  let sequence = 0;
+  async function fresh(line = "x") {
+    const stores = resolveStores(join(root, `limit-${++sequence}`), join(root, "global"), ".pi");
+    await mkdir(stores.local.dir, { recursive: true });
+    await put(stores.local.memoryFile, `<!-- 2026-01-01T00:00Z [5555eeee] -->\n${line}\n`);
+    return stores.local;
+  }
+
+  const rejected = [
+    { line: "a", find: "a", replace: "a" + " ".repeat(350) + "b", count: 352, over: 52 },
+    { line: "x", find: "x", replace: " ".repeat(300) + "x", count: 301, over: 1 },
+    { line: "x", find: "x", replace: "a" + " ".repeat(299) + "b", count: 301, over: 1 },
+    { line: "x", find: "x", replace: "x" + " ".repeat(300), count: 301, over: 1 },
+  ];
+  for (const item of rejected) {
+    const store = await fresh(item.line);
+    const before = await readMemoryText(store);
+    const result = await updateMemo(store, "5555eeee", { find: item.find, replace: item.replace });
+    assert.equal(result.status, "error", JSON.stringify(item));
+    if (result.status === "error") {
+      assert.equal(result.message, rawFactTooLong(item.replace));
+      assert.match(result.message, new RegExp(`${item.count} chars`));
+      assert.match(result.message, new RegExp(`${item.over} over`));
+    }
+    assert.equal(await readMemoryText(store), before);
+    assert.equal(existsSync(store.recoveryDir), false);
+  }
+
+  for (const replace of [
+    " ".repeat(299) + "x",
+    "a" + " ".repeat(298) + "b",
+    "x" + " ".repeat(299),
+  ]) {
+    const store = await fresh();
+    const result = await updateMemo(store, "5555eeee", { find: "x", replace });
+    assert.equal(result.status, "updated", JSON.stringify({ replace }));
+    if (result.status === "updated") assert.equal(result.entry.line, replace.replace(/\s+$/, ""));
+    assert.match(await readMemoryText(store), new RegExp(replace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+
+  const family = "👨‍👩‍👧‍👦";
+  const flag = "🇺🇸";
+  const combining = "e\u0301";
+  for (const grapheme of [combining, family, flag]) {
+    const ok = await fresh();
+    const accepted = await updateMemo(ok, "5555eeee", { find: "x", replace: grapheme.repeat(300) });
+    assert.equal(accepted.status, "updated");
+    if (accepted.status === "updated") assert.equal(accepted.entry.line, grapheme.repeat(300));
+    const over = await fresh();
+    const rejectedBoundary = await updateMemo(over, "5555eeee", { find: "x", replace: grapheme.repeat(301) });
+    assert.equal(rejectedBoundary.status, "error");
+    if (rejectedBoundary.status === "error") {
+      assert.match(rejectedBoundary.message, /301 chars/);
+      assert.match(rejectedBoundary.message, /1 over/);
+      assert.ok(rejectedBoundary.message.includes(grapheme.repeat(300)));
+    }
+    assert.equal(existsSync(over.recoveryDir), false);
+  }
+});
+
+test("find/replace preserves CRLF bytes, is case-sensitive, and restores exact bytes", async (t) => {
+  const { stores, store } = await fixture(t);
+  const pinned = "<!-- 2026-02-02T02:02Z [6666ffff] pin -->";
+  const originalLine = "Windows line target with tail.\t  ";
+  const otherMeta = "<!-- 2026-02-02T02:02Z [7777aaaa] -->";
+  const original = `${pinned}\r\n${originalLine}\r\n\r\n${otherMeta}\r\nOther CRLF fact\r\n`;
+  await put(store.memoryFile, original);
+
+  const wrongCase = await updateMemo(store, "6666ffff", { find: "windows", replace: "unix" });
+  assert.equal(wrongCase.status, "error");
+  assert.equal(await readMemoryText(store), original);
+  assert.equal(existsSync(store.recoveryDir), false);
+
+  const result = await updateMemo(store, "6666ffff", { find: "target", replace: "edited" });
+  assert.equal(result.status, "updated");
+  if (result.status !== "updated") return;
+  assert.equal(result.entry.line, "Windows line edited with tail.");
+  const changed = `${pinned}\r\nWindows line edited with tail.\t  \r\n\r\n${otherMeta}\r\nOther CRLF fact\r\n`;
+  assert.equal(await readMemoryText(store), changed);
+  assert.doesNotMatch(changed.replace(/\r\n/g, ""), /\n/);
+  const record = JSON.parse(await readFile(join(store.recoveryDir, `${result.recoveryId}.json`), "utf8"));
+  assert.equal(record.before, originalLine);
+  assert.equal(record.after, "Windows line edited with tail.\t  ");
+  assert.equal((await restoreEntry(stores, result.recoveryId, undefined, ["local"]))?.status, "restored");
+  assert.equal(await readMemoryText(store), original);
 });
 
 test("find/replace does not require an already-created recovery directory and no-op creates nothing", async (t) => {

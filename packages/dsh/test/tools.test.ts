@@ -182,7 +182,10 @@ describe("DSH fact find and replace", () => {
     assert.match((await h.call("memory_update", { id, find: "missing", replace: "x" })).text, /No match.*nothing changed/i);
     assert.match((await h.call("memory_update", { id, find: "o", replace: "x" })).text, /2 times.*context.*Nothing changed/is);
     assert.match((await h.call("memory_update", { id, find: "Host", replace: "two\nlines" })).text, /single line|newline/i);
+    assert.match((await h.call("memory_update", { id, find: "Host\n", replace: "x" })).text, /single line|newline/i);
     assert.match((await h.call("memory_update", { id, find: "Host", replace: "x".repeat(310) })).text, /too long/);
+    assert.equal(await readFile(memoryFile(cwd), "utf8"), changed);
+    assert.match((await h.call("memory_update", { id, find: "git.example.test", replace: "git.example.test" })).text, /unchanged/);
     assert.equal(await readFile(memoryFile(cwd), "utf8"), changed);
 
     const stored = await h.call("memory_store", { title: "Note refusal topic", content: "Body text", slug: "note-refusal-topic" });

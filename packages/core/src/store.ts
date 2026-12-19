@@ -3,7 +3,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
-import { factTooLong, normalizeFact } from "./text.ts";
+import { factTooLong, normalizeFact, rawFactTooLong } from "./text.ts";
 export type { NoteMetadata } from "./notes.ts";
 
 export type Scope = "global" | "local";
@@ -775,27 +775,29 @@ export type ResolvedUpdate =
   | { status: "error"; message: string };
 
 /** Validate memory_update arguments shared by every adapter and core. */
-export function resolveUpdate(
-  args: { content?: unknown; find?: unknown; replace?: unknown },
-): ResolvedUpdate {
-  const hasContent = args.content !== undefined;
-  const hasFind = args.find !== undefined;
-  const hasReplace = args.replace !== undefined;
+export function resolveUpdate(args: unknown): ResolvedUpdate {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    return { status: "error", message: "Give either content or both find and replace." };
+  }
+  const { content, find, replace } = args as { content?: unknown; find?: unknown; replace?: unknown };
+  const hasContent = content !== undefined;
+  const hasFind = find !== undefined;
+  const hasReplace = replace !== undefined;
   if (hasContent) {
     if (hasFind || hasReplace) return { status: "error", message: "Give either content or both find and replace." };
-    if (typeof args.content !== "string") return { status: "error", message: "content must be a string." };
-    return { status: "ok", update: args.content };
+    if (typeof content !== "string") return { status: "error", message: "content must be a string." };
+    return { status: "ok", update: content };
   }
   if (hasFind || hasReplace) {
     if (!hasFind || !hasReplace) return { status: "error", message: "Give either content or both find and replace." };
-    if (typeof args.find !== "string" || typeof args.replace !== "string") {
+    if (typeof find !== "string" || typeof replace !== "string") {
       return { status: "error", message: "find and replace must be strings." };
     }
-    if (args.find.length === 0) return { status: "error", message: "find must not be empty." };
-    if (/[\r\n]/.test(args.replace)) {
-      return { status: "error", message: "replace must be a single line; newlines are not allowed." };
+    if (find.length === 0) return { status: "error", message: "find must not be empty." };
+    if (/[\r\n]/.test(find) || /[\r\n]/.test(replace)) {
+      return { status: "error", message: "find and replace must be single lines; newlines are not allowed." };
     }
-    return { status: "ok", update: { find: args.find, replace: args.replace } };
+    return { status: "ok", update: { find, replace } };
   }
   return { status: "error", message: "Give either content or both find and replace." };
 }
@@ -807,7 +809,7 @@ export async function updateMemo(
 ): Promise<UpdateResult> {
   const resolved = typeof input === "string"
     ? resolveUpdate({ content: input })
-    : resolveUpdate((input ?? {}) as { content?: unknown; find?: unknown; replace?: unknown });
+    : resolveUpdate(input);
   if (resolved.status === "error") return resolved;
   const update = resolved.update;
   if (typeof update === "string" && !update.trim()) {
@@ -821,7 +823,7 @@ export async function updateMemo(
     if (memo.noteText !== undefined) {
       return { status: "error", message: "find and replace edits facts only; use content to update a note." };
     }
-    const line = memo.entry.line;
+    const line = memo.text.slice(memo.start, memo.end);
     let count = 0;
     let first = -1;
     for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
@@ -841,9 +843,9 @@ export async function updateMemo(
     if (checked.startsWith("<!--") && checked.endsWith("-->")) {
       return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
     }
-    const lengthError = factTooLong(after);
+    const lengthError = rawFactTooLong(after);
     if (lengthError) return { status: "error", message: lengthError };
-    before = memo.text.slice(memo.start, memo.end);
+    before = line;
     if (line === after) return { status: "unchanged", entry: memo.entry };
   } else if (memo.noteText !== undefined) {
     const content = update;
@@ -881,7 +883,7 @@ export async function updateMemo(
     await createFileExclusive(join(store.recoveryDir, `${recoveryId}.json`), JSON.stringify(record, null, 2));
     await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? after :
       memo.text.slice(0, memo.start) + after + memo.text.slice(memo.end));
-    return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after }, recoveryId };
+    return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after.replace(/\s+$/, "") }, recoveryId };
   };
   return memo.notePath ? queue(memo.notePath, apply) : apply();
 }
