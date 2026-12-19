@@ -1,25 +1,74 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 ### Added
 
+- Local memory resolves to a canonical project root through the shared
+  `repo-shared` policy: a Git repository, any subdirectory of it, and linked
+  worktrees share the main working-tree bank, while separate nested repositories
+  and non-Git directories keep their own. `REMEMBER_PROJECT_ROOT_POLICY` selects
+  `worktree-isolated` (a linked worktree uses its own root) or `directory` (the
+  target directory itself); unknown values are rejected at load with a clear
+  error. An explicit `root` that is a Git working-tree root, is outside Git, or
+  already has `.agents/memory` stays that exact directory; an explicit
+  subdirectory follows the policy. Existing stores are never moved, merged or
+  deleted; when `repo-shared` ignores an older linked-worktree or subdirectory
+  bank with content, `memory_status` reports both paths and the kind-specific
+  keep or manual-merge guidance.
+- Store mutations are serialized across processes through core's atomic
+  `<store>/.lock/` directory with an owner heartbeat, stale-owner recovery, and
+  bounded acquisition (`StoreLockError`). Each committed mutation bumps the
+  monotonic `.revision` sidecar once; a missing sidecar reads 0 for legacy
+  stores, and a malformed or symlinked `.revision` reports an error, skips
+  injection rather than showing a false empty store, and is never reset. Pi
+  routes append, update, forget, restore and note writes through core's locked
+  mutation APIs and holds no local mutation queue outside the core lock.
+  `memory_status` reports `revision N` for local, global and nested banks; reads
+  and status never create `.revision` or `.lock`.
+- The frozen snapshot records local, global and nested bank revisions from the
+  same consistent read as its catalogue. While revisions match, injection adds
+  nothing and the head stays byte-identical; when a bank advances, a bounded
+  scope-labelled hint (`local: memory revision N (snapshot at M); ...`, also
+  `global` and `nested <rel>`) rides in the same `REMEMBER_DELTA_CHARS`-bounded
+  `<system_reminder>` tail block without changing the head. Whole hint lines are
+  packed around the re-rendered delta, and only delivered banks are
+  acknowledged; any remaining lines stay pending for a later request.
+  `memory_read`, `memory_search`, `memory_status` and `/memory status`
+  acknowledge only banks whose content the result actually showed at that same
+  revision; empty filtered results, failed reads, alternate roots, unselected
+  scopes, and concurrent later changes clear nothing. A mutation racing a fresh
+  first render puts the hint once in that block's header; a persisted legacy
+  frozen entry adopts the current revisions once on resume.
+- Reloads, resumes, forks, and restarts with `--continue` or `--session`
+  restore the frozen section and its diff baseline from the newest
+  `remember-frozen` custom entry on the active session branch after the latest
+  compaction. The entry is appended once when a session first freezes real
+  content (up to 512 KiB; a larger snapshot stays in memory only), is never
+  rewritten by writes or reminders, and is not written or restored with
+  `REMEMBER_AUTO_INJECT=0`. Missing (for example from 0.5.2 or earlier), corrupt,
+  oversized, recorded for another working directory, older than a compaction,
+  or mismatched against Pi's projected section entries fall back to a fresh
+  freeze; tail reminders are not persisted, so a change already announced in
+  the tail is announced again after resume. The frozen snapshot text and diff
+  state, including facts and note titles, are stored in the session JSONL file;
+  keep session files private.
 - `memory_write` reports up to three similar existing facts in the same scope
   with their IDs and lines, plus a hint to revise one with `memory_update` or
   record a replacement with `supersedes`; saving is never blocked. The existing
-  cross-scope similar warning stays separate.
+  cross-scope similar warning stays separate. Similarity is Unicode-aware
+  (Cyrillic/CJK included) with a 60% token-containment threshold and at least
+  two shared tokens, rejecting single-token and generic 50% overlap false
+  positives; notes and exact duplicates are excluded.
 - `memory_write` and `memory_update` accept an optional `supersedes` array of
   fact IDs. Links are additive `supersedes <id>` metadata tokens beside `pin`,
   validated to existing facts in the same scope (notes, self, missing and
   cross-scope targets are refused, and notes never carry links). `memory_read`
   by ID marks `Supersedes` / `Superseded by`, `memory_status` counts superseded
   facts, metadata-only updates are recoverable, and forgetting an old fact by
-  ID keeps its replacement. Similarity is Unicode-aware (Cyrillic/CJK included)
-  with a 60% token-containment threshold that rejects single-token and generic
-  50% overlap false positives. Snapshots add no extra link marker (the raw
+  ID keeps its replacement. Snapshots add no extra link marker (the raw
   metadata comment still shows `supersedes <id>`); search adds no marker. Known
   limit: metadata-only link changes are not reported by the delta reminder.
-
 - `memory_update` accepts `find` and `replace` as an alternative to `content`
   for facts. The edit is literal, must match exactly once, refuses notes and
   newlines in `find` or `replace`, counts the 300-grapheme limit on the raw
@@ -31,6 +80,43 @@
   (or grapheme boundary) and a pointer to `memory_store` for multi-line text.
   The 300-character limit is counted in grapheme clusters, so combining marks,
   ZWJ emoji sequences and flags are never split.
+- Core API `renderSnapshot()`, `fitWholeEntries()`, `sectionUsage()` and
+  `DEFAULT_SNAPSHOT_BUDGETS` provide a pure structured whole-entry snapshot
+  renderer with independent character and entry budgets for facts, note
+  descriptions and nested banks. Fact lines, metadata comments and note
+  catalogue lines stay whole, omitted entries are counted on one omission line,
+  and usage plus the snapshot state are returned from the same input read.
+- Core API `forgetMemo(store, id, queue?)` removes one fact or note by its exact
+  eight-hex metadata ID, never by a text or metadata substring. It keeps
+  neighboring facts and stale `supersedes` links byte-identical, validates note
+  paths and note index IDs, uses the store lock and the existing
+  `kind: "forget"` recovery record with one revision bump, and restores retained
+  notes correctly across crash windows. Pi's `memory_forget` tool keeps its
+  existing text/description/path/metadata matching.
+
+### Fixed
+
+- Nested-bank paths work from repository subdirectories. Each nested bank is
+  listed with its relative label and advertised absolute canonical root, Pi's
+  just-in-time nested reminder resolves relative tool paths against the session
+  workspace and uses that absolute root, and reading a bank by its advertised
+  absolute root or a relative root acknowledges and retires the notice. Under
+  `repo-shared`, discovery skips linked worktrees mapped to the main repository
+  while keeping separate nested repositories and non-Git banks.
+
+### Changed
+
+- Requires `@seangle/remember-core@^0.4.0` and
+  `@seangle/remember-migrators@^0.2.3`. The new core brings shared project-root
+  resolution, the structured whole-entry snapshot renderer, cross-process
+  locking and revisions, stale-snapshot hints, and exact-ID `forgetMemo`; the
+  migrators update only their core dependency range.
+- Cross-process coordination relies on local filesystem atomic `mkdir`/rename
+  and metadata visibility. NFS or another network filesystem without those
+  guarantees, unsynchronized clocks, and external editors that rewrite store
+  files directly bypass the lock; store locks are not recursive. `memory_init`
+  and `memory_migrate` do not take the store lock, so do not run them
+  concurrently with other writers.
 
 ## 0.5.2
 
