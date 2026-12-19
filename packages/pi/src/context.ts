@@ -1,6 +1,16 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveStores, type Scope, type StorePaths } from "@seangle/remember-core";
+import {
+  parseProjectRootPolicy,
+  resolveProjectStores,
+  type ProjectRootPolicy,
+  type ProjectStoresResolution,
+  type ResolvedProjectStores,
+} from "@seangle/remember-core";
+
+export type { ShadowedBank } from "@seangle/remember-core";
+export type ResolvedStores = ResolvedProjectStores;
+export type StoresResolution = ProjectStoresResolution;
 
 /**
  * Deployment policy for the Pi adapter.
@@ -15,6 +25,11 @@ export interface RememberConfig {
   injectCharsGlobal: number;
   injectCharsLocal: number;
   autoInject: boolean;
+  /**
+   * Canonical project-root policy. `repo-shared` (default) maps repository
+   * subdirectories and linked worktrees to the main working-tree root.
+   */
+  projectRootPolicy: ProjectRootPolicy;
   /** Look for child workspaces that keep a memory bank of their own. */
   nested: boolean;
   /** Directory levels below the workspace root, defaults to 2. */
@@ -61,6 +76,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RememberConfig
     injectCharsGlobal: intEnv(env, "REMEMBER_INJECT_CHARS_GLOBAL", 3000),
     injectCharsLocal: intEnv(env, "REMEMBER_INJECT_CHARS_LOCAL", 3000),
     autoInject: env.REMEMBER_AUTO_INJECT === undefined ? true : truthy(env.REMEMBER_AUTO_INJECT),
+    projectRootPolicy: parseProjectRootPolicy(env.REMEMBER_PROJECT_ROOT_POLICY?.trim() || undefined),
     nested: !falsy(env.REMEMBER_NESTED),
     nestedDepth: Math.min(8, intEnv(env, "REMEMBER_NESTED_DEPTH", 2)),
     injectCharsNested: intEnv(env, "REMEMBER_INJECT_CHARS_NESTED", 600),
@@ -69,9 +85,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RememberConfig
   };
 }
 
-/** Resolve both stores for one workspace root; nothing is created by resolution. */
-export function storesFor(cwd: string, config: RememberConfig): Record<Scope, StorePaths> {
-  return resolveStores(cwd, config.globalDir, config.dirName);
+/** Resolve project stores with the shared policy; nothing is created or changed. */
+export async function storesFor(
+  cwd: string,
+  config: RememberConfig,
+  options: { root?: string } = {},
+): Promise<StoresResolution> {
+  const policy = parseProjectRootPolicy(config.projectRootPolicy);
+  return resolveProjectStores(cwd, config.globalDir, config.dirName, {
+    policy,
+    ...(options.root !== undefined ? { root: options.root, explicit: true } : {}),
+  });
 }
 
 /** Default legacy source for a workspace: pi-remember's own layout. */

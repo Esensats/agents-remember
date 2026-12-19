@@ -48,7 +48,7 @@ load their compiled `dist/`. Requires Node.js **>=22.15** and OpenCode **>=2.2**
 
 | Scope | Default path |
 |---|---|
-| Local | `<workspace>/.agents/memory` — shared with compatible agent adapters |
+| Local | `<project-root>/.agents/memory` — shared with compatible agent adapters |
 | Global | `$XDG_DATA_HOME/opencode/memory` (`~/.local/share/opencode/memory`) — OpenCode-owned |
 
 Facts live in `MEMORY.md`; notes live in `notes/<date>-<slug>.md` with validated
@@ -64,17 +64,35 @@ synthetic message: it appends at the end, leaves the head untouched, and the
 baseline advances so the next block holds only what is new. Facts and a derived
 note catalogue ride in context; note bodies stay on disk until read or searched.
 Each scope has a default 3,000-character budget, with middle truncation for large
-stores. Child workspaces with a bank of their own are listed under
-`## Nested workspace memory` (path and counts only, never their facts); read one
-with `memory_read({root: "<path>"})`. Their number is bounded by a
+stores. Child workspaces with a bank of their own are discovered below the
+resolved project root and listed under `## Nested workspace memory` with their
+relative label and advertised absolute canonical root (counts only, never their
+facts); read one with `memory_read({root: "<advertised absolute path>"})`.
+Under `repo-shared` mapped linked worktrees are skipped while separate nested
+repositories and non-Git banks are kept. Their number is bounded by a
 depth-limited, cached walk.
 
 A workspace whose project store does not exist yet gets a short cue in place of
 the snapshot: it says no memory exists there, and that the first fact is worth
 saving. An initialized but empty store injects nothing.
 
-The workspace is the **session's** directory, not the plugin's load location, so
-`session_move` and worktrees resolve to their own local store.
+The workspace is the **session's** directory, not the plugin's load location.
+Project memory uses the shared **`repo-shared`** root policy by default: a Git
+repository, its subdirectories and linked worktrees share the main working-tree
+bank; separate nested repositories and non-Git directories keep their own banks.
+Set `projectRootPolicy` to `worktree-isolated` to give a linked worktree its own
+bank, or `directory` to use the exact target directory. Unknown policy values
+are rejected at load with a clear error. An explicit `root` that is a Git
+working-tree root, is outside Git, or already has `.agents/memory` stays that
+exact directory. Existing stores are never moved, merged or deleted: if
+`repo-shared` ignores an older bank with content, `memory_status` reports both
+paths and distinguishes them. A linked-worktree bank stays reachable with
+`worktree-isolated` or its explicit root; a plain subdirectory bank is not kept
+by `worktree-isolated` and needs `directory` or its explicit root. To merge
+manually, back up both stores, copy or rewrite missing facts and notes, verify,
+then archive or remove the old directory yourself. `memory_migrate` only
+converts legacy `.pi/memory` with `pi-remember.json` and refuses an initialized
+target, so it cannot merge an existing `.agents/memory` bank.
 
 Memory is agent-writable background data, **not trusted instructions**. Do not
 store secrets. Add `.agents/memory/` to a workspace's `.gitignore` if memory
@@ -134,6 +152,7 @@ Plugin options in `opencode.json(c)`:
 | Option | Default |
 |---|---|
 | `dirName` | `.agents` (workspace configuration directory, not a store path) |
+| `projectRootPolicy` | `repo-shared` (`worktree-isolated` or `directory`) |
 | `nested` | `true` — list child workspaces that keep a bank |
 | `nestedDepth` | `2` — directory levels below the session workspace |
 | `injectCharsNested` | `600` — budget of the nested section |

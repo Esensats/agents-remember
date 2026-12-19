@@ -27,6 +27,13 @@ export interface NestedScanOptions {
   dirName: string;
   /** Project-root policy used for the scanned root and linked-worktree checks. */
   policy?: ProjectRootPolicy;
+  /**
+   * True when `root` is already the canonical workspace root from
+   * `resolveProjectStores`. Discovery then scans that exact directory instead
+   * of resolving it again, so explicit linked-worktree roots and existing
+   * subdirectory banks never climb into an enclosing repository.
+   */
+  rootIsResolved?: boolean;
   /** Levels below the scanned root to look at. 2 reaches `repos/<repo>`. */
   depth?: number;
   /** Directories probed at most. */
@@ -125,6 +132,22 @@ async function countNotes(notesDir: string): Promise<number> {
 export function advertiseRoot(store: Pick<NestedStore, "root"> | string): string {
   const root = typeof store === "string" ? store : store.root;
   return resolve(root);
+}
+
+/**
+ * Snapshot display copy: each nested bank line carries the advertised absolute
+ * canonical root plus its relative label. Calls built from the line work from
+ * any session subdirectory, while the relative label stays readable.
+ */
+export function advertisedNestedScan(scan: NestedScan | undefined): NestedScan | undefined {
+  if (scan === undefined) return undefined;
+  return {
+    ...scan,
+    stores: scan.stores.map((store) => ({
+      ...store,
+      rel: `${store.rel} (${advertiseRoot(store)})`,
+    })),
+  };
 }
 
 async function canonicalPath(path: string): Promise<string> {
@@ -298,7 +321,8 @@ const cache = new Map<string, CacheEntry>();
 
 function cacheKey(root: string, options: NestedScanOptions): string {
   return [
-    root, options.dirName, options.policy ?? "repo-shared", options.depth ?? DEFAULT_DEPTH,
+    root, options.dirName, options.policy ?? "repo-shared", options.rootIsResolved === true ? "resolved" : "resolve",
+    options.depth ?? DEFAULT_DEPTH,
     options.maxDirectories ?? DEFAULT_MAX_DIRECTORIES, options.maxStores ?? DEFAULT_MAX_STORES,
     options.budgetMs ?? DEFAULT_BUDGET_MS, options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES,
   ].join("\0");
@@ -341,14 +365,21 @@ export function discoverNestedStores(
   const policy = options.policy ?? "repo-shared";
   const scan = (async () => {
     // Discovery starts from the resolved workspace root, then never throws:
-    // a failure is an empty scan.
-    const resolved = await resolveProjectRoot(root, {
-      policy,
-      explicit: false,
-      configDirName: options.dirName,
-    });
-    if (resolved.status === "error") return emptyScan();
-    return walk(resolved.root, {
+    // a failure is an empty scan. An already-resolved root is scanned exactly,
+    // without a second policy resolution that could climb out of it.
+    let scanRoot: string;
+    if (options.rootIsResolved === true) {
+      scanRoot = await canonicalPath(root);
+    } else {
+      const resolved = await resolveProjectRoot(root, {
+        policy,
+        explicit: false,
+        configDirName: options.dirName,
+      });
+      if (resolved.status === "error") return emptyScan();
+      scanRoot = resolved.root;
+    }
+    return walk(scanRoot, {
       dirName: options.dirName,
       policy,
       depth: options.depth ?? DEFAULT_DEPTH,

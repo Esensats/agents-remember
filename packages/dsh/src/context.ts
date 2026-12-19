@@ -1,10 +1,20 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveStores, type Scope, type StorePaths } from "@seangle/remember-core";
+import {
+  parseProjectRootPolicy,
+  resolveProjectStores,
+  type ProjectRootPolicy,
+  type ProjectStoresResolution,
+  type ResolvedProjectStores,
+} from "@seangle/remember-core";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
 /** Snapshot source tag, used to find our own message when reconciling a resume. */
 export const SNAPSHOT_KIND = "remember";
+
+export type { ShadowedBank } from "@seangle/remember-core";
+export type ResolvedStores = ResolvedProjectStores;
+export type StoresResolution = ProjectStoresResolution;
 
 export interface RememberConfig {
   dirName: string;
@@ -12,6 +22,11 @@ export interface RememberConfig {
   injectCharsGlobal: number;
   injectCharsLocal: number;
   autoInject: boolean;
+  /**
+   * Canonical project-root policy. `repo-shared` (default) maps repository
+   * subdirectories and linked worktrees to the main working-tree root.
+   */
+  projectRootPolicy?: ProjectRootPolicy;
   /** Look for child workspaces that keep a memory bank of their own. */
   nested: boolean;
   /** Directory levels below the workspace root, defaults to 2. */
@@ -40,7 +55,19 @@ export function globalDirectory(config: RememberConfig): string {
   return config.globalDir.trim() ? expandHome(config.globalDir.trim()) : join(resolveDshHome(), "memory");
 }
 
-/** Resolve both stores for one workspace root; nothing is created by resolution. */
-export function storesFor(cwd: string, config: RememberConfig): Record<Scope, StorePaths> {
-  return resolveStores(cwd, globalDirectory(config), config.dirName);
+/** Validate and return the configured policy (default `repo-shared`). */
+export function projectRootPolicyOf(config: RememberConfig): ProjectRootPolicy {
+  return parseProjectRootPolicy(config.projectRootPolicy, "repo-shared");
+}
+
+/** Resolve project stores with the shared policy; nothing is created or changed. */
+export async function storesFor(
+  cwd: string,
+  config: RememberConfig,
+  options: { root?: string } = {},
+): Promise<StoresResolution> {
+  return resolveProjectStores(cwd, globalDirectory(config), config.dirName, {
+    policy: projectRootPolicyOf(config),
+    ...(options.root !== undefined ? { root: options.root, explicit: true } : {}),
+  });
 }

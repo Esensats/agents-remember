@@ -39,18 +39,28 @@ to the main working-tree root, `worktree-isolated` keeps a linked worktree
 isolated, and `directory` uses the target directory itself. An explicit target
 stays itself when it is a Git working-tree root, lies outside Git, or already
 has `<configDir>/memory`; malformed `.git` markers fall back safely to the
-canonical target instead of guessing. `workspaceRootOf()` returns the canonical
-root attached to a resolved local store, and the global store path is
-independent of that resolution.
+canonical target instead of guessing. `parseProjectRootPolicy()`,
+`isProjectRootPolicy()` and `projectRootPolicyError()` share policy validation
+and clear rejection messages. `resolveProjectStores()` also returns `target`,
+`policy`, `explicit`, and `shadows`: existing worktree or subdirectory banks
+skipped by `repo-shared`, classified as `worktree` or `subdirectory`. Neither
+store is changed. `shadowWarnings()` gives accurate, kind-specific keep and
+manual-merge guidance. `workspaceRootOf()` returns the canonical root attached
+to a resolved local store, and the global store path is independent of that
+resolution.
 
 `discoverNestedStores()` finds child workspaces under the resolved workspace
 root, bounded by depth, directory count, wall-clock budget, and store count; it
 never follows a symlink, runs a subprocess, or calls a synchronous filesystem
 function, skips Git metadata and linked worktrees mapped back to the main
 repository under `repo-shared`, deduplicates canonical store roots, and caches a
-finished walk for 30 s. Each found store carries its canonical `root`;
-`advertiseRoot()` returns the absolute canonical path to show from any session
-working directory. `buildSnapshot()` lists what it found after the two scopes.
+finished walk for 30 s. Pass `rootIsResolved: true` when the root came from
+`resolveProjectStores` so an explicit worktree or existing subdirectory bank is
+scanned exactly and never climbs into an enclosing repository. Each found store
+carries its canonical `root`; `advertiseRoot()` returns the absolute canonical
+path to show from any session working directory, and `advertisedNestedScan()`
+builds the snapshot display copy with both relative label and absolute path.
+`buildSnapshot()` lists what it found after the two scopes.
 
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later

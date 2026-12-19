@@ -10,7 +10,7 @@ import { FACT_ONE, NOTE_ID, NOTE_REL, makeFixture, writeStore } from "./fixtures
 
 test("single discovered global store is selected", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   assert.equal(ctx.globalLabel, "pi");
   assert.equal(ctx.global?.dir, fixture.global);
   assert.equal(ctx.ambiguousGlobal, false);
@@ -20,13 +20,13 @@ test("single discovered global store is selected", async () => {
 test("several global stores are ambiguous until --global-dir picks one", async () => {
   const fixture = await makeFixture();
   await writeStore(join(fixture.home, ".agents", "memory"), { notes: [] });
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   assert.equal(ctx.ambiguousGlobal, true);
   assert.equal(ctx.global, null);
   assert.deepEqual(scopesFor(ctx, "both"), ["local"]);
   assert.throws(() => scopesFor(ctx, "global"), /--global-dir/);
 
-  const explicit = createContext(
+  const explicit = await createContext(
     fixture.root,
     { dirName: ".agents", globalDir: join(fixture.home, ".pi", "agent", "memory") },
     fixture.env, fixture.home,
@@ -42,7 +42,7 @@ test("a global candidate equal to the workspace store is not counted twice", asy
   await writeStore(join(fixture.home, ".agents", "memory"), {
     index: "<!-- 2026-10-20T17:06:03Z [aaaa1111] -->\nHome fact.\n", notes: [],
   });
-  const ctx = createContext(fixture.home, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.home, { dirName: ".agents" }, fixture.env, fixture.home);
   assert.ok(!ctx.candidates.some((candidate) => candidate.dir === ctx.local.dir));
   assert.equal(ctx.local.dir, join(fixture.home, ".agents", "memory"));
   assert.equal(ctx.globalLabel, "pi");
@@ -52,7 +52,7 @@ test("a global candidate equal to the workspace store is not counted twice", asy
 
 test("an explicit global store may not alias the workspace store", async () => {
   const fixture = await makeFixture();
-  assert.throws(
+  await assert.rejects(
     () => createContext(fixture.root, { dirName: ".agents", globalDir: fixture.local }, fixture.env, fixture.home),
     /must differ from the workspace store/,
   );
@@ -60,7 +60,7 @@ test("an explicit global store may not alias the workspace store", async () => {
 
 test("listing separates facts, notes and dangling references", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const listing = await loadListing(ctx, "local");
   assert.deepEqual(listing.facts.map((fact) => fact.id), ["4f4cadfe", "d786d59b"]);
   assert.equal(listing.facts[0].line, FACT_ONE);
@@ -74,7 +74,7 @@ test("listing separates facts, notes and dangling references", async () => {
 
 test("bodies are read only on request", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const listing = await loadListing(ctx, "local");
   const bodies = await loadBodies(listing);
   assert.match(bodies.get(`local:${NOTE_REL}`) ?? "", /## Layout/);
@@ -84,7 +84,7 @@ test("a store with content but no marker is reported, not listed", async () => {
   const fixture = await makeFixture();
   await rm(join(fixture.local, "remember.json"));
   await writeStore(fixture.local, { marker: false, notes: ["explorer.md"] });
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const listing = await loadListing(ctx, "local");
   assert.equal(listing.facts.length, 0);
   assert.ok(listing.warnings.some((warning) => /migration/.test(warning)));
@@ -95,7 +95,7 @@ test("a store with content but no marker is reported, not listed", async () => {
 test("show, search and recovery refuse unmarked and future stores; ls lists neither", async () => {
   const unmarkedFixture = await makeFixture();
   await rm(join(unmarkedFixture.local, "remember.json"));
-  const unmarked = createContext(unmarkedFixture.root, { dirName: ".agents" }, unmarkedFixture.env, unmarkedFixture.home);
+  const unmarked = await createContext(unmarkedFixture.root, { dirName: ".agents" }, unmarkedFixture.env, unmarkedFixture.home);
   await assert.rejects(() => readItem(unmarked, "4f4cadfe", "local"), (error: unknown) => {
     assert.ok(error instanceof CliError);
     assert.equal(error.exitCode, 1);
@@ -110,7 +110,7 @@ test("show, search and recovery refuse unmarked and future stores; ls lists neit
 
   const futureFixture = await makeFixture();
   await writeFile(join(futureFixture.local, "remember.json"), '{"version":2}\n');
-  const future = createContext(futureFixture.root, { dirName: ".agents" }, futureFixture.env, futureFixture.home);
+  const future = await createContext(futureFixture.root, { dirName: ".agents" }, futureFixture.env, futureFixture.home);
   await assert.rejects(() => readItem(future, "4f4cadfe", "local"), /version 2/);
   await assert.rejects(() => runSearch(future, "Future", "local", 10), /version 2/);
   await assert.rejects(() => readRecovery(future, "local"), /version 2/);
@@ -131,7 +131,7 @@ test("recovery warns when several global stores exist instead of silently search
     entries: [{ line: "A global old fact" }], notes: [],
   }));
   await rm(join(fixture.local, "recovery"), { recursive: true, force: true });
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const result = await readRecovery(ctx, "both");
   assert.equal(result.records.length, 0);
   assert.ok(result.warnings.some((warning) => /several global stores/.test(warning)));
@@ -139,7 +139,7 @@ test("recovery warns when several global stores exist instead of silently search
 
 test("show resolves ids, note paths and reports misses with exit 1", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
 
   const note = await readItem(ctx, NOTE_ID, "local");
   assert.equal(note.kind, "note");
@@ -165,7 +165,7 @@ test("show resolves ids, note paths and reports misses with exit 1", async () =>
 
 test("search matches fact text and note bodies", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const result = await runSearch(ctx, "long-form", "local", 10);
   assert.equal(result.hits.length, 1);
   assert.equal(result.hits[0].file, NOTE_REL);
@@ -176,7 +176,7 @@ test("search matches fact text and note bodies", async () => {
 
 test("snapshot respects scopes, budgets and the optional wrapper", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
 
   const both = await snapshotFor(ctx, ctx.global, "pi", false);
   assert.ok(both.chars > 0);
@@ -196,7 +196,7 @@ test("snapshot respects scopes, budgets and the optional wrapper", async () => {
 
 test("summary reports counts and per-candidate snapshots", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const summary = await summarize(ctx, false);
   assert.equal(summary.local.facts, 3);
   assert.equal(summary.local.notes, 1);
@@ -208,7 +208,7 @@ test("summary reports counts and per-candidate snapshots", async () => {
 
 test("recovery records are listed with their kind and size", async () => {
   const fixture = await makeFixture();
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const result = await readRecovery(ctx, "local");
   assert.equal(result.records.length, 1);
   assert.equal(result.records[0].id, "1a2b3c4d");
@@ -231,10 +231,10 @@ test("nested banks are listed in the snapshot and can be turned off", async () =
     index: "<!-- 2026-11-01T10:00:00Z [abcdabcd] -->\nPetri uses a fixed seed.\n",
     notes: [],
   });
-  const ctx = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
   assert.match(snapshot.text, /## Nested workspace memory/);
-  assert.match(snapshot.text, /- repos\/petri — 1 fact, 0 notes/);
+  assert.match(snapshot.text, /- repos\/petri \(.+repos\/petri\) — 1 fact, 0 notes/);
   assert.doesNotMatch(snapshot.text, /fixed seed/, "a child's facts stay out of the parent snapshot");
   assert.ok(snapshot.nestedChars > 0);
   assert.equal(snapshot.nestedBudget, 600);
@@ -243,7 +243,7 @@ test("nested banks are listed in the snapshot and can be turned off", async () =
   assert.deepEqual(summary.nested.map((store) => store.rel), ["repos/petri"]);
   assert.equal(summary.nested[0].facts, 1);
 
-  const off = createContext(fixture.root, { dirName: ".agents" }, { ...fixture.env, REMEMBER_NESTED: "0" }, fixture.home);
+  const off = await createContext(fixture.root, { dirName: ".agents" }, { ...fixture.env, REMEMBER_NESTED: "0" }, fixture.home);
   const plain = await snapshotFor(off, off.global, "pi", false);
   assert.doesNotMatch(plain.text, /Nested workspace memory/);
   assert.equal(plain.nestedChars, 0);
@@ -254,9 +254,9 @@ test("nested banks are listed in the snapshot and can be turned off", async () =
 test("a deep bank is only found when the depth allows it", async () => {
   const fixture = await makeFixture();
   await writeStore(join(fixture.root, "a", "b", "c", ".agents", "memory"), { notes: [] });
-  const shallow = createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  const shallow = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
   assert.equal((await summarize(shallow, false)).nested.length, 0);
 
-  const deep = createContext(fixture.root, { dirName: ".agents" }, { ...fixture.env, REMEMBER_NESTED_DEPTH: "3" }, fixture.home);
+  const deep = await createContext(fixture.root, { dirName: ".agents" }, { ...fixture.env, REMEMBER_NESTED_DEPTH: "3" }, fixture.home);
   assert.deepEqual((await summarize(deep, false)).nested.map((store) => store.rel), ["a/b/c"]);
 });

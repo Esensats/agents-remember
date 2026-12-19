@@ -38,13 +38,34 @@ provide them at runtime. Tested against DSH desktop **0.2.1-rc.3** (host package
 
 | Scope | Default path |
 |---|---|
-| Local | `<workspace>/.agents/memory` — shared with compatible agent adapters |
+| Local | `<project-root>/.agents/memory` — shared with compatible agent adapters |
 | Global | `$DSH_HOME/memory` — DSH-owned |
 
 Facts live in `MEMORY.md`; notes live in `notes/<date>-<slug>.md` with validated
 `description`, `memory-id`, `created-date`, and `last-modified-date` frontmatter.
 The `remember.json` marker records store format version 1. Updates and deletions
 produce recovery records for conflict-aware undo.
+
+Project memory uses the shared **`repo-shared`** root policy by default: a Git
+repository, its subdirectories and linked worktrees share the main working-tree
+bank; separate nested repositories and non-Git directories keep their own banks.
+Set `projectRootPolicy` to `worktree-isolated` to give a linked worktree its own
+bank, or `directory` to use the exact target directory. Unknown policy values
+are rejected with a clear error. An explicit `root` that is a Git working-tree
+root, is outside Git, or already has `.agents/memory` stays that exact
+directory. Existing stores are never moved, merged or deleted: if `repo-shared`
+ignores an older bank with content, `memory_status` reports both paths and
+distinguishes them. A linked-worktree bank stays reachable with
+`worktree-isolated` or its explicit root; a plain subdirectory bank is not kept
+by `worktree-isolated` and needs `directory` or its explicit root. To merge
+manually, back up both stores, copy or rewrite missing facts and notes, verify,
+then archive or remove the old directory yourself. `memory_migrate` only
+converts legacy `.pi/memory` with `pi-remember.json` and refuses an initialized
+target, so it cannot merge an existing `.agents/memory` bank. Nested discovery
+scans the resolved workspace root exactly, so explicit worktree and existing
+subdirectory banks do not scan an enclosing repository. Nested banks are discovered below the resolved project root
+and advertised with absolute canonical roots; mapped linked worktrees are
+skipped under `repo-shared`.
 
 The snapshot is injected once per session after the entering user message. A
 digest of the rendered bytes is stored in the message source, so a resumed or
@@ -88,8 +109,8 @@ Local writes create the project store on the first call, unless `autoInit` is
 `false`; then a write needs `memory_init` first. Reads never need it: a project
 store that does not exist yet reads as an empty section and hides global memory
 from nothing. Global memory needs no initialization either way. Optional `root`
-selects another existing workspace's local memory for that call; it does not
-change the session workspace or global memory. A memo ID identifies knowledge; a
+selects another existing workspace's local memory for that call; it follows the
+explicit-target rule and does not change the session workspace or global memory. A memo ID identifies knowledge; a
 recovery ID identifies an undo record. Read before updating and preserve
 unrelated content.
 
@@ -106,6 +127,7 @@ index are involved. Tool output is bounded and truncation is reported.
 | Option | Default |
 |---|---|
 | `dirName` | `.agents` (workspace configuration directory, not a store path) |
+| `projectRootPolicy` | `repo-shared` (`worktree-isolated` or `directory`) |
 | `nested` | `true` — list child workspaces that keep a bank |
 | `nestedDepth` | `2` — directory levels below the workspace |
 | `injectCharsNested` | `600` — budget of the nested section |

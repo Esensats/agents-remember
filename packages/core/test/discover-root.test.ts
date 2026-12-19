@@ -5,7 +5,9 @@ import { isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   advertiseRoot,
+  advertisedNestedScan,
   discoverNestedStores,
+  formatNestedStores,
   invalidateNestedScan,
 } from "../src/discover.ts";
 import { nestedBankReminder } from "../src/text.ts";
@@ -170,4 +172,47 @@ test("nested reminder: optional advertised root is absolute and legacy form stay
   assert.ok(advertised.includes(`memory_read({root: ${JSON.stringify(bank.root)}})`));
   assert.ok(isAbsolute(bank.root));
   assert.equal(advertised, nestedBankReminder(bank.rel, "1 fact, 1 note", advertiseRoot(bank)));
+});
+
+test("discovery root: rootIsResolved scans an explicit worktree or subdirectory bank without re-climbing", async (t) => {
+  const fixture = await conformanceFixture(t);
+  if (!fixture) return;
+  const { paths } = fixture;
+  await writeConformanceBank(join(paths.repoWt!, "nested-wt"), ["Worktree nested fact."]);
+  await writeConformanceBank(paths.repoSub!, ["Subdirectory bank fact."]);
+  await writeConformanceBank(join(paths.repoSub!, "child"), ["Subdirectory child fact."]);
+
+  const worktree = await discoverNestedStores(paths.repoWt!, {
+    dirName: ".agents",
+    rootIsResolved: true,
+    cacheTtlMs: 0,
+  });
+  assert.deepEqual(worktree.stores.map((store) => store.rel), ["nested-wt"]);
+  assert.equal(worktree.stores[0].root, join(paths.repoWt!, "nested-wt"));
+
+  // Without the resolved flag, repo-shared climbs to the enclosing repository.
+  const climbed = await discoverNestedStores(paths.repoWt!, {
+    dirName: ".agents",
+    cacheTtlMs: 0,
+  });
+  assert.ok(climbed.stores.some((store) => store.rel === "repos/nested"));
+  assert.ok(!climbed.stores.some((store) => store.rel === "nested-wt"));
+
+  const subdir = await discoverNestedStores(paths.repoSub!, {
+    dirName: ".agents",
+    rootIsResolved: true,
+    cacheTtlMs: 0,
+  });
+  assert.deepEqual(subdir.stores.map((store) => store.rel), ["child"]);
+  const withoutResolved = await discoverNestedStores(paths.repoSub!, {
+    dirName: ".agents",
+    cacheTtlMs: 0,
+  });
+  assert.ok(withoutResolved.stores.some((store) => store.rel === "repos/nested"));
+  assert.ok(!withoutResolved.stores.some((store) => store.rel === "child"));
+
+  const advertised = advertisedNestedScan(subdir);
+  assert.ok(advertised);
+  const text = formatNestedStores(advertised!, { maxChars: 600 });
+  assert.ok(text.includes(`child (${join(paths.repoSub!, "child")}) — 1 fact, 0 notes`), text);
 });

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
+  advertisedNestedScan,
   appendEntry,
   assertCurrentStoreVersion,
   buildSnapshot,
@@ -21,13 +22,13 @@ import {
   readMemoryText,
   readMemo,
   resolveNotePath,
-  resolveWorkspaceStores,
   restoreEntry,
   ROOT_PARAMETER_TEXT,
   SCOPE_READ_TEXT,
   SCOPE_WRITE_TEXT,
   SUPERSEDES_PARAMETER_TEXT,
   searchStores,
+  shadowWarnings,
   statMemory,
   TOOL_COPY,
   resolveSupersedes,
@@ -42,6 +43,7 @@ import {
   updateMemo,
   validNoteSlug,
   workspaceAccessError,
+  workspaceRootOf,
   writeNote,
   type MemoryEntry,
   type NestedScan,
@@ -52,7 +54,13 @@ import {
   stateFromCatalogue,
 } from "@seangle/remember-core";
 import { detectMigrations, migrate, type MigrationReport } from "@seangle/remember-migrators";
-import { globalDirectory, storesFor, type RememberConfig } from "./context.ts";
+import {
+  globalDirectory,
+  projectRootPolicyOf,
+  storesFor,
+  type RememberConfig,
+  type ResolvedStores,
+} from "./context.ts";
 
 const READ_CAP = { maxBytes: 20_000, maxLines: 400 };
 const NOTE_CAP = { maxBytes: 30_000, maxLines: 600 };
@@ -183,7 +191,9 @@ export function formatReport(report: MigrationReport & { plan?: { source: string
   return lines.join("\n");
 }
 
-export async function statusText(stores: Record<Scope, StorePaths>, config: RememberConfig, cwd: string): Promise<string> {
+export async function statusText(resolved: ResolvedStores, config: RememberConfig): Promise<string> {
+  const stores = resolved.stores;
+  const root = resolved.root;
   const lines: string[] = [];
   for (const scope of ["global", "local"] as const) {
     const stat = await statMemory(stores[scope]);
@@ -191,13 +201,16 @@ export async function statusText(stores: Record<Scope, StorePaths>, config: Reme
       ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s)`
       : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}`);
   }
-  const snapshot = await snapshotFor(stores, config, basename(cwd), cwd);
-  lines.push(`injected snapshot (current session: ${cwd}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
+  for (const warning of shadowWarnings(resolved.shadows, stores.local.dir)) {
+    lines.push(`warning: ${warning}`);
+  }
+  const snapshot = await snapshotFor(stores, config, basename(root), root);
+  lines.push(`injected snapshot (current session: ${resolved.target}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
   lines.push(`the session keeps its first snapshot and receives later changes as <system_reminder> messages, ${config.deltaChars} chars each at most`);
-  lines.push(`config: dirName=${config.dirName}, autoInject=${config.autoInject ? "on" : "off"}, autoInit=${config.autoInit ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
-  const scan = config.nested ? await nestedFor(cwd, config) : undefined;
+  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${projectRootPolicyOf(config)}, autoInject=${config.autoInject ? "on" : "off"}, autoInit=${config.autoInit ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
+  const scan = config.nested ? await nestedFor(root, config) : undefined;
   if (config.nested) {
-    lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${cwd}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
+    lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${root}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
       `${scan?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
     for (const store of scan?.stores ?? []) {
       lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile})`);
@@ -208,12 +221,14 @@ export async function statusText(stores: Record<Scope, StorePaths>, config: Reme
   return lines.join("\n");
 }
 
-/** Scan the workspace's children for banks of their own; never throws. */
-export async function nestedFor(cwd: string, config: RememberConfig): Promise<NestedScan | undefined> {
+/** Scan the canonical workspace root's children for banks of their own; never throws. */
+export async function nestedFor(root: string, config: RememberConfig): Promise<NestedScan | undefined> {
   if (!config.nested) return undefined;
-  return discoverNestedStores(cwd, {
+  return discoverNestedStores(root, {
     dirName: config.dirName,
     depth: config.nestedDepth,
+    policy: projectRootPolicyOf(config),
+    rootIsResolved: true,
   });
 }
 
@@ -229,7 +244,7 @@ export interface SnapshotInputs {
 export async function readSnapshotInputs(
   stores: Record<Scope, StorePaths>,
   config: RememberConfig,
-  cwd: string,
+  _cwd: string,
 ): Promise<SnapshotInputs> {
   const read = async (store: StorePaths) => {
     try {
@@ -239,16 +254,17 @@ export async function readSnapshotInputs(
       return null;
     }
   };
+  const root = workspaceRootOf(stores.local);
   const [globalCatalogue, localCatalogue, nested] = await Promise.all([
     read(stores.global),
     read(stores.local),
-    nestedFor(cwd, config),
+    nestedFor(root, config),
   ]);
   const local = localCatalogue ?? { text: "", facts: [], notes: [] };
   return {
     globalText: globalCatalogue?.text ?? "",
     localText: local.text,
-    state: stateFromCatalogue(local, nested),
+    state: stateFromCatalogue(local, advertisedNestedScan(nested)),
     nested,
   };
 }
@@ -263,7 +279,7 @@ export function renderSnapshot(
     maxGlobalChars: config.injectCharsGlobal,
     maxLocalChars: config.injectCharsLocal,
     maxNestedChars: config.injectCharsNested,
-  }, inputs.nested);
+  }, advertisedNestedScan(inputs.nested));
 }
 
 /** Map the model-facing tools onto the host-agnostic engine. */
@@ -273,11 +289,10 @@ export function toolSpecs(ctx: ToolContext) {
   /** Resolve stores for one call without changing the session's injected memory. */
   const targetStores = async (root: string | undefined, scopes: Scope[], exec: ToolExec) => {
     const base = await ctx.cwdOf(exec);
-    if (!scopes.includes("local")) {
-      return { status: "resolved" as const, root: base, stores: storesFor(base, ctx.config) };
-    }
     // Relative roots resolve against the session workspace, never process.cwd().
-    return resolveWorkspaceStores(base, globalDirectory(ctx.config), ctx.config.dirName, root);
+    return scopes.includes("local")
+      ? storesFor(base, ctx.config, root !== undefined ? { root } : {})
+      : storesFor(base, ctx.config);
   };
 
   /**
@@ -663,7 +678,7 @@ export function toolSpecs(ctx: ToolContext) {
       async execute(args: { root?: string }, exec: ToolExec) {
         const target = await targetStores(args.root, ["local"], exec);
         if (target.status === "error") return { text: target.message };
-        return { text: await statusText(target.stores, ctx.config, target.root) };
+        return { text: await statusText(target, ctx.config) };
       },
     },
     {
@@ -677,7 +692,9 @@ export function toolSpecs(ctx: ToolContext) {
       },
       async execute(args: { source?: string; target?: string; dryRun?: boolean; root?: string }, exec: ToolExec) {
         const base = await ctx.cwdOf(exec);
-        const cwd = args.root?.trim() ? resolve(base, expandHome(args.root.trim())) : base;
+        const resolved = await storesFor(base, ctx.config, args.root !== undefined ? { root: args.root } : {});
+        if (resolved.status === "error") return { text: resolved.message };
+        const cwd = resolved.root;
         const explicit = Boolean(args.source?.trim() || args.target?.trim());
         let source = args.source?.trim() ? resolve(cwd, expandHome(args.source.trim())) : legacySource(cwd);
         let target = args.target?.trim() ? resolve(cwd, expandHome(args.target.trim())) : join(cwd, ctx.config.dirName, "memory");

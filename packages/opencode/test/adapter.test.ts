@@ -5,7 +5,12 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { after, describe, test } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
+import {
+  createProjectRootConformanceFixture,
+  gitAvailable,
+  writeConformanceBank,
+} from "../../core/test/fixtures/project-root-conformance.ts";
 
 // The adapter, core and migrators run unchanged against real temporary files.
 // Unless testing an isolated tarball installation, core and migrators are
@@ -512,7 +517,7 @@ describe("injection", () => {
 
     const [system] = await host.inject();
     assert.match(system.text, /## Nested workspace memory/);
-    assert.match(system.text, /- repos\/petri — 1 fact, 0 notes/);
+    assert.match(system.text, /- repos\/petri \(.+repos\/petri\) — 1 fact, 0 notes/);
     assert.doesNotMatch(system.text, /child fact/);
     assert.match(success(await host.call("memory_status", {})), /nested: 1 bank\(s\) below/);
   });
@@ -644,5 +649,170 @@ describe("facts: similar warning and supersedes", () => {
     assert.doesNotMatch(await readFile(memoryFile(root), "utf8"), /Deploy target is production server\./);
     assert.match(success(await host.call("memory_forget", { text: oldId })), /No entries matching/);
     assert.match(success(await host.call("memory_restore", { recoveryId: forgetRecovery })), /Restored 1/);
+  });
+});
+
+describe("project root policy", () => {
+  async function conformance(t: TestContext, options: Record<string, unknown> = {}) {
+    if (!(await gitAvailable())) {
+      t.skip("git is not available for conformance fixture setup");
+      return null;
+    }
+    const base = await workspace();
+    const { paths } = await createProjectRootConformanceFixture(base);
+    const globalDir = typeof options.globalDir === "string" ? options.globalDir : join(base, "global-store");
+    const host = fakeHost(paths.repo!, { ...options, globalDir });
+    await adapter.setup(host.ctx);
+    return { host, paths, base, globalDir };
+  }
+
+  test("repo-shared maps repo, subdirectory and linked worktree; advertises absolute nested roots", async (t) => {
+    const setup = await conformance(t);
+    if (!setup) return;
+    const { host: configured, paths, globalDir } = setup;
+    const repoMemory = join(paths.repo!, ".agents", "memory");
+    const wtMemory = join(paths.repoWt!, ".agents", "memory");
+    const wtBefore = await readFile(join(wtMemory, "MEMORY.md"));
+
+    configured.sessions.set("ses_test", paths.repoSub!);
+    const status = success(await configured.call("memory_status", {}));
+    assert.ok(status.includes(`local: ${join(repoMemory, "MEMORY.md")}`), status);
+    assert.match(status, /2 facts/);
+    const read = success(await configured.call("memory_read", { scope: "local" }));
+    assert.match(read, /Repository fact one/);
+    assert.doesNotMatch(read, /Isolated worktree fact/);
+
+    // Explicit subdirectory follows repo-shared; explicit worktree root stays itself.
+    assert.match(success(await configured.call("memory_write", {
+      root: paths.repoSub!,
+      content: "Explicit subdirectory fact.",
+    })), /Saved to local memory/);
+    assert.match(await readFile(join(repoMemory, "MEMORY.md"), "utf8"), /Explicit subdirectory fact/);
+    assert.doesNotMatch(await readFile(join(wtMemory, "MEMORY.md"), "utf8"), /Explicit subdirectory fact/);
+    const wtRead = success(await configured.call("memory_read", { root: paths.repoWt!, scope: "local" }));
+    assert.match(wtRead, /Isolated worktree fact/);
+    assert.doesNotMatch(wtRead, /Repository fact one/);
+
+    // Session inside the linked worktree maps canonical and reports both paths.
+    configured.sessions.set("ses_test", paths.repoWt!);
+    const wtStatus = success(await configured.call("memory_status", {}));
+    assert.ok(wtStatus.includes(join(repoMemory, "MEMORY.md")), wtStatus);
+    assert.match(wtStatus, /warning: .*ignored by the repo-shared policy/);
+    assert.ok(wtStatus.includes(wtMemory), wtStatus);
+    assert.ok(wtStatus.includes(`canonical project bank is ${repoMemory}`), wtStatus);
+    assert.deepEqual(await readFile(join(wtMemory, "MEMORY.md")), wtBefore);
+
+    // Snapshot advertises absolute canonical nested roots; advertised root reads the bank.
+    configured.sessions.set("ses_test", paths.repoSub!);
+    const [system] = await configured.inject();
+    assert.match(system.text, /## Nested workspace memory/);
+    assert.ok(system.text.includes(`repos/nested (${paths.nestedRepo})`), system.text);
+    assert.ok(system.text.includes(`tools/bank (${paths.nestedNonGit})`), system.text);
+    assert.doesNotMatch(system.text, /\bwt \(/);
+    assert.match(success(await configured.call("memory_read", { root: paths.nestedRepo!, scope: "local" })), /Nested repository fact/);
+    assert.match(success(await configured.call("memory_read", { root: paths.nestedNonGit!, scope: "local" })), /Non-Git bank fact one/);
+
+    // Relative explicit roots from repo and repo/sub reach the exact nested banks.
+    configured.sessions.set("ses_test", paths.repo!);
+    assert.match(success(await configured.call("memory_read", { root: "repos/nested", scope: "local" })), /Nested repository fact/);
+    assert.match(success(await configured.call("memory_read", { root: "tools/bank", scope: "local" })), /Non-Git bank fact one/);
+    configured.sessions.set("ses_test", paths.repoSub!);
+    assert.match(success(await configured.call("memory_read", { root: "../../repos/nested", scope: "local" })), /Nested repository fact/);
+    assert.match(success(await configured.call("memory_read", { root: "../../tools/bank", scope: "local" })), /Non-Git bank fact two/);
+
+    // Global path stays independent of project root resolution.
+    assert.match(success(await configured.call("memory_write", { scope: "global", content: "Shared global fact." })), /Saved to global memory/);
+    configured.sessions.set("ses_test", paths.repoWt!);
+    assert.match(success(await configured.call("memory_read", { scope: "global" })), /Shared global fact/);
+    assert.match(await readFile(join(globalDir, "MEMORY.md"), "utf8"), /Shared global fact/);
+  });
+
+  test("policy switch keeps a linked worktree isolated and directory uses the target", async (t) => {
+    const isolated = await conformance(t, { projectRootPolicy: "worktree-isolated" });
+    if (!isolated) return;
+    const { host, paths } = isolated;
+    host.sessions.set("ses_test", paths.repoWt!);
+    const status = success(await host.call("memory_status", {}));
+    assert.ok(status.includes(`local: ${join(paths.repoWt!, ".agents", "memory", "MEMORY.md")}`), status);
+    assert.match(status, /projectRootPolicy=worktree-isolated/);
+    assert.match(success(await host.call("memory_read", { scope: "local" })), /Isolated worktree fact/);
+    assert.doesNotMatch((await host.inject())[0].text, /warning: .*ignored by/);
+    host.sessions.set("ses_test", paths.repo!);
+    assert.ok((await host.inject())[0].text.includes(`wt (${paths.repoWt})`));
+
+    const directory = await conformance(t, { projectRootPolicy: "directory" });
+    if (!directory) return;
+    const { host: dirHost, paths: dirPaths } = directory;
+    dirHost.sessions.set("ses_test", dirPaths.repoSub!);
+    assert.match(success(await dirHost.call("memory_write", { content: "Directory policy fact." })), /Saved to local memory/);
+    assert.match(await readFile(memoryFile(dirPaths.repoSub!), "utf8"), /Directory policy fact/);
+    assert.doesNotMatch(await readFile(memoryFile(dirPaths.repo!), "utf8"), /Directory policy fact/);
+  });
+
+  test("existing banks remain byte-identical and resolution creates nothing", async (t) => {
+    const setup = await conformance(t);
+    if (!setup) return;
+    const { host, paths } = setup;
+    const files = [
+      join(paths.repo!, ".agents", "memory", "MEMORY.md"),
+      join(paths.repoWt!, ".agents", "memory", "MEMORY.md"),
+      join(paths.nestedRepo!, ".agents", "memory", "MEMORY.md"),
+      join(paths.nestedNonGit!, ".agents", "memory", "MEMORY.md"),
+    ];
+    const before = await Promise.all(files.map((file) => readFile(file)));
+    host.sessions.set("ses_test", paths.repoWt!);
+    await host.call("memory_status", {});
+    await host.call("memory_read", { scope: "local" });
+    await host.inject();
+    for (let index = 0; index < files.length; index++) {
+      assert.deepEqual(await readFile(files[index]), before[index], `${files[index]} stays byte-identical`);
+    }
+    assert.equal(existsSync(join(paths.repoSub!, ".agents")), false);
+    assert.equal(existsSync(join(paths.plain!, ".agents")), false);
+  });
+
+  test("configuration rejects an unknown project root policy", async () => {
+    const contextUrl = packageRoot
+      ? pathToFileURL(join(packageRoot, "node_modules/@seangle/opencode-remember/dist/context.js")).href
+      : new URL("../src/context.ts", import.meta.url).href;
+    const { loadConfig } = await import(contextUrl);
+    assert.equal(loadConfig({}).projectRootPolicy, "repo-shared");
+    assert.equal(loadConfig({ projectRootPolicy: "directory" }).projectRootPolicy, "directory");
+    assert.throws(
+      () => loadConfig({ projectRootPolicy: "bogus" }),
+      /Unknown project root policy: "bogus"/,
+    );
+  });
+
+  test("explicit worktree and existing subdirectory roots keep their own nested scan", async (t) => {
+    const setup = await conformance(t);
+    if (!setup) return;
+    const { host, paths } = setup;
+    await writeConformanceBank(join(paths.repoWt!, "repos", "wt-bank"), ["Worktree nested fact."]);
+    await writeConformanceBank(paths.repoSub!, ["Subdirectory bank fact."]);
+    await writeConformanceBank(join(paths.repoSub!, "child-bank"), ["Subdirectory child fact."]);
+    host.sessions.set("ses_test", paths.repo!);
+
+    const wtStatus = success(await host.call("memory_status", { root: paths.repoWt! }));
+    assert.ok(wtStatus.includes(`local: ${join(paths.repoWt!, ".agents", "memory", "MEMORY.md")}`), wtStatus);
+    assert.ok(wtStatus.includes(`below ${paths.repoWt}`), wtStatus);
+    assert.ok(wtStatus.includes("repos/wt-bank"), wtStatus);
+    assert.doesNotMatch(wtStatus, /repos\/nested/);
+    assert.doesNotMatch(wtStatus, /tools\/bank/);
+
+    const subStatus = success(await host.call("memory_status", { root: paths.repoSub! }));
+    assert.ok(subStatus.includes(`local: ${join(paths.repoSub!, ".agents", "memory", "MEMORY.md")}`), subStatus);
+    assert.ok(subStatus.includes(`below ${paths.repoSub}`), subStatus);
+    assert.ok(subStatus.includes("child-bank"), subStatus);
+    assert.doesNotMatch(subStatus, /repos\/nested/);
+    assert.doesNotMatch(subStatus, /tools\/bank/);
+    assert.match(success(await host.call("memory_read", { root: paths.repoSub!, scope: "local" })), /Subdirectory bank fact/);
+
+    host.sessions.set("ses_test", paths.repoSub!);
+    const shadowed = success(await host.call("memory_status", {}));
+    assert.match(shadowed, /warning: existing subdirectory memory bank/);
+    assert.match(shadowed, /worktree-isolated does not keep subdirectory banks/);
+    assert.match(shadowed, /directory project-root policy/);
+    assert.match(shadowed, /memory_migrate only converts legacy \.pi\/memory/);
   });
 });

@@ -1,12 +1,12 @@
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import {
-  assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
-  parseNote, readCatalogue, readMemo, readMemoryText, readNotes, readStoreVersion, resolveNotePath,
-  resolveStores, searchStores, statMemory, storeHasContent, supersededBy, supersedesIds,
-  type MemoryEntry, type NestedScan, type NoteMetadata, type Scope, type SearchHit, type StorePaths,
+  advertisedNestedScan, assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
+  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreVersion, resolveNotePath,
+  resolveProjectStores, searchStores, shadowWarnings, statMemory, storeHasContent, supersededBy, supersedesIds,
+  type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type Scope, type SearchHit, type ShadowedBank, type StorePaths,
 } from "@seangle/remember-core";
 import type { ScopeFilter } from "./args.ts";
 
@@ -95,7 +95,10 @@ export interface CandidateStatus extends GlobalCandidate {
 
 export interface Context {
   root: string;
+  target: string;
   dirName: string;
+  projectRootPolicy: ProjectRootPolicy;
+  shadowed: ShadowedBank[];
   local: StorePaths;
   /** Resolved global store for scoped operations, when unambiguous. */
   global: StorePaths | null;
@@ -110,32 +113,35 @@ export interface Context {
   nested: { on: boolean; depth: number };
 }
 
-function canonicalRoot(cwd: string, root: string | undefined, home: string): string {
-  const input = root === undefined ? cwd : root.startsWith("~") ? expandHome(root, home) : root;
-  if (!input.trim()) throw new CliError("Workspace root must not be blank.");
-  let canonical: string;
-  try {
-    canonical = realpathSync(resolve(cwd, input));
-    if (!statSync(canonical).isDirectory()) throw new CliError(`Workspace root is not a directory: ${canonical}.`);
-  } catch (error) {
-    if (error instanceof CliError) throw error;
-    throw new CliError(`Cannot resolve workspace root ${JSON.stringify(input)}: ${errorMessage(error)}`);
-  }
-  return canonical;
-}
-
 /**
  * Resolve the workspace store, the global store (explicit, discovered, absent
  * or ambiguous), and the injection budgets. Reads only; nothing is created.
  */
-export function createContext(
+export async function createContext(
   cwd: string,
-  options: { root?: string; dirName: string; globalDir?: string },
+  options: { root?: string; dirName: string; globalDir?: string; projectRootPolicy?: ProjectRootPolicy },
   env: NodeJS.ProcessEnv = process.env,
   home = homedir(),
-): Context {
-  const root = canonicalRoot(cwd, options.root, home);
-  const local = resolveStores(root, absentStore("global", root, options.dirName).dir, options.dirName).local;
+): Promise<Context> {
+  let policy: ProjectRootPolicy;
+  try {
+    policy = parseProjectRootPolicy(options.projectRootPolicy);
+  } catch (error) {
+    throw new CliError(errorMessage(error));
+  }
+  const rootOption = options.root !== undefined
+    ? { root: options.root.startsWith("~") ? expandHome(options.root, home) : options.root, explicit: true }
+    : {};
+  const placeholderGlobal = join(cwd, ".remember-global-placeholder");
+  const resolved = await resolveProjectStores(cwd, placeholderGlobal, options.dirName, {
+    policy,
+    ...rootOption,
+  });
+  if (resolved.status === "error") throw new CliError(resolved.message);
+  const root = resolved.root;
+  const target = resolved.target;
+  const shadowed = resolved.shadows;
+  const local = resolved.stores.local;
   const budgets = {
     global: intFromEnv(env, "REMEMBER_INJECT_CHARS_GLOBAL", 3000),
     local: intFromEnv(env, "REMEMBER_INJECT_CHARS_LOCAL", 3000),
@@ -157,7 +163,7 @@ export function createContext(
     const paths = makeStore("global", dir);
     const candidate = { label: "global", dir, paths, present: storePresent(dir) };
     return {
-      root, dirName: options.dirName, local,
+      root, target, dirName: options.dirName, projectRootPolicy: policy, shadowed, local,
       global: paths, globalLabel: "global", ambiguousGlobal: false, explicitGlobal: true,
       candidates: [candidate], stores: { local, global: paths }, budgets, nested,
     };
@@ -175,7 +181,7 @@ export function createContext(
   const present = candidates.filter((candidate) => candidate.present);
   const chosen = present.length === 1 ? present[0] : null;
   return {
-    root, dirName: options.dirName, local,
+    root, target, dirName: options.dirName, projectRootPolicy: policy, shadowed, local,
     global: chosen?.paths ?? null, globalLabel: chosen?.label ?? null,
     ambiguousGlobal: present.length > 1, explicitGlobal: false,
     candidates,
@@ -246,7 +252,12 @@ async function catalogueFor(store: StorePaths, label: string): Promise<{ text: s
 /** Child workspaces that keep a bank of their own, as the adapters find them. */
 export async function nestedFor(ctx: Context): Promise<NestedScan | undefined> {
   if (!ctx.nested.on) return undefined;
-  return discoverNestedStores(ctx.root, { dirName: ctx.dirName, depth: ctx.nested.depth });
+  return discoverNestedStores(ctx.root, {
+    dirName: ctx.dirName,
+    depth: ctx.nested.depth,
+    policy: ctx.projectRootPolicy,
+    rootIsResolved: true,
+  });
 }
 
 /** One line per nested bank, for the summary view. */
@@ -276,7 +287,7 @@ export async function snapshotFor(
     maxLocalChars: ctx.budgets.local,
     maxNestedChars: ctx.budgets.nested,
     wrap,
-  }, nested);
+  }, advertisedNestedScan(nested));
   return {
     globalLabel,
     text: snapshot.text,
@@ -287,7 +298,11 @@ export async function snapshotFor(
     globalBudget: ctx.budgets.global,
     localBudget: ctx.budgets.local,
     nestedBudget: ctx.budgets.nested,
-    warnings: [global.warning, local.warning].filter((warning): warning is string => warning !== null),
+    warnings: [
+      ...shadowWarnings(ctx.shadowed, ctx.local.dir),
+      global.warning,
+      local.warning,
+    ].filter((warning): warning is string => warning !== null),
   };
 }
 
@@ -361,7 +376,10 @@ export async function summarize(ctx: Context, wrap = true): Promise<StoreSummary
   const snapshots = await Promise.all(targets.map((candidate) =>
     snapshotFor(ctx, candidate.paths, candidate.label, wrap)));
   const scan = await nestedFor(ctx);
-  const warnings = [local, ...candidates].flatMap(storeWarning);
+  const warnings = [
+    ...shadowWarnings(ctx.shadowed, ctx.local.dir),
+    ...[local, ...candidates].flatMap(storeWarning),
+  ];
   if (ctx.ambiguousGlobal) {
     warnings.push(`several global stores found (${present.map((candidate) => candidate.label).join(", ")}); scoped commands need --global-dir`);
   }
@@ -426,7 +444,7 @@ export async function loadListing(ctx: Context, filter: ScopeFilter): Promise<Li
   const facts: FactView[] = [];
   const notes: NoteView[] = [];
   const missing: MissingNoteView[] = [];
-  const warnings: string[] = [];
+  const warnings: string[] = [...shadowWarnings(ctx.shadowed, ctx.local.dir)];
   const stores: StoreInfo[] = [];
 
   if (ctx.ambiguousGlobal && filter !== "local") {

@@ -31,6 +31,15 @@ test("flags before and after the command", () => {
 test("env supplies dir name and global directory", () => {
   const args = parseArgs([], { REMEMBER_DIR_NAME: ".remember" });
   assert.equal(args.dirName, ".remember");
+  assert.equal(args.projectRootPolicy, "repo-shared");
+});
+
+test("project root policy comes from flag or environment", () => {
+  assert.equal(parseArgs(["--project-root-policy", "worktree-isolated"]).projectRootPolicy, "worktree-isolated");
+  assert.equal(parseArgs(["--project-root-policy=directory"]).projectRootPolicy, "directory");
+  assert.equal(parseArgs([], { REMEMBER_PROJECT_ROOT_POLICY: "directory" }).projectRootPolicy, "directory");
+  assert.throws(() => parseArgs(["--project-root-policy", "bogus"]), /Unknown project root policy: "bogus"/);
+  assert.throws(() => parseArgs([], { REMEMBER_PROJECT_ROOT_POLICY: "bogus" }), /Unknown project root policy: "bogus"/);
 });
 
 test("-- terminates flag parsing", () => {

@@ -33,6 +33,7 @@ recoverable because they are never performed here.
 Options
   --scope <global|local|both>   initial scope (default: both)
   --root <dir>                  workspace root (default: current directory)
+  --project-root-policy <p>     repo-shared (default), worktree-isolated, directory
   --dir-name <name>             per-workspace store directory (default: .agents)
   --global-dir <dir>            explicit global store, e.g. ~/.pi/agent/memory
   --limit <n>                   search hits (default: 20)
@@ -42,11 +43,11 @@ Options
   --stats                       print snapshot sizes to stderr
 
 Environment
-  REMEMBER_DIR_NAME, REMEMBER_GLOBAL_DIR,
+  REMEMBER_DIR_NAME, REMEMBER_GLOBAL_DIR, REMEMBER_PROJECT_ROOT_POLICY,
   REMEMBER_INJECT_CHARS_GLOBAL, REMEMBER_INJECT_CHARS_LOCAL
 
 Store locations
-  local   <root>/<dir-name>/memory             (.agents/memory by default)
+  local   <project-root>/<dir-name>/memory     (.agents/memory by default)
   global  discovered from ~/.pi/agent/memory, ~/.agents/memory,
           $XDG_DATA_HOME/opencode/memory and $DSH_HOME/memory, or --global-dir
 
@@ -94,7 +95,7 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const ctx = createContext(process.cwd(), args, process.env);
+  const ctx = await createContext(process.cwd(), args, process.env);
   if (ctx.ambiguousGlobal && (args.command === "show" || args.command === "search" || args.command === "browse")) {
     printWarnings(["several global stores found; using local memory only (pass --global-dir)"]);
   }

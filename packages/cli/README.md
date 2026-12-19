@@ -42,7 +42,8 @@ Common options:
 | Option | Meaning |
 |--------|---------|
 | `--scope global\|local\|both` | Which store to read (default `both`) |
-| `--root <dir>` | Workspace root instead of the current directory |
+| `--root <dir>` | Explicit workspace target instead of the current directory |
+| `--project-root-policy <p>` | `repo-shared` (default), `worktree-isolated`, or `directory` |
 | `--dir-name <name>` | Per-workspace store directory (default `.agents`) |
 | `--no-nested` | Leave child workspaces with a bank out of `snapshot` and `summary` |
 | `--nested-depth <n>` | Directory levels below the root to look at (1–8, default 2) |
@@ -57,8 +58,26 @@ Common options:
 
 | Scope | Path |
 |-------|------|
-| local | `<root>/<dir-name>/memory` — `.agents/memory` by default |
+| local | `<project-root>/<dir-name>/memory` — `.agents/memory` by default |
 | global | discovered, or `--global-dir` |
+
+The local path uses the shared project-root policy (`repo-shared` by default):
+repository subdirectories and linked worktrees map to the main repository's bank,
+while separate nested repositories and non-Git directories stay separate. Set
+`--project-root-policy worktree-isolated` or `directory` to change it; unknown
+values are rejected with a clear error. An explicit `--root` that is a Git
+working-tree root, outside Git, or already has a bank stays that directory, and
+its nested scan covers that exact root rather than an enclosing repository.
+Existing stores are read only and never moved or merged. If `repo-shared`
+ignores an older bank with content, `summary`, `ls` and `snapshot` warnings
+report both paths and distinguish the cases: a linked-worktree bank needs
+`worktree-isolated` or its explicit root, while a subdirectory bank is not kept
+by `worktree-isolated` and needs `directory` or its explicit root. Manual merge
+means backing up both stores, copying or rewriting missing facts and notes,
+verifying them, then archiving or removing the old directory yourself;
+`memory_migrate` cannot merge two `.agents/memory` stores. Nested-bank snapshot
+lines include the advertised absolute canonical root next to the relative label
+so they can be passed back to an adapter's `root` parameter.
 
 Global discovery probes the harness-owned stores and never merges them:
 
@@ -73,7 +92,8 @@ own snapshot sizes. Existing but unmarked stores are reported as *needs
 migration* instead of being silently rendered.
 
 Environment: `REMEMBER_DIR_NAME`, `REMEMBER_GLOBAL_DIR`,
-`REMEMBER_INJECT_CHARS_GLOBAL`, `REMEMBER_INJECT_CHARS_LOCAL`.
+`REMEMBER_PROJECT_ROOT_POLICY`, `REMEMBER_INJECT_CHARS_GLOBAL`,
+`REMEMBER_INJECT_CHARS_LOCAL`.
 
 ## Browse
 
