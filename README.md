@@ -162,6 +162,14 @@ stored result, including whitespace). Memo ID, timestamp, `pin` token, trailing
 whitespace and the rest of the file stay byte-identical, and the recovery format
 is unchanged, so `memory_restore` restores the earlier line exactly.
 
+`forgetMemo(store, id, queue?)` removes one memo by its exact eight-hex
+metadata ID, never by text or metadata substring. Only that fact block or note
+file (and matching index entry) is removed, so neighbors that cite the ID or
+keep a stale `supersedes` link stay byte-identical. Malformed, missing and
+duplicate IDs return an error with no change. Removal uses the existing
+`kind: "forget"` recovery record and one revision bump; undo restores only
+that memo.
+
 A saved fact also reports up to three similar existing facts in the same scope
 without blocking the write. Similarity uses Unicode-aware token containment
 (NFKC normalization; Cyrillic and CJK facts included, with CJK runs compared as

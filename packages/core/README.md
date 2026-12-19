@@ -75,6 +75,23 @@ preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validate
 the shared adapter arguments, including an optional `supersedes` array of
 eight-hex memo IDs (duplicates are removed; `[]` clears links).
 
+`forgetMemo(store, id, queue?)` removes exactly one fact or note by its
+eight-hex metadata ID (`parseMemoId`); it never matches text or metadata
+substrings. For a fact it removes only that metadata comment and fact line,
+keeping every other byte of `MEMORY.md` intact, so neighbors that cite the ID
+in text or metadata or keep a stale `supersedes` link stay byte-identical.
+For a note it removes only that note file and any matching `MEMORY.md` index
+entry, leaving other files untouched. It returns a `ForgetMemoResult`:
+`{ status: "forgotten", removed, recoveryId }` on success, or
+`{ status: "error", message, removed: [], recoveryId: null }` for malformed
+IDs (`Invalid memo ID...`), missing IDs (`No entry or note with id <id>.`) and
+duplicate IDs (ambiguous; a note and its own index entry count as one memo).
+Successful removal runs under the store lock and the note queue, writes the
+existing `kind: "forget"` recovery record for only the removed entry or note,
+and bumps `.revision` once. Errors, duplicates and missing targets change
+nothing and do not bump the revision; `restoreEntry` restores that entry or
+note.
+
 `findSimilarFacts` ranks existing same-scope facts for a candidate without
 reading note bodies or returning note references. It uses Unicode-aware
 normalization consistent with the search tokenizer (NFKC, Unicode letters,

@@ -773,6 +773,150 @@ export async function forgetEntries(
     return forgetLocked(0);
   });
 }
+/** The exact bracketed eight-hex ID slot in an entry's metadata comment. */
+function metadataSlotId(entry: MemoryEntry): MemoId | null {
+  const inner = commentInner(entry.meta);
+  if (inner === null) return null;
+  const match = /(?:^|\s)\[([a-f0-9]{8})\](?=\s|$)/i.exec(inner);
+  return match ? parseMemoId(match[1]) : null;
+}
+
+/** Bytes of one entry block: its metadata comment line (if any) and fact line, with the fact line ending. */
+function entryBlockSpan(
+  text: string,
+  span: { start: number; end: number; metaStart?: number },
+): { start: number; end: number } {
+  let start = span.start;
+  if (span.metaStart !== undefined) {
+    const newline = text.lastIndexOf("\n", span.metaStart - 1);
+    start = newline === -1 ? 0 : newline + 1;
+  }
+  let end = span.end;
+  if (text.startsWith("\r\n", end)) end += 2;
+  else if (text[end] === "\n") end += 1;
+  return { start, end };
+}
+
+function removeEntryBlock(
+  text: string,
+  span: { start: number; end: number; metaStart?: number },
+): string {
+  const block = entryBlockSpan(text, span);
+  return text.slice(0, block.start) + text.slice(block.end);
+}
+
+export type ForgetMemoResult =
+  | { status: "forgotten"; removed: MemoryEntry[]; recoveryId: string }
+  | { status: "error"; message: string; removed: MemoryEntry[]; recoveryId: null };
+
+function forgetMemoError(message: string): ForgetMemoResult {
+  return { status: "error", message, removed: [], recoveryId: null };
+}
+
+async function publishForgetMemo(
+  store: StorePaths,
+  handle: StoreLockHandle,
+  options: {
+    entries: MemoryEntry[];
+    memoryNext?: string;
+    notes?: { rel: string; text: string; mode: number }[];
+    notePath?: string;
+  },
+): Promise<ForgetMemoResult> {
+  const recoveryId = randomUUID().slice(0, 8);
+  const record = {
+    id: recoveryId,
+    scope: store.scope,
+    timestamp: minuteStamp(),
+    kind: "forget",
+    entries: options.entries,
+    ...(options.notes === undefined ? {} : { notes: options.notes }),
+  };
+  await commitWithRevision(handle, store, async () => {
+    await ensureRecoveryDirectory(store);
+    const recordPath = join(store.recoveryDir, `${recoveryId}.json`);
+    await createFileExclusive(recordPath, JSON.stringify(record, null, 2));
+    try {
+      if (options.memoryNext !== undefined) await replaceFile(store.memoryFile, options.memoryNext);
+      if (options.notePath !== undefined) await rm(options.notePath);
+    } catch (error) {
+      try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
+      throw error;
+    }
+  });
+  return { status: "forgotten", removed: options.entries, recoveryId };
+}
+
+/**
+ * Forget exactly one fact or note by its eight-hex metadata ID. Other facts
+ * that cite the ID in text or metadata, including supersedes links, stay
+ * byte-identical. Duplicate IDs, unknown IDs and malformed IDs change nothing.
+ */
+export async function forgetMemo(
+  store: StorePaths,
+  id: string,
+  queue: MutationQueue = async (_path, operation) => operation(),
+): Promise<ForgetMemoResult> {
+  const memoId = typeof id === "string" ? parseMemoId(id) : null;
+  if (memoId === null) {
+    return forgetMemoError("Invalid memo ID: expected exactly eight hexadecimal characters.");
+  }
+  if (!existsSync(store.dir)) return forgetMemoError(`No entry or note with id ${memoId}.`);
+  return withStoreMutation(store.dir, async (handle) => {
+    const text = await readMemoryText(store);
+    const spans = entrySpans(text);
+    const entryMatches = spans.filter((span) => metadataSlotId(span.entry) === memoId);
+    const noteMatches = (await readNotes(store)).filter((note) => note.metadata.id === memoId);
+    const ambiguous = () => forgetMemoError(
+      `Ambiguous memo ID: ${memoId}. Duplicate IDs within a scope must be resolved manually.`,
+    );
+
+    if (noteMatches.length > 1) return ambiguous();
+    if (noteMatches.length === 1) {
+      const note = noteMatches[0];
+      const matchingIndex = entryMatches.filter((span) => noteReference(span.entry) === note.rel);
+      const otherEntries = entryMatches.filter((span) => noteReference(span.entry) !== note.rel);
+      if (matchingIndex.length > 1 || otherEntries.length > 0) return ambiguous();
+      const indexSpan = matchingIndex[0];
+      return queue(note.path, async () => {
+        if (lstatSync(note.path).isSymbolicLink()) {
+          return forgetMemoError("Selected note became a symlink; retry after inspecting it.");
+        }
+        let noteText: string;
+        try {
+          noteText = await readFile(note.path, "utf8");
+        } catch (error) {
+          if (isObject(error) && error.code === "ENOENT") {
+            return forgetMemoError(`No entry or note with id ${memoId}.`);
+          }
+          throw error;
+        }
+        const parsed = parseNote(noteText);
+        if (!parsed || parsed.metadata.id !== memoId) {
+          return forgetMemoError("Selected note identity changed; read it again before forgetting it.");
+        }
+        const mode = (await stat(note.path)).mode & 0o777;
+        return publishForgetMemo(store, handle, {
+          entries: [noteEntry(note.rel, parsed.metadata)],
+          notes: [{ rel: note.rel, text: noteText, mode }],
+          ...(indexSpan === undefined ? {} : { memoryNext: removeEntryBlock(text, indexSpan) }),
+          notePath: note.path,
+        });
+      });
+    }
+
+    if (entryMatches.length > 1) return ambiguous();
+    if (entryMatches.length === 0) return forgetMemoError(`No entry or note with id ${memoId}.`);
+    const span = entryMatches[0];
+    const memoryNext = removeEntryBlock(text, span);
+    if (noteReference(span.entry) !== null) {
+      // An orphaned note reference has no note file; omit snapshots so undo restores the line.
+      return publishForgetMemo(store, handle, { entries: [span.entry], memoryNext });
+    }
+    return publishForgetMemo(store, handle, { entries: [span.entry], notes: [], memoryNext });
+  });
+}
+
 export type RestoreResult =
   | { status: "restored"; scope: Scope; entries: MemoryEntry[] }
   | { status: "error"; message: string };
