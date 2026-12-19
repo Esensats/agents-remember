@@ -847,6 +847,24 @@ function checkSafeNotePath(store: StorePaths, path: string): NotePathCheck {
   }
 }
 
+/** Refuse removed entries that cannot round-trip through a forget recovery record. */
+function entryRecoveryPreflight(store: StorePaths, entry: MemoryEntry): string | null {
+  if (!isMemoryEntry(entry)) {
+    return "Unsafe memo entry for recovery; refusing to forget it.";
+  }
+  const rel = noteReference(entry);
+  if (rel !== null) {
+    try {
+      recoveryNoteTarget(store, rel);
+    } catch (error) {
+      return `Unsafe note reference ${JSON.stringify(rel)}; refusing to forget it: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
+  }
+  return null;
+}
+
 /** Refuse note references that cannot round-trip through a forget recovery record. */
 function noteRecoveryPreflight(
   store: StorePaths,
@@ -1030,6 +1048,8 @@ export async function forgetMemo(
     if (entryMatches.length > 1) return ambiguous();
     if (entryMatches.length === 0) return forgetMemoError(`No entry or note with id ${memoId}.`);
     const span = entryMatches[0];
+    const unsafeEntry = entryRecoveryPreflight(store, span.entry);
+    if (unsafeEntry !== null) return forgetMemoError(unsafeEntry);
     const memoryNext = removeEntryBlocks(text, [span]);
     if (noteReference(span.entry) !== null) {
       // An orphaned note reference has no note file; omit snapshots so undo restores the line.
@@ -1184,7 +1204,7 @@ export async function restoreEntry(
     const text = await readMemoryText(store);
     const current = parseEntries(await readCatalogue(store));
     const entries = record.entries;
-    const notes: { rel: string; text: string; path: string; mode: number }[] = [];
+    const notes: { rel: string; text: string; path: string; mode: number; id: MemoId }[] = [];
     if (record.notes !== undefined) {
       if (!Array.isArray(record.notes)) throw new InvalidRecoveryRecordError("Invalid deletion note snapshots.");
       const paths = new Set<string>();
@@ -1201,7 +1221,8 @@ export async function restoreEntry(
         }
         paths.add(path);
         if (existsSync(path)) return { status: "error", message: "A recovered note path already exists; recovery retained." };
-        notes.push({ rel: value.rel, text: value.text, path, mode: typeof value.mode === "number" ? value.mode : 0o600 });
+        notes.push({ rel: value.rel, text: value.text, path, id: parsed.metadata.id,
+          mode: typeof value.mode === "number" ? value.mode : 0o600 });
       }
       if (entries.some((entry) => noteReference(entry) && !notes.some((note) => note.rel === noteReference(entry)))) {
         throw new InvalidRecoveryRecordError("Missing recovered note snapshot.");
@@ -1211,8 +1232,21 @@ export async function restoreEntry(
     if (new Set(ids).size !== ids.length) {
       return { status: "error", message: "Recovery record contains duplicate memo IDs; recovery retained." };
     }
-    if (entries.some((entry) => current.some((existing) =>
-      (entryId(entry) !== null && entryId(entry) === entryId(existing)) || entry.line === existing.line))) {
+    const isRetainedNoteIndex = (entry: MemoryEntry, existing: MemoryEntry): boolean => {
+      if (record.notes === undefined) return false;
+      const rel = noteReference(entry);
+      if (rel === null) return false;
+      const note = notes.find((item) => item.rel === rel);
+      if (note === undefined) return false;
+      const entryMemoId = entryId(entry);
+      return entryMemoId !== null && entryMemoId === note.id &&
+        entryId(existing) === entryMemoId && noteReference(existing) === rel;
+    };
+    if (entries.some((entry) => current.some((existing) => {
+      const conflict = (entryId(entry) !== null && entryId(entry) === entryId(existing)) ||
+        entry.line === existing.line;
+      return conflict && !isRetainedNoteIndex(entry, existing);
+    }))) {
       return { status: "error", message: "A recovered entry already exists; refusing to duplicate or overwrite it. Recovery retained." };
     }
     const facts = record.notes === undefined ? entries : entries.filter((entry) => !noteReference(entry));

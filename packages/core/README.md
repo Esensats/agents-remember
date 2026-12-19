@@ -94,7 +94,11 @@ under the store lock and the note queue, writes the existing `kind: "forget"`
 recovery record for only the removed entry or note, and bumps `.revision` once.
 Errors, duplicates, missing and refused targets change nothing and do not bump
 the revision; a failed publish is rolled back or keeps a usable recovery
-record, and `restoreEntry` restores that entry or note.
+record. After a crash window where a forgotten note file is gone but its
+same-ID `MEMORY.md` index line remains, `restoreEntry` restores only the note
+bytes and does not duplicate the index line. Removed entries and note
+references that cannot round-trip through recovery (unsafe paths or embedded
+carriage returns) are refused before any change.
 
 `findSimilarFacts` ranks existing same-scope facts for a candidate without
 reading note bodies or returning note references. It uses Unicode-aware

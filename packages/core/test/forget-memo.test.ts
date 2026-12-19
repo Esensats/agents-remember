@@ -651,3 +651,100 @@ test("forgetMemo handles a note that vanishes while waiting in the note queue", 
   assert.equal(existsSync(local.recoveryDir), false);
   assert.equal((await readMemo(stores, note.id!)).status, "error");
 });
+
+test("restoreEntry completes a retained forget record when note removal succeeded but index rollback failed", async (t) => {
+  const { stores, local } = await fixture(t);
+  const noteMeta = { description: "Crash window note", id: "13579bdf" as const,
+    created: "2026-01-02T01:02Z", modified: "2026-01-02T01:02Z" };
+  const noteText = serializeNote(noteMeta, "Crash window body\r\n");
+  const noteRel = "notes/crash-window.md";
+  const notePath = join(local.dir, noteRel);
+  await put(notePath, noteText);
+  await chmod(notePath, 0o640);
+  const indexMeta = "<!-- 2026-01-02T01:02Z [13579bdf] -->";
+  const originalMemory = `${indexMeta}\r\n#note [[${noteRel}]] Crash window note\r\n\r\n${
+    meta("abcdef01")}\r\nKeep fact\r\n`;
+  await put(local.memoryFile, originalMemory);
+
+  const failure = new Error("simulated MEMORY.md replacement failure");
+  const realRename = fs.rename;
+  const realLink = fs.link;
+  let renameFailed = false;
+  let rollbackFailed = false;
+  const renameMock = t.mock.method(fs, "rename", (async (from, to) => {
+    if (!renameFailed && to === local.memoryFile) {
+      renameFailed = true;
+      throw failure;
+    }
+    return realRename(from, to);
+  }) as typeof fs.rename);
+  const linkMock = t.mock.method(fs, "link", (async (source, destination) => {
+    if (!rollbackFailed && destination === notePath) {
+      rollbackFailed = true;
+      throw new Error("simulated note rollback failure");
+    }
+    return realLink(source, destination);
+  }) as typeof fs.link);
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(forgetMemo(local, "13579bdf"), (error: unknown) => error === failure);
+  } finally {
+    renameMock.mock.restore();
+    linkMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(renameFailed, true);
+  assert.equal(rollbackFailed, true);
+  await absent(notePath);
+  assert.equal(await readMemoryText(local), originalMemory);
+  assert.equal(await readStoreRevision(local), 0);
+  const recoveryFiles = (await readdir(local.recoveryDir)).filter((file) => file.endsWith(".json"));
+  assert.equal(recoveryFiles.length, 1);
+  const recoveryId = recoveryFiles[0].slice(0, -".json".length);
+
+  const restored = await restoreEntry(stores, recoveryId);
+  assert.equal(restored?.status, "restored");
+  assert.equal(await readFile(notePath, "utf8"), noteText);
+  assert.equal((await stat(notePath)).mode & 0o777, 0o640);
+  assert.equal(await readMemoryText(local), originalMemory, "existing index line is not duplicated");
+  assert.equal((await readMemo(stores, "13579bdf")).status, "found");
+  assert.equal(await readStoreRevision(local), 1);
+  assert.deepEqual((await readdir(local.recoveryDir)).filter((file) => file.endsWith(".json")), []);
+});
+
+for (const [label, line] of [
+  ["backslash", "#note [[notes/bad\\\\name.md]] Unsafe orphan reference"],
+  ["closing-brackets", "#note [[notes/bad]]name.md]] Unsafe orphan reference"],
+] as const) {
+  test(`forgetMemo refuses an orphan note reference with an unsafe path (${label})`, async (t) => {
+    const { root, local } = await fixture(t);
+    const original = `${meta("aaaa1111")}\r\n${line}\r\n\r\n${meta("bbbb2222")}\r\nKeep fact\r\n`;
+    await put(local.memoryFile, original);
+    const before = await snapshot(root);
+    const result = await forgetMemo(local, "aaaa1111");
+    assert.equal(result.status, "error");
+    if (result.status === "error") assert.match(result.message, /Unsafe note reference|refusing/i);
+    assert.deepEqual(await snapshot(root), before);
+    assert.equal(await readStoreRevision(local), 0);
+    assert.equal(existsSync(local.recoveryDir), false);
+  });
+}
+
+for (const [label, block] of [
+  ["fact line", `${meta("abc12345")}\nFact with lone \r carriage return.\n`],
+  ["metadata", "<!-- 2026-12-20T00:00Z [abc12345] bad\rtext -->\nMetadata with lone carriage return.\n"],
+] as const) {
+  test(`forgetMemo refuses an entry that cannot round-trip through recovery (${label})`, async (t) => {
+    const { root, local } = await fixture(t);
+    const keep = `${meta("fedcba98")}\r\nKeep fact\r\n`;
+    const original = `${block}\r\n${keep}`;
+    await put(local.memoryFile, original);
+    const before = await snapshot(root);
+    const result = await forgetMemo(local, "abc12345");
+    assert.equal(result.status, "error");
+    if (result.status === "error") assert.match(result.message, /Unsafe memo entry|refusing/i);
+    assert.deepEqual(await snapshot(root), before);
+    assert.equal(await readStoreRevision(local), 0);
+    assert.equal(existsSync(local.recoveryDir), false);
+  });
+}
