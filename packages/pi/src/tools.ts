@@ -19,6 +19,7 @@ import {
   parseEntries,
   readCatalogue,
   readCatalogueWithEntries,
+  readMemoryText,
   prepareWriteTarget,
   readMemo,
   resolveNotePath,
@@ -28,7 +29,13 @@ import {
   ROOT_PARAMETER_TEXT,
   SCOPE_READ_TEXT,
   SCOPE_WRITE_TEXT,
+  SUPERSEDES_PARAMETER_TEXT,
   TOOL_COPY,
+  resolveSupersedes,
+  supersedesTargetError,
+  supersededBy,
+  supersedesIds,
+  stripSupersedesTokens,
   UPDATE_CONTENT_PARAMETER_TEXT,
   UPDATE_FIND_PARAMETER_TEXT,
   UPDATE_REPLACE_PARAMETER_TEXT,
@@ -82,6 +89,18 @@ const SCOPE_WRITE = Type.Optional(StringEnum(["local", "global"] as const, {
 const SCOPE_READ = Type.Optional(StringEnum(["local", "global", "both"] as const, {
   description: SCOPE_READ_TEXT,
 }));
+const SUPERSEDES_PARAMETER = Type.Optional(
+  typeof (Type as unknown as { Array?: unknown }).Array === "function"
+    ? Type.Array(Type.String({
+      pattern: "^[a-fA-F0-9]{8}$",
+      description: SUPERSEDES_PARAMETER_TEXT,
+    }), { description: SUPERSEDES_PARAMETER_TEXT })
+    : {
+      type: "array",
+      items: { type: "string", pattern: "^[a-fA-F0-9]{8}$" },
+      description: SUPERSEDES_PARAMETER_TEXT,
+    },
+);
 
 function resolveScopes(param: string | undefined): Scope[] {
   if (param === "global") return ["global"];
@@ -135,7 +154,7 @@ export async function statusText(stores: Record<Scope, StorePaths>, config: Reme
   for (const scope of ["global", "local"] as const) {
     const stat = await statMemory(stores[scope]);
     lines.push(stat.exists
-      ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s)`
+      ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s)`
       : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}`);
   }
   const snapshot = await snapshotFor(stores, config, basename(cwd), cwd);
@@ -244,7 +263,10 @@ export function toolSpecs(ctx: ToolContext) {
     scope: Scope,
     operation: () => Promise<T>,
     requireInit = true,
-    options: { noop?: () => Promise<T | undefined> | T | undefined } = {},
+    options: {
+      noop?: () => Promise<T | undefined> | T | undefined;
+      preflight?: () => Promise<string | null> | string | null;
+    } = {},
   ): Promise<{ status: "ok"; value: T } | { status: "error"; message: string }> => {
     return queue(stores[scope].memoryFile, async () => {
       const store = stores[scope];
@@ -258,6 +280,10 @@ export function toolSpecs(ctx: ToolContext) {
           await assertCurrentStoreVersion(store);
         } catch (cause) {
           return { status: "error" as const, message: String(cause) };
+        }
+        if (options.preflight) {
+          const preflightError = await options.preflight();
+          if (preflightError) return { status: "error" as const, message: preflightError };
         }
         if (options.noop) {
           const value = await options.noop();
@@ -315,6 +341,14 @@ export function toolSpecs(ctx: ToolContext) {
       ? `\nNote: similar entry in ${scope === "local" ? "global" : "local"} memory: ${similar[0].line}\nKeep knowledge in ONE scope — memory_forget the copy that does not belong.`
       : "";
 
+  const sameScopeSimilarNote = (similar: MemoryEntry[], scope: Scope): string =>
+    similar.length > 0
+      ? `\nSimilar fact(s) already in ${scope} memory:\n${similar.map((entry) => {
+        const id = entryId(entry);
+        return `- ${id ? `[${id}] ` : ""}${entry.line}`;
+      }).join("\n")}\nReview them with memory_read, revise one with memory_update, or pass supersedes: ["<id>"] on memory_write to record a replacement.`
+      : "";
+
   return [
     {
       name: "memory_init",
@@ -346,19 +380,30 @@ export function toolSpecs(ctx: ToolContext) {
       promptGuidelines: [...TOOL_COPY.memory_write.promptGuidelines],
       parameters: Type.Object({
         content: Type.String({ description: `Single fact to remember (one line, max ${FACT_LIMIT} chars).` }),
+        supersedes: SUPERSEDES_PARAMETER,
         scope: SCOPE_WRITE,
         root: ROOT_PARAMETER,
       }),
-      async execute(args: { content: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
+      async execute(args: { content: string; supersedes?: string[]; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const lengthError = factTooLong(args.content);
         if (lengthError) return failure(lengthError);
+        let supersedes: string[] | undefined;
+        if (args.supersedes !== undefined) {
+          const resolvedSupersedes = resolveSupersedes(args.supersedes);
+          if (resolvedSupersedes.status === "error") return failure(resolvedSupersedes.message);
+          supersedes = resolvedSupersedes.ids;
+        }
         const scope = args.scope ?? "local";
         const target = targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
-        const mutation = await mutate(target.stores, scope, () => appendEntry(store, args.content), true, {
-          noop: () => (args.content.trim() ? undefined : { duplicate: false, line: "" }),
-        });
+        const mutation = await mutate(target.stores, scope,
+          () => appendEntry(store, args.content, supersedes === undefined ? undefined : { supersedes }), true, {
+            preflight: async () => args.content.trim() && supersedes !== undefined
+              ? await supersedesTargetError(store, supersedes)
+              : null,
+            noop: () => (args.content.trim() ? undefined : { duplicate: false, line: "", similar: [], supersedes: [] }),
+          });
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.duplicate) {
@@ -366,7 +411,7 @@ export function toolSpecs(ctx: ToolContext) {
         }
         if (!result.line) return { text: "Empty content — nothing saved." };
         const similar = await similarInOtherScope(target.stores, store, result.line);
-        return { text: `Saved to ${scope} memory (${store.memoryFile}). Memo ID: ${result.id}.${similarWarning(similar, scope)}` };
+        return { text: `Saved to ${scope} memory (${store.memoryFile}). Memo ID: ${result.id}.${sameScopeSimilarNote(result.similar, scope)}${similarWarning(similar, scope)}` };
       },
     },
     {
@@ -416,10 +461,11 @@ export function toolSpecs(ctx: ToolContext) {
         content: Type.Optional(Type.String({ description: UPDATE_CONTENT_PARAMETER_TEXT })),
         find: Type.Optional(Type.String({ description: UPDATE_FIND_PARAMETER_TEXT })),
         replace: Type.Optional(Type.String({ description: UPDATE_REPLACE_PARAMETER_TEXT })),
+        supersedes: SUPERSEDES_PARAMETER,
         scope: SCOPE_WRITE,
         root: ROOT_PARAMETER,
       }),
-      async execute(args: { id: string; content?: string; find?: string; replace?: string; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
+      async execute(args: { id: string; content?: string; find?: string; replace?: string; supersedes?: string[]; scope?: Scope; root?: string }, exec: ToolExec): Promise<ToolResult> {
         const resolved = resolveUpdate(args);
         if (resolved.status === "error") return failure(resolved.message);
         const scope = args.scope ?? "local";
@@ -461,7 +507,20 @@ export function toolSpecs(ctx: ToolContext) {
           if (args.query !== undefined || args.path !== undefined) return failure("Specify id alone, or use query/path without id.");
           const memo = await readMemo(target.stores, args.id, scopes);
           if (memo.status === "error") return failure(memo.message);
+          const linkLines: string[] = [];
+          if (memo.noteText === undefined) {
+            for (const targetId of supersedesIds(memo.entry)) linkLines.push(`Supersedes [${targetId}].`);
+            const ownId = entryId(memo.entry);
+            if (ownId !== null) {
+              const entries = parseEntries(await readMemoryText(memo.store));
+              for (const newer of supersededBy(entries, ownId)) {
+                const newerId = entryId(newer);
+                if (newerId !== null) linkLines.push(`Superseded by [${newerId}].`);
+              }
+            }
+          }
           const out = `## ${memo.store.scope} memo ${args.id} — ${memo.store.memoryFile}\n\n${memo.entry.meta ?? ""}\n${memo.entry.line}` +
+            (linkLines.length > 0 ? `\n\n${linkLines.join("\n")}` : "") +
             (memo.noteText !== undefined ? `\n\n## Note: ${memo.noteRel}\n\n${memo.noteText}` : "");
           return { text: formatTruncated(truncateTail(out, NOTE_CAP)) };
         }
@@ -536,9 +595,9 @@ export function toolSpecs(ctx: ToolContext) {
             const q = args.text.toLowerCase();
             const catalogue = await readCatalogueWithEntries(store);
             const matches = catalogue.facts.some((entry) =>
-              entry.line.toLowerCase().includes(q) || (entry.meta ?? "").toLowerCase().includes(q)) ||
+              entry.line.toLowerCase().includes(q) || stripSupersedesTokens(entry.meta).toLowerCase().includes(q)) ||
               catalogue.notes.some((note) =>
-                note.entry.line.toLowerCase().includes(q) || (note.entry.meta ?? "").toLowerCase().includes(q));
+                note.entry.line.toLowerCase().includes(q) || stripSupersedesTokens(note.entry.meta).toLowerCase().includes(q));
             return matches ? undefined : { removed: [], recoveryId: null };
           },
         });

@@ -72,7 +72,37 @@ shared trimmed-draft rejection message used by every adapter.
 (refusing notes with a pointer to `content`) and validates the result like any
 fact update, counting the 300-grapheme limit on the raw stored result while
 preserving unrelated bytes such as trailing whitespace. `resolveUpdate` validates
-the shared adapter arguments.
+the shared adapter arguments, including an optional `supersedes` array of
+eight-hex memo IDs (duplicates are removed; `[]` clears links).
+
+`findSimilarFacts` ranks existing same-scope facts for a candidate without
+reading note bodies or returning note references. It uses Unicode-aware
+normalization consistent with the search tokenizer (NFKC, Unicode letters,
+numbers and marks; CJK runs become character bigrams) so Cyrillic and Chinese
+facts participate. It skips normalized exact duplicates, requires at least two
+shared content tokens and 60% containment of the shorter token set, and returns
+at most three deterministically ranked entries. The 60% threshold is calibrated
+to reject single-token and generic 50% overlap false positives (unrelated facts
+sharing common words score below it and produce no warning). `appendEntry`
+reports them in `AppendResult.similar` without blocking the write. `appendEntry`
+and `updateMemo` accept `supersedes` targets, validate that every target is an
+existing fact in the same scope (not a note, self or missing ID), and store
+additive whitespace-delimited `supersedes <id>` tokens in the fact metadata
+comment; punctuation-separated text and malformed IDs are not tokens.
+`supersedesIds`, `withSupersedes`, `supersededBy`, `resolveSupersedes`,
+`stripSupersedesTokens` and `supersedesTargetError` expose the parsing,
+additive metadata edit, reverse lookup, query stripping and validation. A
+metadata-only link change still writes a recovery record so `restoreEntry`
+restores the previous comment; notes never carry links. `forgetEntries` strips
+supersedes pairs before metadata query matching, so forgetting an old fact by ID
+keeps its replacement. Recovery metadata fields must be complete single-line
+comments; a record with `afterMeta` requires the previous `meta`, so malformed
+records cannot inject lines or write `undefined`. Injected snapshots add no
+extra marker, but the fact's raw metadata comment still prints there (so a
+linked fact shows `supersedes <id>` as it shows `pin`); `memory_search` and
+catalogue reads add no marker. `statMemory` counts superseded facts
+(`superseded`). Known limit: metadata-only `supersedes` changes are not reported
+by `SnapshotLedger` / `diffStates`, which track fact text and pin changes.
 
 Mutations to one store are serialized across processes with a lock directory
 `<store>/.lock/` created by atomic `mkdir` and holding `owner.json` (a random

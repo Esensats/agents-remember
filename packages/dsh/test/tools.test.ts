@@ -268,3 +268,44 @@ describe("DSH migrate and truncation", () => {
     assert.ok(shown > 0 && shown < total, `showing ${shown}/${total} lines`);
   });
 });
+
+describe("DSH similar warning and supersedes", () => {
+  test("adds supersedes to schemas and runs the warning, link, read and status flow", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    assert.equal((h.tools.get("memory_write")!.parameters as Record<string, { type?: string }> | undefined)?.supersedes?.type, "array");
+    assert.equal((h.tools.get("memory_update")!.parameters as Record<string, { type?: string }> | undefined)?.supersedes?.type, "array");
+
+    const first = await h.call("memory_write", { content: "Deploy target is production server." });
+    const oldId = /Memo ID: ([a-f0-9]{8})/.exec(first.text)![1];
+    const second = await h.call("memory_write", { content: "Deploy target is staging server." });
+    assert.match(second.text, /Similar fact\(s\) already in local memory/);
+    assert.ok(second.text.includes(`[${oldId}]`), second.text);
+    assert.match(second.text, /memory_update/);
+    assert.match(second.text, /supersedes/);
+    const newId = /Memo ID: ([a-f0-9]{8})/.exec(second.text)![1];
+
+    const updated = await h.call("memory_update", { id: newId, supersedes: [oldId] });
+    assert.match(updated.text, /Updated memo/);
+    assert.match(await readFile(memoryFile(cwd), "utf8"), new RegExp(`\\[${newId}\\] supersedes ${oldId}`));
+    assert.match((await h.call("memory_read", { id: oldId })).text, new RegExp(`Superseded by \\[${newId}\\]\\.`));
+    assert.match((await h.call("memory_read", { id: newId })).text, new RegExp(`Supersedes \\[${oldId}\\]\\.`));
+    assert.match((await h.call("memory_status", {})).text, /1 superseded/);
+
+    assert.match((await h.call("memory_write", { content: "Bad link fact.", supersedes: "nope" })).text, /array/);
+    assert.match((await h.call("memory_write", { content: "Bad link fact.", supersedes: ["ffffffff"] })).text, /not found as an existing fact/);
+    const note = await h.call("memory_store", { title: "Deploy runbook notes", content: "Body", slug: "deploy-runbook" });
+    const noteId = /Memo ID: ([a-f0-9]{8})/.exec(note.text)![1];
+    assert.match((await h.call("memory_write", { content: "Bad link fact.", supersedes: [noteId] })).text, /is a note/);
+    assert.match((await h.call("memory_update", { id: newId, supersedes: [newId] })).text, /cannot supersede itself/);
+    assert.match((await h.call("memory_update", { id: noteId, supersedes: [oldId] })).text, /Notes cannot carry supersedes/);
+
+    const forgot = await h.call("memory_forget", { text: oldId });
+    assert.match(forgot.text, /Removed 1/);
+    const forgetRecovery = /Recovery id: ([a-f0-9]{8})/i.exec(forgot.text)![1];
+    assert.match((await h.call("memory_read", { id: newId })).text, new RegExp(`Supersedes \\[${oldId}\\]\\.`));
+    assert.doesNotMatch(await readFile(memoryFile(cwd), "utf8"), /Deploy target is production server\./);
+    assert.match((await h.call("memory_forget", { text: oldId })).text, /No entries matching/);
+    assert.match((await h.call("memory_restore", { recoveryId: forgetRecovery })).text, /Restored 1/);
+  });
+});

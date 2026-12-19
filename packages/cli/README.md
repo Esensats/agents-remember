@@ -31,6 +31,9 @@ remember recovery                # recoverable deletions and updates
 remember browse                  # interactive explorer
 ```
 
+The summary and `ls` count superseded facts; `show <id>` on a fact prints its
+`Supersedes` and `Superseded by` links.
+
 `ls`, `search`, `recovery`, `snapshot` exit `1` when nothing was found, `2` on a
 usage or store error, `0` otherwise.
 

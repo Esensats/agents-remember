@@ -3,7 +3,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
-import { factTooLong, normalizeFact, rawFactTooLong } from "./text.ts";
+import { factTooLong, normalizeFact, rawFactTooLong, tokenize } from "./text.ts";
 import {
   readStoreRevision, storeHasPendingMutation, withStoreMutation,
   StoreRevisionError, type StoreLockHandle,
@@ -48,14 +48,22 @@ export function entryId(entry: MemoryEntry): MemoId | null {
 
 /**
  * A fact's metadata comment can carry the bare token `pin`, e.g.
- * `<!-- 2026-12-11T19:32Z [037433a2] pin -->`. IDs are hex, so the token can
- * never collide with one. Absent means not pinned, so no store needs backfilling.
+ * `<!-- 2026-12-11T19:32Z [037433a2] pin -->`. Tokens are whitespace-delimited
+ * (or at the comment boundary), so punctuation like `note-pin-tree` is data,
+ * not the token. Absent means not pinned, so no store needs backfilling.
  */
-const PIN_TOKEN = /\bpin\b/i;
+const PIN_TOKEN = /(^|\s)pin(?=\s|$)/i;
 
-/** True when the entry's metadata comment carries the `pin` token. */
+/** Return the exact inside text of one `<!-- ... -->` comment, or null. */
+function commentInner(meta: string | undefined): string | null {
+  if (meta === undefined || !meta.startsWith("<!--") || !meta.endsWith("-->")) return null;
+  return meta.slice(4, -3);
+}
+
+/** True when the entry's metadata comment carries the whitespace-delimited `pin` token. */
 export function isPinned(entry: MemoryEntry): boolean {
-  return entry.meta !== undefined && PIN_TOKEN.test(entry.meta);
+  const inner = commentInner(entry.meta);
+  return inner !== null && PIN_TOKEN.test(inner);
 }
 
 /**
@@ -64,13 +72,117 @@ export function isPinned(entry: MemoryEntry): boolean {
  */
 export function withPin(meta: string | undefined, on: boolean): string | undefined {
   if (meta === undefined) return meta;
-  if (PIN_TOKEN.test(meta) === on) return meta;
-  const close = meta.lastIndexOf("-->");
-  if (close === -1) return meta; // Not a comment: never guess at its shape.
-  const head = meta.slice(0, close).replace(/\s+$/, "");
-  const tail = meta.slice(close);
-  if (on) return `${head} pin ${tail}`;
-  return `${head.replace(/\s*\bpin\b/i, "").replace(/\s+$/, "")} ${tail}`;
+  const inner = commentInner(meta);
+  if (inner === null) return meta;
+  if (PIN_TOKEN.test(inner) === on) return meta;
+  if (on) {
+    // Keep pin before real supersedes tokens so metadata stays in one canonical order.
+    const spans = scanSupersedes(inner);
+    if (spans.length > 0) {
+      const at = spans[0].start;
+      const before = inner.slice(0, at).replace(/[ \t]+$/, "");
+      const after = inner.slice(at);
+      return `<!--${before} pin ${after}-->`;
+    }
+    return `<!--${inner.replace(/[ \t]+$/, "")} pin -->`;
+  }
+  const cleaned = inner.replace(/(^|\s+)pin(?=\s|$)/i, "").replace(/[ \t]+$/, "");
+  return `<!--${cleaned} -->`;
+}
+
+/**
+ * Supersedes links are additive tokens in a fact's metadata comment, e.g.
+ * `<!-- 2026-12-19T10:00Z [newid] pin supersedes oldid -->`. A token needs
+ * whitespace or the comment start before `supersedes` and a complete eight-hex
+ * ID followed by whitespace or the comment end. Punctuation-separated text
+ * such as `note-supersedes-tree` or `#supersedes deadbeef` is untouched.
+ * Notes never carry these tokens.
+ */
+interface SupersedesSpan {
+  id: MemoId;
+  start: number;
+  end: number;
+}
+
+function scanSupersedes(inner: string): SupersedesSpan[] {
+  const spans: SupersedesSpan[] = [];
+  const pattern = new RegExp("(^|\\s)supersedes[ \\t]+([a-f0-9]{8})(?=\\s|$)", "gi");
+  for (const match of inner.matchAll(pattern)) {
+    const id = parseMemoId(match[2]);
+    if (id === null) continue;
+    const index = match.index ?? 0;
+    spans.push({ id, start: index + match[1].length, end: index + match[0].length });
+  }
+  return spans;
+}
+
+/** Remove supersedes pairs from metadata text for query matching, preserving other tokens. */
+export function stripSupersedesTokens(meta: string | undefined): string {
+  if (meta === undefined) return "";
+  const inner = commentInner(meta);
+  if (inner === null) return meta;
+  return `<!--${inner.replace(/(^|\s)supersedes[ \t]+[a-f0-9]{8}(?=\s|$)/gi, "")}-->`;
+}
+
+/** The ordered, deduplicated fact IDs an entry supersedes. */
+export function supersedesIds(entry: MemoryEntry): MemoId[] {
+  const inner = commentInner(entry.meta);
+  if (inner === null) return [];
+  const ids: MemoId[] = [];
+  for (const span of scanSupersedes(inner)) if (!ids.includes(span.id)) ids.push(span.id);
+  return ids;
+}
+
+/**
+ * Replace the entry's `supersedes <id>` tokens with `ids`, deduplicated and
+ * dropping the entry's own ID. Timestamp, ID, `pin`, punctuation, unknown
+ * tokens and every unrelated byte are preserved; passing the existing list
+ * returns the same comment byte for byte. A missing or non-comment value is
+ * untouched.
+ */
+export function withSupersedes(meta: string | undefined, ids: readonly string[]): string | undefined {
+  if (meta === undefined) return meta;
+  const inner = commentInner(meta);
+  if (inner === null) return meta;
+  const own = /\[([a-f0-9]{8})\]/i.exec(inner)?.[1]?.toLowerCase();
+  const desired: MemoId[] = [];
+  for (const raw of ids) {
+    const id = parseMemoId(String(raw));
+    if (id === null || id === own || desired.includes(id)) continue;
+    desired.push(id);
+  }
+  const rawSpans = scanSupersedes(inner);
+  if (rawSpans.length === desired.length && rawSpans.every((span, index) => span.id === desired[index])) return meta;
+  const cleaned = inner.replace(/(^|\s)supersedes[ \t]+[a-f0-9]{8}(?=\s|$)/gi, "").replace(/[ \t]+$/, "");
+  const additions = desired.map((id) => `supersedes ${id}`).join(" ");
+  if (additions.length > 0) return `<!--${cleaned.replace(/[ \t]+$/, "")} ${additions} -->`;
+  return `<!--${cleaned} -->`;
+}
+
+/** Entries in this scope whose metadata supersedes `id` (reverse lookup). */
+export function supersededBy(entries: readonly MemoryEntry[], id: string): MemoryEntry[] {
+  const target = parseMemoId(id);
+  if (target === null) return [];
+  return entries.filter((entry) => noteReference(entry) === null && supersedesIds(entry).includes(target));
+}
+
+export type SupersedesResolution =
+  | { status: "ok"; ids: MemoId[] }
+  | { status: "error"; message: string };
+
+/** Validate the shape of a `supersedes` argument: an array of eight-hex IDs. */
+export function resolveSupersedes(value: unknown): SupersedesResolution {
+  if (!Array.isArray(value)) return { status: "error", message: "supersedes must be an array of memo IDs." };
+  const ids: MemoId[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "string") return { status: "error", message: "supersedes must contain only strings." };
+    const id = parseMemoId(raw);
+    if (id === null) {
+      return { status: "error", message: `Invalid supersedes memo ID ${JSON.stringify(raw)}: expected eight hexadecimal characters.` };
+    }
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return { status: "ok", ids };
 }
 
 export function noteReference(entry: MemoryEntry): string | null {
@@ -190,20 +302,38 @@ export function parseEntries(text: string): MemoryEntry[] {
   return entrySpans(text).map(({ entry }) => entry);
 }
 
-/** Locate entry lines so targeted changes preserve all unrelated bytes. */
-function entrySpans(text: string): { entry: MemoryEntry; start: number; end: number }[] {
-  const entries: { entry: MemoryEntry; start: number; end: number }[] = [];
+/** Locate entry lines and their metadata comments so edits preserve unrelated bytes. */
+function entrySpans(text: string): {
+  entry: MemoryEntry;
+  start: number;
+  end: number;
+  metaStart?: number;
+  metaEnd?: number;
+}[] {
+  const entries: { entry: MemoryEntry; start: number; end: number; metaStart?: number; metaEnd?: number }[] = [];
   let pendingMeta: string | undefined;
+  let pendingMetaStart = 0;
+  let pendingMetaEnd = 0;
   let start = 0;
   for (const raw of text.split(/\r?\n/)) {
     const trimmed = raw.trim();
+    const rawStart = start;
+    const step = text.slice(start + raw.length, start + raw.length + 2) === "\r\n" ? 2 : 1;
+    start += raw.length + step;
     if (trimmed.startsWith("<!--") && trimmed.endsWith("-->")) {
       pendingMeta = trimmed;
+      const leading = raw.length - raw.trimStart().length;
+      pendingMetaStart = rawStart + leading;
+      pendingMetaEnd = pendingMetaStart + trimmed.length;
     } else if (trimmed.length > 0) {
-      entries.push({ entry: { meta: pendingMeta, line: raw.replace(/\s+$/, "") }, start, end: start + raw.length });
+      entries.push({
+        entry: { meta: pendingMeta, line: raw.replace(/\s+$/, "") },
+        start: rawStart,
+        end: rawStart + raw.length,
+        ...(pendingMeta === undefined ? {} : { metaStart: pendingMetaStart, metaEnd: pendingMetaEnd }),
+      });
       pendingMeta = undefined;
     }
-    start += raw.length + (text.slice(start + raw.length, start + raw.length + 2) === "\r\n" ? 2 : 1);
   }
   return entries;
 }
@@ -215,14 +345,15 @@ export function serializeEntries(entries: MemoryEntry[]): string {
   );
 }
 
-/** Normalize for dedupe: strip metadata/tags/links, lowercase, collapse whitespace. */
+/** Normalize for dedupe: strip metadata/tags/links, NFKC lowercase, collapse whitespace (Unicode-aware). */
 export function normalizeForCompare(line: string): string {
   return line
+    .normalize("NFKC")
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/#[\w-]+/g, " ")
-    .replace(/\[\[[\w\-/:.]+]]/g, " ")
+    .replace(/#[\p{L}\p{N}_-]+/gu, " ")
+    .replace(/\[\[[\p{L}\p{N}_/.:-]+\]\]/gu, " ")
     .toLowerCase()
-    .replace(/[^\w]+/g, " ")
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
     .trim();
 }
 
@@ -258,6 +389,133 @@ export function findSimilar(existing: MemoryEntry[], candidate: string): MemoryE
     for (const t of cTokens) if (nTokens.has(t)) inter++;
     return inter / Math.min(cTokens.size, nTokens.size) >= 0.5;
   });
+}
+
+/** CJK scripts written without word spaces: split runs into character bigrams. */
+const CJK_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_RUNS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+
+function similarityTokens(text: string): string[] {
+  const tokens: string[] = [];
+  for (const token of tokenize(text)) {
+    if (!CJK_SCRIPT.test(token)) {
+      tokens.push(token);
+      continue;
+    }
+    for (const part of token.match(CJK_RUNS) ?? []) {
+      if (!CJK_SCRIPT.test(part)) {
+        if (part.length >= 2) tokens.push(part);
+        continue;
+      }
+      const chars = Array.from(part);
+      if (chars.length === 1) tokens.push(chars[0]);
+      else for (let index = 0; index < chars.length - 1; index++) tokens.push(chars[index] + chars[index + 1]);
+    }
+  }
+  return tokens;
+}
+
+/** Calibrated token-containment threshold for same-scope similar-fact notes. */
+export const SIMILAR_FACT_THRESHOLD = 0.6;
+export const SIMILAR_FACT_LIMIT = 3;
+
+/**
+ * Rank existing facts that closely resemble a candidate fact. Only MEMORY.md
+ * fact entries are considered: notes, note references and note bodies never
+ * participate. Exact normalized duplicates are skipped (dedupe owns those),
+ * as are candidates with fewer than two content tokens. A fact must share at
+ * least two tokens and reach 60% containment of the shorter token set; that
+ * rejects generic single-word overlap while catching rephrased facts. Results
+ * are deterministic: score descending, then ID, line and original order.
+ */
+export function findSimilarFacts(
+  existing: readonly MemoryEntry[],
+  candidate: string,
+  limit: number = SIMILAR_FACT_LIMIT,
+): MemoryEntry[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const c = normalizeForCompare(candidate);
+  if (c.length === 0) return [];
+  const cTokens = new Set(similarityTokens(c));
+  if (cTokens.size < 2) return [];
+  const scored: { entry: MemoryEntry; score: number; index: number }[] = [];
+  existing.forEach((entry, index) => {
+    if (noteReference(entry) !== null) return;
+    const n = normalizeForCompare(entry.line);
+    if (n.length === 0 || n === c) return; // Exact duplicate is handled by findDuplicates.
+    const nTokens = new Set(similarityTokens(n));
+    if (nTokens.size < 2) return;
+    let shared = 0;
+    for (const token of cTokens) if (nTokens.has(token)) shared++;
+    if (shared < 2) return;
+    const score = shared / Math.min(cTokens.size, nTokens.size);
+    if (score < SIMILAR_FACT_THRESHOLD) return;
+    scored.push({ entry, score, index });
+  });
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const idA = entryId(a.entry) ?? "";
+    const idB = entryId(b.entry) ?? "";
+    if (idA !== idB) return idA < idB ? -1 : 1;
+    if (a.entry.line !== b.entry.line) return a.entry.line < b.entry.line ? -1 : 1;
+    return a.index - b.index;
+  });
+  return scored.slice(0, Math.floor(limit)).map((item) => item.entry);
+}
+
+/**
+ * Why `ids` cannot be supersedes targets in this store, or null when every ID
+ * names an existing fact in the same scope. Targets may not be the fact itself,
+ * a note, or an absent/cross-scope memo.
+ */
+export async function supersedesTargetError(
+  store: StorePaths,
+  ids: readonly string[],
+  selfId?: string | null,
+): Promise<string | null> {
+  const catalogue = await readCatalogueWithEntries(store);
+  return supersedesTargetErrorFromCatalogue(catalogue, store.scope, ids, selfId);
+}
+
+function supersedesTargetErrorFromCatalogue(
+  catalogue: Catalogue,
+  scope: Scope,
+  ids: readonly string[],
+  selfId?: string | null,
+): string | null {
+  let self: MemoId | null = null;
+  if (selfId !== undefined && selfId !== null) {
+    self = parseMemoId(selfId);
+    if (self === null) return "Invalid fact ID for supersedes validation.";
+  }
+  const wanted: MemoId[] = [];
+  for (const raw of ids) {
+    const id = parseMemoId(raw);
+    if (id === null) {
+      return `Invalid supersedes memo ID ${JSON.stringify(raw)}: expected eight hexadecimal characters.`;
+    }
+    if (!wanted.includes(id)) wanted.push(id);
+  }
+  if (wanted.length === 0) return null;
+  const factIds = new Set<MemoId>();
+  const noteIds = new Set<MemoId>();
+  for (const entry of catalogue.facts) {
+    const id = entryId(entry);
+    if (id === null) continue;
+    if (noteReference(entry) !== null) noteIds.add(id);
+    else factIds.add(id);
+  }
+  for (const note of catalogue.notes) noteIds.add(note.metadata.id);
+  for (const id of wanted) {
+    if (self !== null && id === self) return `A fact cannot supersede itself (${id}).`;
+    if (noteIds.has(id)) {
+      return `Memo ${id} is a note in ${scope} memory; notes cannot be superseded or carry supersedes links. Only facts can supersede another fact.`;
+    }
+    if (!factIds.has(id)) {
+      return `Supersedes target ${id} was not found as an existing fact in ${scope} memory. Links must target a fact in the same scope.`;
+    }
+  }
+  return null;
 }
 
 export async function readMemoryText(store: StorePaths): Promise<string> {
@@ -383,17 +641,36 @@ export async function readStoreSnapshot(
   }
 }
 
+export interface AppendOptions {
+  /** Existing facts in this same store that the new fact supersedes. */
+  supersedes?: readonly string[];
+}
+
 export interface AppendResult {
   duplicate: boolean;
   line: string;
   existing?: MemoryEntry[];
   id?: MemoId;
+  /** Existing same-scope facts that read like the saved fact (at most 3). */
+  similar: MemoryEntry[];
+  /** Validated supersedes targets stored in the new fact's metadata. */
+  supersedes: MemoId[];
 }
 
 /** Append a fact line with a metadata comment. Refuses duplicates and non-fact forms. */
-export async function appendEntry(store: StorePaths, content: string): Promise<AppendResult> {
+export async function appendEntry(
+  store: StorePaths,
+  content: string,
+  options: AppendOptions = {},
+): Promise<AppendResult> {
+  let supersedes: MemoId[] | undefined;
+  if (options.supersedes !== undefined) {
+    const resolved = resolveSupersedes(options.supersedes);
+    if (resolved.status === "error") throw new Error(resolved.message);
+    supersedes = resolved.ids;
+  }
   const line = normalizeFact(content);
-  if (line.length === 0) return { duplicate: false, line: "" };
+  if (line.length === 0) return { duplicate: false, line: "", similar: [], supersedes: [] };
   if (noteReference({ line })) {
     throw new Error("A fact cannot be a note reference; write a note with memory_store instead.");
   }
@@ -404,14 +681,20 @@ export async function appendEntry(store: StorePaths, content: string): Promise<A
   if (lengthError) throw new Error(lengthError);
   return withStoreMutation(store.dir, async (handle) => {
     await mkdir(store.dir, { recursive: true });
-    const existing = parseEntries(await readCatalogue(store));
+    const id = parseMemoId(randomUUID().slice(0, 8))!;
+    const catalogue = await readCatalogueWithEntries(store);
+    if (supersedes !== undefined) {
+      const targetError = supersedesTargetErrorFromCatalogue(catalogue, store.scope, supersedes, id);
+      if (targetError !== null) throw new Error(targetError);
+    }
+    const existing = parseEntries(catalogue.text);
     const dups = findDuplicates(existing, content);
     if (dups.length > 0) {
-      return { duplicate: true, line: "", existing: dups };
+      return { duplicate: true, line: "", existing: dups, similar: [], supersedes: [] };
     }
+    const similar = findSimilarFacts(catalogue.facts, line);
     const stamp = minuteStamp();
-    const id = parseMemoId(randomUUID().slice(0, 8))!;
-    const meta = `<!-- ${stamp} [${id}] -->`;
+    const meta = withSupersedes(`<!-- ${stamp} [${id}] -->`, supersedes ?? [])!;
     const chunk = `\n${meta}\n${line}\n`;
     await commitWithRevision(handle, store, async () => {
       const existingText = await readMemoryText(store);
@@ -419,7 +702,7 @@ export async function appendEntry(store: StorePaths, content: string): Promise<A
       if (existsSync(store.memoryFile)) await replaceFile(store.memoryFile, nextText);
       else await writeFile(store.memoryFile, nextText, { encoding: "utf8", flag: "wx" });
     });
-    return { duplicate: false, line, id };
+    return { duplicate: false, line, id, similar, supersedes: supersedes ?? [] };
   });
 }
 
@@ -442,9 +725,9 @@ export async function forgetEntries(
     const removed: MemoryEntry[] = [];
     const kept: MemoryEntry[] = [];
     const notes = (await readNotes(store)).filter((note) =>
-      note.entry.line.toLowerCase().includes(q) || note.entry.meta!.toLowerCase().includes(q));
+      note.entry.line.toLowerCase().includes(q) || stripSupersedesTokens(note.entry.meta).toLowerCase().includes(q));
     for (const e of entries) {
-      if (e.line.toLowerCase().includes(q) || (e.meta ?? "").toLowerCase().includes(q)) {
+      if (e.line.toLowerCase().includes(q) || stripSupersedesTokens(e.meta).toLowerCase().includes(q)) {
         removed.push(e);
       } else {
         kept.push(e);
@@ -509,6 +792,12 @@ function isMemoryEntry(value: unknown): value is MemoryEntry {
     (value.meta === undefined || (typeof value.meta === "string" && !/[\r\n]/.test(value.meta)));
 }
 
+/** Recovery metadata must be one complete comment on one line, never injected content. */
+function isRecoveryMeta(value: unknown): value is string {
+  return typeof value === "string" && !/[\r\n]/.test(value) &&
+    value.startsWith("<!--") && value.endsWith("-->") && value.length >= 7;
+}
+
 /** Restore old deletion records or undo targeted updates, without overwriting later changes. */
 export async function restoreEntry(
   stores: Record<Scope, StorePaths>,
@@ -570,15 +859,19 @@ export async function restoreEntry(
     if (record.kind === "update") {
       if (typeof record.memoId !== "string" || !parseMemoId(record.memoId) ||
           typeof record.before !== "string" || typeof record.after !== "string" ||
-          (record.meta !== undefined && typeof record.meta !== "string") ||
-          (record.noteRel !== undefined && typeof record.noteRel !== "string")) {
+          (record.meta !== undefined && !isRecoveryMeta(record.meta)) ||
+          (record.afterMeta !== undefined && !isRecoveryMeta(record.afterMeta)) ||
+          (record.afterMeta !== undefined && !isRecoveryMeta(record.meta)) ||
+          (record.noteRel !== undefined && typeof record.noteRel !== "string") ||
+          (record.afterMeta !== undefined && typeof record.noteRel === "string")) {
         throw new InvalidRecoveryRecordError("Invalid update recovery record.");
       }
       try { if (typeof record.noteRel === "string") recoveryNoteTarget(store, record.noteRel); }
       catch (cause) { return { status: "error", message: String(cause) }; }
       const memo = await readMemo(stores, record.memoId, [scope]);
       if (memo.status === "error") return memo;
-      if (memo.entry.meta !== record.meta || memo.noteRel !== record.noteRel) {
+      const expectedMeta = record.afterMeta !== undefined ? record.afterMeta : record.meta;
+      if (memo.entry.meta !== expectedMeta || memo.noteRel !== record.noteRel) {
         return { status: "error", message: "Memo identity/reference changed since the update; recovery retained." };
       }
       if (!memo.notePath && (/[\r\n]/.test(record.before) || /[\r\n]/.test(record.after))) {
@@ -586,6 +879,10 @@ export async function restoreEntry(
       }
       const before = record.before;
       const after = record.after;
+      const metaRestoreChanged = record.afterMeta !== undefined && record.afterMeta !== record.meta;
+      if (metaRestoreChanged && (memo.metaStart === undefined || memo.metaEnd === undefined)) {
+        return { status: "error", message: "Memo metadata changed since the update; recovery retained." };
+      }
       const restore = async (): Promise<RestoreResult> => {
         assertNoRedirect(store, file);
         if (memo.noteRel !== undefined) recoveryNoteTarget(store, memo.noteRel);
@@ -593,11 +890,24 @@ export async function restoreEntry(
         const current = memo.notePath ? await readFile(memo.notePath, "utf8") : memo.text.slice(memo.start, memo.end);
         if (current !== after) return { status: "error", message: "Memo changed since the update; refusing to overwrite later edits. Recovery retained." };
         await commitWithRevision(handle, store, async () => {
-          await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? before :
-            memo.text.slice(0, memo.start) + before + memo.text.slice(memo.end));
+          if (memo.notePath) await replaceFile(memo.notePath, before);
+          else if (metaRestoreChanged) {
+            const restoredMeta = record.meta as string | undefined;
+            const next = replaceFactSpans(memo.text, memo, true, restoredMeta, true, before);
+            await replaceFile(store.memoryFile, next);
+          } else {
+            await replaceFile(store.memoryFile, memo.text.slice(0, memo.start) + before + memo.text.slice(memo.end));
+          }
           await rm(file);
         });
-        return { status: "restored", scope, entries: [memo.notePath ? memo.entry : { ...memo.entry, line: before.replace(/\s+$/, "") }] };
+        return {
+          status: "restored", scope,
+          entries: [memo.notePath ? memo.entry : {
+            ...memo.entry,
+            ...(metaRestoreChanged ? { meta: record.meta as string | undefined } : {}),
+            line: before.replace(/\s+$/, ""),
+          }],
+        };
       };
       return memo.notePath ? queue(memo.notePath, restore) : restore();
     }
@@ -688,6 +998,8 @@ export interface MemoryStat {
   exists: boolean;
   bytes: number;
   entries: number;
+  /** Existing fact entries targeted by a supersedes link in the same scope. */
+  superseded: number;
   recoveryCount: number;
   notesCount: number;
   revision: number;
@@ -702,12 +1014,22 @@ export async function statMemory(store: StorePaths): Promise<MemoryStat> {
       .length;
   }
   const notesCount = (await readNotes(store)).length;
+  const entries = parseEntries(text);
+  const facts = entries.filter((entry) => noteReference(entry) === null);
+  const targeted = new Set<MemoId>();
+  for (const fact of facts) for (const id of supersedesIds(fact)) targeted.add(id);
+  let superseded = 0;
+  for (const fact of facts) {
+    const id = entryId(fact);
+    if (id !== null && targeted.has(id)) superseded++;
+  }
   return {
     scope: store.scope,
     path: store.memoryFile,
     exists: existsSync(store.memoryFile) || notesCount > 0,
     bytes: Buffer.byteLength(text, "utf8"),
-    entries: parseEntries(text).length,
+    entries: entries.length,
+    superseded,
     recoveryCount,
     notesCount,
     revision,
@@ -819,7 +1141,7 @@ export function resolveNotePath(
 
 export type MemoLookup =
   | { status: "found"; store: StorePaths; entry: MemoryEntry; text: string; start: number; end: number;
-      noteRel?: string; notePath?: string; noteText?: string }
+      metaStart?: number; metaEnd?: number; noteRel?: string; notePath?: string; noteText?: string }
   | { status: "error"; message: string };
 
 /** Exact metadata ID lookup. Existing notes retain their index entry's ID. */
@@ -872,7 +1194,17 @@ export interface FactEdit {
   replace: string;
 }
 
-export type MemoUpdate = string | FactEdit;
+export interface UpdateOptions {
+  /** Existing same-scope fact IDs to record as superseded. */
+  supersedes?: readonly string[];
+}
+
+export type MemoUpdate =
+  | string
+  | FactEdit
+  | { content: string; supersedes?: readonly string[] }
+  | { find: string; replace: string; supersedes?: readonly string[] }
+  | { supersedes: readonly string[] };
 
 export type ResolvedUpdate =
   | { status: "ok"; update: MemoUpdate }
@@ -883,14 +1215,25 @@ export function resolveUpdate(args: unknown): ResolvedUpdate {
   if (args === null || typeof args !== "object" || Array.isArray(args)) {
     return { status: "error", message: "Give either content or both find and replace." };
   }
-  const { content, find, replace } = args as { content?: unknown; find?: unknown; replace?: unknown };
+  const { content, find, replace, supersedes } = args as {
+    content?: unknown; find?: unknown; replace?: unknown; supersedes?: unknown;
+  };
+  let parsedSupersedes: MemoId[] | undefined;
+  if (supersedes !== undefined) {
+    const result = resolveSupersedes(supersedes);
+    if (result.status === "error") return result;
+    parsedSupersedes = result.ids;
+  }
   const hasContent = content !== undefined;
   const hasFind = find !== undefined;
   const hasReplace = replace !== undefined;
   if (hasContent) {
     if (hasFind || hasReplace) return { status: "error", message: "Give either content or both find and replace." };
     if (typeof content !== "string") return { status: "error", message: "content must be a string." };
-    return { status: "ok", update: content };
+    return {
+      status: "ok",
+      update: parsedSupersedes === undefined ? content : { content, supersedes: parsedSupersedes },
+    };
   }
   if (hasFind || hasReplace) {
     if (!hasFind || !hasReplace) return { status: "error", message: "Give either content or both find and replace." };
@@ -901,22 +1244,91 @@ export function resolveUpdate(args: unknown): ResolvedUpdate {
     if (/[\r\n]/.test(find) || /[\r\n]/.test(replace)) {
       return { status: "error", message: "find and replace must be single lines; newlines are not allowed." };
     }
-    return { status: "ok", update: { find, replace } };
+    return {
+      status: "ok",
+      update: parsedSupersedes === undefined
+        ? { find, replace }
+        : { find, replace, supersedes: parsedSupersedes },
+    };
+  }
+  if (parsedSupersedes !== undefined) {
+    return { status: "ok", update: { supersedes: parsedSupersedes } };
   }
   return { status: "error", message: "Give either content or both find and replace." };
+}
+
+/** Replace one slice of a fact's metadata comment and/or its raw line. */
+function replaceFactSpans(
+  text: string,
+  memo: { start: number; end: number; metaStart?: number; metaEnd?: number },
+  metaChanged: boolean,
+  metaAfter: string | undefined,
+  lineChanged: boolean,
+  lineAfter: string,
+): string {
+  if (!metaChanged) return text.slice(0, memo.start) + lineAfter + text.slice(memo.end);
+  const metaStart = memo.metaStart!;
+  const metaEnd = memo.metaEnd!;
+  if (!lineChanged) return text.slice(0, metaStart) + metaAfter + text.slice(metaEnd);
+  return text.slice(0, metaStart) + metaAfter + text.slice(metaEnd, memo.start) +
+    lineAfter + text.slice(memo.end);
 }
 
 /** Called under the scope's memory-file mutation queue by the extension. */
 export async function updateMemo(
   store: StorePaths, id: string, input: MemoUpdate,
-  queue: MutationQueue = async (_path, operation) => operation(),
+  queueOrOptions: MutationQueue | UpdateOptions = async (_path, operation) => operation(),
+  maybeOptions?: UpdateOptions,
 ): Promise<UpdateResult> {
-  const resolved = typeof input === "string"
-    ? resolveUpdate({ content: input })
-    : resolveUpdate(input);
+  let queue: MutationQueue;
+  let options: UpdateOptions;
+  if (typeof queueOrOptions === "function") {
+    queue = queueOrOptions;
+    options = maybeOptions ?? {};
+  } else {
+    queue = async (_path, operation) => operation();
+    options = maybeOptions ?? queueOrOptions ?? {};
+  }
+  let resolved: ResolvedUpdate;
+  if (typeof input === "string") {
+    resolved = resolveUpdate({
+      content: input,
+      ...(options.supersedes === undefined ? {} : { supersedes: options.supersedes }),
+    });
+  } else if (isObject(input) &&
+      ("content" in input || "find" in input || "replace" in input || "supersedes" in input)) {
+    const merged = { ...input } as Record<string, unknown>;
+    if (options.supersedes !== undefined) merged.supersedes = options.supersedes;
+    resolved = resolveUpdate(merged);
+  } else {
+    resolved = resolveUpdate(input);
+  }
   if (resolved.status === "error") return resolved;
   const update = resolved.update;
-  if (typeof update === "string" && !update.trim()) {
+
+  let contentInput: string | undefined;
+  let edit: FactEdit | undefined;
+  let supersedesInput: MemoId[] | undefined;
+  let hasSupersedes = false;
+  if (typeof update === "string") {
+    contentInput = update;
+  } else if ("find" in update) {
+    edit = { find: update.find, replace: update.replace };
+    if (update.supersedes !== undefined) {
+      hasSupersedes = true;
+      supersedesInput = [...update.supersedes] as MemoId[];
+    }
+  } else if ("content" in update) {
+    contentInput = update.content;
+    if (update.supersedes !== undefined) {
+      hasSupersedes = true;
+      supersedesInput = [...update.supersedes] as MemoId[];
+    }
+  } else {
+    hasSupersedes = true;
+    supersedesInput = [...update.supersedes] as MemoId[];
+  }
+  if (contentInput !== undefined && !contentInput.trim()) {
     return { status: "error", message: "Empty content — nothing updated." };
   }
   if (!existsSync(store.dir)) {
@@ -925,16 +1337,31 @@ export async function updateMemo(
   return withStoreMutation(store.dir, async (handle) => {
     const memo = await readMemo({ local: store, global: store }, id, [store.scope]);
     if (memo.status === "error") return memo;
+    const isNote = memo.noteText !== undefined;
+
+    let metaAfter = memo.entry.meta;
+    let metaChanged = false;
+    if (hasSupersedes) {
+      if (isNote) {
+        return { status: "error", message: "Notes cannot carry supersedes links; only facts can supersede another fact." };
+      }
+      const targetError = await supersedesTargetError(store, supersedesInput ?? [], id);
+      if (targetError !== null) return { status: "error", message: targetError };
+      metaAfter = withSupersedes(memo.entry.meta, supersedesInput ?? []);
+      metaChanged = metaAfter !== memo.entry.meta;
+    }
+
     let before: string;
     let after: string;
-    if (typeof update !== "string") {
-      if (memo.noteText !== undefined) {
+    let lineChanged = false;
+    if (edit !== undefined) {
+      if (isNote) {
         return { status: "error", message: "find and replace edits facts only; use content to update a note." };
       }
       const line = memo.text.slice(memo.start, memo.end);
       let count = 0;
       let first = -1;
-      for (let pos = line.indexOf(update.find); pos !== -1; pos = line.indexOf(update.find, pos + 1)) {
+      for (let pos = line.indexOf(edit.find); pos !== -1; pos = line.indexOf(edit.find, pos + 1)) {
         if (first === -1) first = pos;
         count++;
       }
@@ -942,8 +1369,8 @@ export async function updateMemo(
       if (count > 1) {
         return { status: "error", message: `find matches ${count} times in memo ${id}; add surrounding context so it matches once. Nothing changed.` };
       }
-      after = line.slice(0, first) + update.replace + line.slice(first + update.find.length);
-      const checked = after.trim();
+      const edited = line.slice(0, first) + edit.replace + line.slice(first + edit.find.length);
+      const checked = edited.trim();
       if (!checked) return { status: "error", message: "Empty content — nothing updated." };
       if (noteReference({ line: checked })) {
         return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
@@ -951,34 +1378,58 @@ export async function updateMemo(
       if (checked.startsWith("<!--") && checked.endsWith("-->")) {
         return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
       }
-      const lengthError = rawFactTooLong(after);
+      const lengthError = rawFactTooLong(edited);
       if (lengthError) return { status: "error", message: lengthError };
       before = line;
-      if (line === after) return { status: "unchanged", entry: memo.entry };
-    } else if (memo.noteText !== undefined) {
-      const content = update;
-      before = memo.noteText;
-      const parsed = parseNote(before);
-      if (parsed) {
-        if (parsed.body.trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
-        after = serializeNote({ ...parsed.metadata, modified: minuteStamp() }, `${content.trim()}\n`);
+      lineChanged = line !== edited;
+      after = lineChanged ? edited : line;
+    } else if (contentInput !== undefined) {
+      if (isNote) {
+        const content = contentInput;
+        before = memo.noteText!;
+        const parsed = parseNote(before);
+        if (parsed) {
+          if (parsed.body.trim() === content.trim()) {
+            after = before;
+          } else {
+            after = serializeNote({ ...parsed.metadata, modified: minuteStamp() }, `${content.trim()}\n`);
+            lineChanged = true;
+          }
+        } else {
+          // Legacy low-level callers remain supported; extension entrypoints migrate first.
+          const prefix = before.match(/^(?:<!-- pi-remember note: [^\r\n]* -->\r?\n)?# [^\r\n]*\r?\n(?:\r?\n)?/)?.[0] ?? "";
+          if (before.slice(prefix.length).trim() === content.trim()) {
+            after = before;
+          } else {
+            after = `${prefix}${content.trim()}\n`;
+            lineChanged = true;
+          }
+        }
       } else {
-        // Legacy low-level callers remain supported; extension entrypoints migrate first.
-        const prefix = before.match(/^(?:<!-- pi-remember note: [^\r\n]* -->\r?\n)?# [^\r\n]*\r?\n(?:\r?\n)?/)?.[0] ?? "";
-        if (before.slice(prefix.length).trim() === content.trim()) return { status: "unchanged", entry: memo.entry };
-        after = `${prefix}${content.trim()}\n`;
+        const normalized = normalizeFact(contentInput);
+        const lengthError = factTooLong(normalized);
+        if (lengthError) return { status: "error", message: lengthError };
+        if (noteReference({ line: normalized })) {
+          return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
+        }
+        if (normalized.startsWith("<!--") && normalized.endsWith("-->")) {
+          return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
+        }
+        before = memo.text.slice(memo.start, memo.end);
+        lineChanged = memo.entry.line !== normalized;
+        after = lineChanged ? normalized : before;
       }
     } else {
-      after = normalizeFact(update);
-      const lengthError = factTooLong(after);
-      if (lengthError) return { status: "error", message: lengthError };
-      if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
-      if (after.startsWith("<!--") && after.endsWith("-->")) {
-        return { status: "error", message: "A fact cannot be replaced with a metadata comment." };
-      }
-      before = memo.text.slice(memo.start, memo.end);
-      if (memo.entry.line === after) return { status: "unchanged", entry: memo.entry };
+      // Supersedes-only metadata update on a fact; a note was refused above.
+      before = isNote ? memo.noteText! : memo.text.slice(memo.start, memo.end);
+      after = before;
     }
+
+    if (!lineChanged && !metaChanged) return { status: "unchanged", entry: memo.entry };
+    if (metaChanged && (memo.metaStart === undefined || memo.metaEnd === undefined)) {
+      return { status: "error", message: `Cannot locate metadata for memo ${id}; nothing changed.` };
+    }
+
     const apply = async (): Promise<UpdateResult> => {
       // Ordinary file edits use this queue too. Do not overwrite a newer note body.
       if (memo.notePath && await readFile(memo.notePath, "utf8") !== before) {
@@ -988,18 +1439,30 @@ export async function updateMemo(
       await commitWithRevision(handle, store, async () => {
         await ensureRecoveryDirectory(store);
         const recordPath = join(store.recoveryDir, `${recoveryId}.json`);
-        const record = { kind: "update", id: recoveryId, scope: store.scope, timestamp: minuteStamp(),
-          memoId: parseMemoId(id), before, after, meta: memo.entry.meta, noteRel: memo.noteRel };
+        const record = {
+          kind: "update", id: recoveryId, scope: store.scope, timestamp: minuteStamp(),
+          memoId: parseMemoId(id), before, after, meta: memo.entry.meta,
+          ...(metaChanged ? { afterMeta: metaAfter } : {}),
+          noteRel: memo.noteRel,
+        };
         await createFileExclusive(recordPath, JSON.stringify(record, null, 2));
         try {
-          await replaceFile(memo.notePath ?? store.memoryFile, memo.notePath ? after :
-            memo.text.slice(0, memo.start) + after + memo.text.slice(memo.end));
+          if (memo.notePath) await replaceFile(memo.notePath, after);
+          else {
+            const next = replaceFactSpans(memo.text, memo, metaChanged, metaAfter, lineChanged, after);
+            await replaceFile(store.memoryFile, next);
+          }
         } catch (error) {
           try { await rm(recordPath, { force: true }); } catch { /* preserve the publish error */ }
           throw error;
         }
       });
-      return { status: "updated", entry: memo.notePath ? memo.entry : { ...memo.entry, line: after.replace(/\s+$/, "") }, recoveryId };
+      const entry = memo.notePath ? memo.entry : {
+        ...memo.entry,
+        meta: metaAfter,
+        line: lineChanged ? after.replace(/\s+$/, "") : memo.entry.line,
+      };
+      return { status: "updated", entry, recoveryId };
     };
     return memo.notePath ? queue(memo.notePath, apply) : apply();
   });

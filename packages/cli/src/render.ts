@@ -47,7 +47,8 @@ function storeStatus(info: StoreInfo): string {
   if (info.needsMigration) return "needs migration (content without remember.json)";
   if (!info.exists) return "no memory yet";
   const version = info.version === null ? "unversioned" : `v${info.version}`;
-  return `${countLabel(info.facts, "fact")} · ${countLabel(info.notes, "note")} · ${countLabel(info.recovery, "recovery file")} · ${version}`;
+  return `${countLabel(info.facts, "fact")} · ${countLabel(info.notes, "note")} · ` +
+    `${countLabel(info.recovery, "recovery file")} · ${version} · ${info.superseded} superseded`;
 }
 
 export function renderSummary(summary: StoreSummary, style: Style): string {
@@ -157,6 +158,8 @@ export function renderShow(result: ShowResult, style: Style): string {
     lines.push(result.line);
     lines.push(style.dim(`${result.created ?? "unknown"} · ${result.storePath}`));
     if (result.meta) lines.push(style.dim(result.meta));
+    for (const id of result.supersedes) lines.push(style.dim(`Supersedes [${id}].`));
+    for (const id of result.supersededBy) lines.push(style.dim(`Superseded by [${id}].`));
   }
   return lines.join("\n");
 }
@@ -212,6 +215,7 @@ export interface JsonStore {
   version: number | null;
   needsMigration: boolean;
   facts: number;
+  superseded: number;
   notes: number;
   recovery: number;
   bytes: number;
@@ -222,7 +226,7 @@ function storeJson(store: StoreInfo): JsonStore {
   return {
     label: store.label, scope: store.scope, path: store.dir, exists: store.exists,
     version: store.version, needsMigration: store.needsMigration,
-    facts: store.facts, notes: store.notes, recovery: store.recovery, bytes: store.bytes,
+    facts: store.facts, superseded: store.superseded, notes: store.notes, recovery: store.recovery, bytes: store.bytes,
     error: store.error,
   };
 }

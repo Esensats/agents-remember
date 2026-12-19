@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import {
   assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
   parseNote, readCatalogue, readMemo, readMemoryText, readNotes, readStoreVersion, resolveNotePath,
-  resolveStores, searchStores, statMemory, storeHasContent,
+  resolveStores, searchStores, statMemory, storeHasContent, supersededBy, supersedesIds,
   type MemoryEntry, type NestedScan, type NoteMetadata, type Scope, type SearchHit, type StorePaths,
 } from "@seangle/remember-core";
 import type { ScopeFilter } from "./args.ts";
@@ -299,6 +299,7 @@ export interface StoreInfo {
   version: number | null;
   needsMigration: boolean;
   facts: number;
+  superseded: number;
   notes: number;
   recovery: number;
   bytes: number;
@@ -318,13 +319,13 @@ export async function describeStore(label: string, paths: StorePaths): Promise<S
     return {
       label, scope: paths.scope, dir: paths.dir, exists: stat.exists,
       version, needsMigration: version === null && hasContent,
-      facts: stat.entries, notes: stat.notesCount, recovery: stat.recoveryCount, bytes: stat.bytes,
+      facts: stat.entries, superseded: stat.superseded, notes: stat.notesCount, recovery: stat.recoveryCount, bytes: stat.bytes,
       error: null,
     };
   } catch (error) {
     return {
       label, scope: paths.scope, dir: paths.dir, exists: false,
-      version: null, needsMigration: false, facts: 0, notes: 0, recovery: 0, bytes: 0,
+      version: null, needsMigration: false, facts: 0, superseded: 0, notes: 0, recovery: 0, bytes: 0,
       error: errorMessage(error),
     };
   }
@@ -491,6 +492,7 @@ export type ShowResult =
   | {
       kind: "fact"; scope: Scope; id: string | null; created: string | null;
       line: string; meta: string | null; storePath: string; storeLabel: string;
+      supersedes: string[]; supersededBy: string[];
     };
 
 function requireFound<T extends { status: string }>(result: T, fallback: string): Extract<T, { status: "found" }> {
@@ -518,10 +520,15 @@ export async function readItem(ctx: Context, input: string, filter: ScopeFilter)
         storeLabel: label,
       };
     }
+    const factId = entryId(found.entry);
+    const entries = parseEntries(found.text);
     return {
-      kind: "fact", scope: found.store.scope, id: entryId(found.entry),
+      kind: "fact", scope: found.store.scope, id: factId,
       created: entryTimestamp(found.entry), line: found.entry.line,
       meta: found.entry.meta ?? null, storePath: found.store.memoryFile, storeLabel: label,
+      supersedes: supersedesIds(found.entry),
+      supersededBy: factId === null ? [] : supersededBy(entries, factId)
+        .map((entry) => entryId(entry)).filter((value): value is NonNullable<typeof value> => value !== null),
     };
   }
 
