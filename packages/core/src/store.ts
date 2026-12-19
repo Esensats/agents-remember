@@ -3,6 +3,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
+import { factTooLong, normalizeFact } from "./text.ts";
 export type { NoteMetadata } from "./notes.ts";
 
 export type Scope = "global" | "local";
@@ -317,7 +318,7 @@ export interface AppendResult {
 
 /** Append a fact line with a metadata comment. Refuses duplicates and non-fact forms. */
 export async function appendEntry(store: StorePaths, content: string): Promise<AppendResult> {
-  const line = content.replace(/\s+/g, " ").trim();
+  const line = normalizeFact(content);
   if (line.length === 0) return { duplicate: false, line: "" };
   if (noteReference({ line })) {
     throw new Error("A fact cannot be a note reference; write a note with memory_store instead.");
@@ -325,6 +326,8 @@ export async function appendEntry(store: StorePaths, content: string): Promise<A
   if (line.startsWith("<!--") && line.endsWith("-->")) {
     throw new Error("A fact cannot be a metadata comment.");
   }
+  const lengthError = factTooLong(line);
+  if (lengthError) throw new Error(lengthError);
   await mkdir(store.dir, { recursive: true });
   const existing = parseEntries(await readCatalogue(store));
   const dups = findDuplicates(existing, content);
@@ -782,8 +785,9 @@ export async function updateMemo(
       after = `${prefix}${content.trim()}\n`;
     }
   } else {
-    after = content.replace(/\s+/g, " ").trim();
-    if (after.length > 300) return { status: "error", message: "Fact exceeds 300 characters. Use a detailed note instead." };
+    after = normalizeFact(content);
+    const lengthError = factTooLong(after);
+    if (lengthError) return { status: "error", message: lengthError };
     if (noteReference({ line: after })) return { status: "error", message: "Cannot turn a fact into a note reference using memory_update." };
     if (after.startsWith("<!--") && after.endsWith("-->")) {
       return { status: "error", message: "A fact cannot be replaced with a metadata comment." };

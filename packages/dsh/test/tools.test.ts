@@ -37,6 +37,7 @@ async function workspace(): Promise<string> {
 
 interface Spec {
   name: string;
+  parameters?: Record<string, { description?: string }>;
   execute(args: Record<string, unknown>, exec: { signal: AbortSignal }): Promise<{ text: string }>;
 }
 
@@ -59,6 +60,7 @@ function host(cwd: string, overrides: Record<string, unknown> = {}) {
   );
   return {
     config,
+    tools,
     async call(name: string, args: Record<string, unknown> = {}) {
       const tool = tools.get(name);
       assert.ok(tool, `tool ${name} is registered`);
@@ -120,6 +122,35 @@ describe("DSH workspace resolution", () => {
 
     const badWrite = await h.call("memory_write", { content: "Nope.", root: file });
     assert.match(badWrite.text, /Workspace root is not a directory/);
+  });
+});
+
+describe("DSH fact overflow", () => {
+  test("counts graphemes and returns the shared trimmed draft", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const parameters = h.tools.get("memory_write")!.parameters;
+    assert.match(parameters?.content?.description ?? "", /max 300 chars/);
+
+    const combining = "e\u0301";
+    const exact = await h.call("memory_write", { content: combining.repeat(300) });
+    assert.match(exact.text, /Saved to local memory/);
+    const id = /Memo ID: ([a-f0-9]{8})/.exec(exact.text)![1];
+
+    const long = "alpha beta " + "x".repeat(301);
+    const before = await readFile(memoryFile(cwd), "utf8");
+    const write = await h.call("memory_write", { content: long });
+    assert.match(write.text, /too long/);
+    assert.match(write.text, /312 chars/);
+    assert.match(write.text, /12 over/);
+    assert.match(write.text, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(write.text, /memory_store/);
+    assert.equal(await readFile(memoryFile(cwd), "utf8"), before);
+
+    const update = await h.call("memory_update", { id, content: long });
+    assert.match(update.text, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(update.text, /memory_store/);
+    assert.equal(await readFile(memoryFile(cwd), "utf8"), before);
   });
 });
 

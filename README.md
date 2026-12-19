@@ -105,7 +105,7 @@ Pi uses `~/.pi/agent/memory`, OpenCode uses `$XDG_DATA_HOME/opencode/memory`.
 | `inject.ts` | byte-stable, middle-truncated snapshot block, nested banks included |
 | `discover.ts` | bounded, cached search for child workspaces with a bank of their own |
 | `delta.ts` | the frozen baseline of a session, the `<system_reminder>` block for a later change, and the advance past a delivered block |
-| `text.ts` | the tool descriptions, prompts and section wording every adapter shares |
+| `text.ts` | the tool descriptions, prompts, section wording and fact-limit draft helpers every adapter shares |
 | `workspace.ts` | root validation, store resolution, initialization, the write guard |
 | `migration.ts` | `remember.json` version marker; refuses unmarked content instead of adopting it |
 
@@ -140,6 +140,14 @@ Recovery records can contain removed information; this default prevents
 accidental Git additions, but does not untrack committed files or remove them
 from Git history. The rule also ignores itself and is recreated on the next
 recovery write if missing.
+
+Facts are capped at 300 grapheme clusters, so combining marks, ZWJ emoji
+sequences and flags are never split. An over-limit `memory_write` or fact
+`memory_update` is rejected with the character count, the overage, a trimmed
+draft cut at the last word boundary (or grapheme boundary when there is no
+whitespace) and a hint to use `memory_store` for multi-line text. The draft has
+no ellipsis and fits the limit as is. Note bodies are not subject to the fact
+limit.
 
 ### Nested banks and cache-safe injection
 
@@ -227,7 +235,7 @@ target is refused, never merged. When source and target are the same directory
 
 | Capability | State |
 |---|---|
-| Facts (`memory_write`, ≤300 chars, duplicate + cross-scope warning) | yes |
+| Facts (`memory_write`, ≤300 graphemes, trimmed-draft overflow hint, duplicate + cross-scope warning) | yes |
 | Notes (`memory_store`, four-field frontmatter, slug rules, date prefix) | yes |
 | Catalogue reads, ID reads, path reads, substring filter | yes |
 | Ranked lexical search with matching-passage counts | yes |

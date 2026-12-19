@@ -70,7 +70,7 @@ history.
 | Tool | Purpose | Default scope |
 |---|---|---|
 | `memory_init` | Create an empty project store on purpose (writing does not need it) | local |
-| `memory_write` | Append one durable fact, at most 300 characters | local |
+| `memory_write` | Append one durable fact, at most 300 characters; an over-limit write returns a trimmed draft | local |
 | `memory_store` | Store a Markdown note; `title` means its short description | local |
 | `memory_read` | Read facts/catalogue, filter, or fetch a memo by ID/path | both |
 | `memory_search` | Ranked lexical search over facts and note bodies | both |
@@ -79,6 +79,8 @@ history.
 | `memory_restore` | Undo a deletion or update with its recovery ID | both |
 | `memory_status` | Inspect paths, counts, configuration, and snapshot size | both |
 | `memory_migrate` | Explicitly migrate a supported legacy store | explicit paths or local defaults |
+
+Fact length is counted in grapheme clusters (combining marks, ZWJ emoji and flags stay whole). An over-limit `memory_write` or fact `memory_update` reports the character count and overage, includes a trimmed draft cut at the last word boundary or grapheme boundary, and points to `memory_store` for multi-line text. Note bodies have no fact limit.
 
 Local writes create the project store on the first call, unless `autoInit` is
 `false`; then a write needs `memory_init` first. Reads never need it: a project

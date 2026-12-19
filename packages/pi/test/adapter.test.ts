@@ -306,6 +306,7 @@ describe("adapter registration", () => {
       assert.ok(tool.parameters.properties, tool.name);
     }
     assert.deepEqual(f.tools.get("memory_write")!.parameters.required, ["content"]);
+    assert.match(f.tools.get("memory_write")!.parameters.properties.content.description!, /max 300 chars/);
     assert.deepEqual(f.tools.get("memory_read")!.parameters.required, []);
     assert.match(f.tools.get("memory_migrate")!.description, /\.pi\/memory/);
   });
@@ -433,6 +434,30 @@ describe("memory lifecycle", () => {
 
     failure(await f.call("memory_write", { root: join(f.base, "missing"), content: "nope" }), /Cannot resolve workspace root/);
     failure(await f.call("memory_init", { root: "~nobody/workspace" }), /Unsupported workspace root/);
+  });
+});
+
+describe("fact overflow", () => {
+  test("counts graphemes and returns the shared trimmed draft with isError", async (t) => {
+    const f = await fixture(t);
+    const combining = "e\u0301";
+    const exact = await f.call("memory_write", { content: combining.repeat(300) });
+    assert.match(success(exact), /Saved to local memory/);
+    const id = memoId(exact);
+
+    const long = "alpha beta " + "x".repeat(301);
+    const before = await readFile(memoryFile(f.cwd), "utf8");
+    const writeMessage = failure(await f.call("memory_write", { content: long }), /too long/);
+    assert.match(writeMessage, /312 chars/);
+    assert.match(writeMessage, /12 over/);
+    assert.match(writeMessage, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(writeMessage, /memory_store/);
+    assert.equal(await readFile(memoryFile(f.cwd), "utf8"), before);
+
+    const updateMessage = failure(await f.call("memory_update", { id, content: long }), /too long/);
+    assert.match(updateMessage, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(updateMessage, /memory_store/);
+    assert.equal(await readFile(memoryFile(f.cwd), "utf8"), before);
   });
 });
 

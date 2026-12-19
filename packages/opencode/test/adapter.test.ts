@@ -185,6 +185,7 @@ describe("tool registration", () => {
       assert.equal(typeof host.tools.get(name)!.description, "string", name);
     }
     assert.deepEqual(host.tools.get("memory_write")!.input.required, ["content"]);
+    assert.match(String((host.tools.get("memory_write")!.input.properties?.content as JsonSchema | undefined)?.description), /max 300 chars/);
     assert.deepEqual(host.tools.get("memory_read")!.input.required, undefined);
     assert.deepEqual(host.tools.get("memory_search")!.input.required, ["query"]);
   });
@@ -272,6 +273,30 @@ describe("facts", () => {
 
     assert.match(success(await host.call("memory_write", { content: "One durable fact." })), /Duplicate/);
     failure(await host.call("memory_write", { content: "x".repeat(301) }), /too long/);
+  });
+
+  test("counts graphemes and returns the shared trimmed draft with isError", async () => {
+    const root = await workspace();
+    const host = fakeHost(root);
+    await adapter.setup(host.ctx);
+    const combining = "e\u0301";
+    const exact = await host.call("memory_write", { content: combining.repeat(300) });
+    assert.match(success(exact), /Saved to local memory/);
+    const id = memoId(exact);
+
+    const long = "alpha beta " + "x".repeat(301);
+    const before = await readFile(memoryFile(root), "utf8");
+    const writeMessage = failure(await host.call("memory_write", { content: long }), /too long/);
+    assert.match(writeMessage, /312 chars/);
+    assert.match(writeMessage, /12 over/);
+    assert.match(writeMessage, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(writeMessage, /memory_store/);
+    assert.equal(await readFile(memoryFile(root), "utf8"), before);
+
+    const updateMessage = failure(await host.call("memory_update", { id, content: long }), /too long/);
+    assert.match(updateMessage, /Trimmed draft \(resend as is\):\nalpha beta\n/);
+    assert.match(updateMessage, /memory_store/);
+    assert.equal(await readFile(memoryFile(root), "utf8"), before);
   });
 
   test("searches, updates and restores a fact", async () => {
