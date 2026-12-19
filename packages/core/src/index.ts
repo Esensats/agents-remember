@@ -11,6 +11,7 @@ export * from "./notes.ts";
 export * from "./text.ts";
 export * from "./search.ts";
 export * from "./inject.ts";
+export * from "./snapshot.ts";
 export * from "./discover.ts";
 export * from "./delta.ts";
 export * from "./workspace.ts";
