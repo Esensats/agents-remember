@@ -1,8 +1,9 @@
-import { opendir, open, readdir, stat } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { lstat, opendir, open, readdir, realpath, stat } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
 import { parseEntries } from "./store.ts";
 import { CURRENT_VERSION, VERSION_FILE } from "./migration.ts";
 import { NESTED_SECTION_HEADER } from "./text.ts";
+import { resolveProjectRoot, type ProjectRootPolicy } from "./project-root.ts";
 
 /**
  * Discovery of nested workspaces that keep their own memory bank.
@@ -24,6 +25,8 @@ const SKIPPED = new Set([
 export interface NestedScanOptions {
   /** Workspace configuration directory, for example `.agents`. */
   dirName: string;
+  /** Project-root policy used for the scanned root and linked-worktree checks. */
+  policy?: ProjectRootPolicy;
   /** Levels below the scanned root to look at. 2 reaches `repos/<repo>`. */
   depth?: number;
   /** Directories probed at most. */
@@ -45,7 +48,7 @@ export interface NestedScanOptions {
 }
 
 export interface NestedStore {
-  /** Absolute child workspace root. */
+  /** Canonical absolute child workspace root. */
   root: string;
   /** Path relative to the scanned root, with `/` separators. */
   rel: string;
@@ -114,6 +117,24 @@ async function countNotes(notesDir: string): Promise<number> {
   }
 }
 
+/**
+ * The root to advertise for a nested bank: absolute and independent of the
+ * session's current working directory. Discovery stores an already canonical
+ * root; a root string is normalized to an absolute path.
+ */
+export function advertiseRoot(store: Pick<NestedStore, "root"> | string): string {
+  const root = typeof store === "string" ? store : store.root;
+  return resolve(root);
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 async function summarise(child: string, rel: string, dirName: string, maxMemoryBytes: number): Promise<NestedStore | null> {
   const storeDir = join(child, dirName, "memory");
   const markerFile = join(storeDir, VERSION_FILE);
@@ -143,18 +164,41 @@ async function summarise(child: string, rel: string, dirName: string, maxMemoryB
   }
   if (!info.isFile()) return null;
   const text = await readCapped(memoryFile, info.size, maxMemoryBytes);
+  const canonical = await canonicalPath(child);
+  const canonicalStoreDir = join(canonical, dirName, "memory");
   return {
-    root: child,
+    root: canonical,
     rel,
-    memoryFile,
+    memoryFile: join(canonicalStoreDir, "MEMORY.md"),
     facts: parseEntries(text).length,
-    notes: await countNotes(join(storeDir, "notes")),
+    notes: await countNotes(join(canonicalStoreDir, "notes")),
     bytes: info.size,
   };
 }
 
+/**
+ * Under repo-shared, a linked worktree resolves to the main repository root,
+ * so the worktree directory must not be advertised as a separate nested bank
+ * or descended into.
+ */
+async function isMappedLinkedWorktree(directory: string, configDirName: string): Promise<boolean> {
+  try {
+    await lstat(join(directory, ".git"));
+  } catch {
+    return false;
+  }
+  const resolved = await resolveProjectRoot(directory, {
+    policy: "repo-shared",
+    explicit: false,
+    configDirName,
+  });
+  if (resolved.status !== "resolved") return false;
+  return resolved.root !== await canonicalPath(directory);
+}
+
 async function walk(root: string, options: Required<Pick<NestedScanOptions,
   "dirName" | "depth" | "maxDirectories" | "maxStores" | "budgetMs" | "maxMemoryBytes">> & {
+    policy: ProjectRootPolicy;
     skip: ReadonlySet<string>;
     signal?: AbortSignal;
     now: () => number;
@@ -192,7 +236,7 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
         // A symlinked directory is neither probed nor followed: it can leave
         // the tree or loop back into it.
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        if (entry.name.startsWith(".") || options.skip.has(entry.name)) continue;
+        if (entry.name === ".git" || entry.name.startsWith(".") || options.skip.has(entry.name)) continue;
         names.push(entry.name);
         if (names.length > MAX_ENTRIES_PER_DIRECTORY) {
           truncated = true;
@@ -211,6 +255,10 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
       }
       visited++;
       const child = join(directory, name);
+      // Git metadata is never a workspace, and a linked worktree mapped back
+      // to the main repository is not a separate nested bank.
+      if (options.policy === "repo-shared" &&
+          await isMappedLinkedWorktree(child, options.dirName)) continue;
       const rel = relative(root, child).split(sep).join("/");
       let found: NestedStore | null = null;
       try {
@@ -220,11 +268,14 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
       }
       if (found !== null) {
         // A bank is a leaf: the child's own subdirectories belong to it.
-        if (!seen.has(found.memoryFile) && stores.length < options.maxStores) {
-          seen.add(found.memoryFile);
-          stores.push(found);
-        } else if (stores.length >= options.maxStores) {
-          truncated = true;
+        // Deduplicate by the canonical resolved workspace root.
+        if (!seen.has(found.root)) {
+          if (stores.length < options.maxStores) {
+            seen.add(found.root);
+            stores.push(found);
+          } else {
+            truncated = true;
+          }
         }
         continue;
       }
@@ -247,7 +298,7 @@ const cache = new Map<string, CacheEntry>();
 
 function cacheKey(root: string, options: NestedScanOptions): string {
   return [
-    root, options.dirName, options.depth ?? DEFAULT_DEPTH,
+    root, options.dirName, options.policy ?? "repo-shared", options.depth ?? DEFAULT_DEPTH,
     options.maxDirectories ?? DEFAULT_MAX_DIRECTORIES, options.maxStores ?? DEFAULT_MAX_STORES,
     options.budgetMs ?? DEFAULT_BUDGET_MS, options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES,
   ].join("\0");
@@ -287,17 +338,29 @@ export function discoverNestedStores(
     cache.delete(key);
   }
 
-  const scan = walk(root, {
-    dirName: options.dirName,
-    depth: options.depth ?? DEFAULT_DEPTH,
-    maxDirectories: options.maxDirectories ?? DEFAULT_MAX_DIRECTORIES,
-    maxStores: options.maxStores ?? DEFAULT_MAX_STORES,
-    budgetMs: options.budgetMs ?? DEFAULT_BUDGET_MS,
-    maxMemoryBytes: options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES,
-    skip: new Set([...SKIPPED, ...(options.skip ?? []), options.dirName]),
-    signal: options.signal,
-    now,
-  }).catch(() => emptyScan());
+  const policy = options.policy ?? "repo-shared";
+  const scan = (async () => {
+    // Discovery starts from the resolved workspace root, then never throws:
+    // a failure is an empty scan.
+    const resolved = await resolveProjectRoot(root, {
+      policy,
+      explicit: false,
+      configDirName: options.dirName,
+    });
+    if (resolved.status === "error") return emptyScan();
+    return walk(resolved.root, {
+      dirName: options.dirName,
+      policy,
+      depth: options.depth ?? DEFAULT_DEPTH,
+      maxDirectories: options.maxDirectories ?? DEFAULT_MAX_DIRECTORIES,
+      maxStores: options.maxStores ?? DEFAULT_MAX_STORES,
+      budgetMs: options.budgetMs ?? DEFAULT_BUDGET_MS,
+      maxMemoryBytes: options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES,
+      skip: new Set([...SKIPPED, ...(options.skip ?? []), options.dirName]),
+      signal: options.signal,
+      now,
+    });
+  })().catch(() => emptyScan());
 
   if (!useCache) return scan;
   cache.set(key, { at: now(), key, promise: scan });

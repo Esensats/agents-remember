@@ -15,6 +15,7 @@ export * from "./snapshot.ts";
 export * from "./discover.ts";
 export * from "./delta.ts";
 export * from "./workspace.ts";
+export * from "./project-root.ts";
 export * from "./migration.ts";
 
 // `store.ts` re-exports NoteMetadata for its own API; name it once explicitly so

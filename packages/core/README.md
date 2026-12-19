@@ -32,11 +32,25 @@ A populated store requires `remember.json` with `{"version":1}`. Use
 `@seangle/remember-migrators` for supported legacy stores; do not mark
 unvalidated content as current by hand.
 
-`discoverNestedStores()` finds child workspaces under a root, bounded by depth,
-directory count, wall-clock budget, and store count; it never follows a symlink,
-runs a subprocess, or calls a synchronous filesystem function, and a finished
-walk is cached for 30 s. `buildSnapshot()` lists what it found after the two
-scopes.
+`resolveProjectRoot()` and `resolveProjectStores()` select the canonical project
+bank root with filesystem reads only, without running Git or writing anything.
+`repo-shared` (the default) maps repository subdirectories and linked worktrees
+to the main working-tree root, `worktree-isolated` keeps a linked worktree
+isolated, and `directory` uses the target directory itself. An explicit target
+stays itself when it is a Git working-tree root, lies outside Git, or already
+has `<configDir>/memory`; malformed `.git` markers fall back safely to the
+canonical target instead of guessing. `workspaceRootOf()` returns the canonical
+root attached to a resolved local store, and the global store path is
+independent of that resolution.
+
+`discoverNestedStores()` finds child workspaces under the resolved workspace
+root, bounded by depth, directory count, wall-clock budget, and store count; it
+never follows a symlink, runs a subprocess, or calls a synchronous filesystem
+function, skips Git metadata and linked worktrees mapped back to the main
+repository under `repo-shared`, deduplicates canonical store roots, and caches a
+finished walk for 30 s. Each found store carries its canonical `root`;
+`advertiseRoot()` returns the absolute canonical path to show from any session
+working directory. `buildSnapshot()` lists what it found after the two scopes.
 
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later

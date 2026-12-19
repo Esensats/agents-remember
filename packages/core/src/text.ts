@@ -98,11 +98,14 @@ export const EMPTY_SNAPSHOT_TEXT =
 /**
  * The one-off notice that the session started working inside a nested bank.
  * `counts` comes from `describeCounts`, so the sentence stays grammatical for
- * either scope size.
+ * either scope size. Pass the bank's advertised canonical root so the quoted
+ * path works from any session working directory; callers that omit it keep the
+ * legacy relative path.
  */
-export function nestedBankReminder(rel: string, counts: string): string {
+export function nestedBankReminder(rel: string, counts: string, root?: string): string {
+  const target = root === undefined ? rel : root;
   return `<system_reminder>\n${rel} is a nested workspace with its own memory bank (${counts}), separate from project memory. ` +
-    `Read it with memory_read({root: "${rel}"}); save knowledge you gain there with the same root.\n</system_reminder>`;
+    `Read it with memory_read({root: ${JSON.stringify(target)}}); save knowledge you gain there with the same root.\n</system_reminder>`;
 }
 
 export const TOOL_COPY = {
