@@ -95,10 +95,23 @@ interface Tool {
   ) => Promise<ToolResult>;
 }
 
+interface FakeSessionEntry {
+  type: string;
+  [key: string]: unknown;
+}
+
+interface FakeSessionManager {
+  branch: FakeSessionEntry[];
+  getSessionId(): string;
+  getBranch(): FakeSessionEntry[];
+  buildSessionProjection?: () => { messages: unknown[] };
+}
+
 interface FakeContext {
   cwd: string;
   hasUI: true;
   ui: { notify(message: string, level: string): void };
+  sessionManager: FakeSessionManager;
 }
 
 interface Command {
@@ -187,6 +200,19 @@ async function fixture(t: TestContext, options: {
   const commands = new Map<string, Command>();
   const sent: { content: string; options: unknown }[] = [];
   const notifications: { message: string; level: string }[] = [];
+  const appends: { customType: string; data: unknown }[] = [];
+  let appendFailure: Error | null = null;
+  const sessionBranch: FakeSessionEntry[] = [];
+  const session: FakeSessionManager = {
+    branch: sessionBranch,
+    getSessionId: () => "test-session",
+    getBranch: () => sessionBranch.slice(),
+    buildSessionProjection: () => ({
+      messages: sessionBranch
+        .filter((entry) => entry.type === "message" && typeof entry.message === "object" && entry.message !== null)
+        .map((entry) => entry.message),
+    }),
+  };
   const fake = {
     registerTool(tool: Tool) {
       assert.ok(!tools.has(tool.name), `duplicate tool registration: ${tool.name}`);
@@ -201,6 +227,18 @@ async function fixture(t: TestContext, options: {
     },
     sendUserMessage(content: string, sendOptions: unknown) {
       sent.push({ content, options: sendOptions });
+    },
+    appendEntry(customType: string, data?: unknown) {
+      if (appendFailure !== null) throw appendFailure;
+      appends.push({ customType, data });
+      sessionBranch.push({
+        type: "custom",
+        customType,
+        data,
+        id: `custom-${appends.length}`,
+        parentId: null,
+        timestamp: new Date().toISOString(),
+      });
     },
   };
   try {
@@ -220,6 +258,7 @@ async function fixture(t: TestContext, options: {
     cwd,
     hasUI: true,
     ui: { notify(message: string, level: string) { notifications.push({ message, level }); } },
+    sessionManager: session,
   };
   const signal = new AbortController().signal;
 
@@ -229,7 +268,45 @@ async function fixture(t: TestContext, options: {
     return tool.execute("test-call", params, signal, undefined, ctx);
   }
 
-  const start = () => events.get("session_start")!({ type: "session_start" }, ctx);
+  const start = (event: Record<string, unknown> = {}) =>
+    events.get("session_start")!({ type: "session_start", reason: "startup", ...event }, ctx);
+  const shutdown = (event: Record<string, unknown> = {}) =>
+    events.get("session_shutdown")!({ type: "session_shutdown", reason: "quit", ...event }, ctx);
+  const compact = async (event: Record<string, unknown> = {}) => {
+    const compactionEntry = {
+      type: "compaction",
+      id: `compaction-${sessionBranch.length + 1}`,
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      summary: "summary",
+      firstKeptEntryId: "",
+      tokensBefore: 0,
+      ...event,
+    };
+    sessionBranch.push(compactionEntry);
+    await events.get("session_compact")!({
+      type: "session_compact",
+      compactionEntry,
+      fromExtension: false,
+      reason: "manual",
+      willRetry: false,
+    }, ctx);
+    return compactionEntry;
+  };
+  const addSystemMessage = (sections: Record<string, string | null>) => {
+    const message = { role: "system", content: "", sections, timestamp: 0 };
+    sessionBranch.push({
+      type: "message",
+      id: `message-${sessionBranch.length + 1}`,
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message,
+    });
+    return message;
+  };
+  const setAppendFailure = (error: Error | null) => {
+    appendFailure = error;
+  };
 
   async function prompt() {
     const event: Record<string, unknown> = {
@@ -293,7 +370,11 @@ async function fixture(t: TestContext, options: {
 
   const command = (args: string) => commands.get("memory")!.handler(args, ctx);
 
-  return { base, cwd, other, globalDir, tools, events, commands, sent, notifications, ctx, transcript, call, start, prompt, messages, reminder, command };
+  return {
+    base, cwd, other, globalDir, tools, events, commands, sent, notifications, ctx, transcript,
+    appends, session, addSystemMessage, setAppendFailure, call, start, shutdown, compact, prompt,
+    messages, reminder, command,
+  };
 }
 
 describe("adapter registration", () => {
@@ -701,6 +782,205 @@ describe("prompt injection", () => {
     assert.match(f.notifications[0].message, /local memory unavailable/);
     assert.deepEqual(await f.prompt(), {});
     assert.match(success(await f.call("memory_status", {})), /facts/);
+  });
+});
+
+describe("session resume", () => {
+  const frozenEntry = (data: unknown, id = "custom-test") => ({
+    type: "custom",
+    customType: "remember-frozen",
+    data,
+    id,
+    parentId: null,
+    timestamp: new Date().toISOString(),
+  });
+
+  test("restores the frozen section on startup, reload, resume, and fork", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Frozen resume fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Frozen resume fact\./);
+    assert.equal(f.appends.length, 1);
+    assert.equal(f.appends[0].customType, "remember-frozen");
+    const data = f.appends[0].data as Record<string, unknown>;
+    assert.equal(data.v, 1);
+    assert.equal(data.cwd, f.cwd);
+    assert.equal(data.text, base);
+    assert.equal(typeof data.globalText, "string");
+    f.addSystemMessage({ remember: base });
+
+    for (const reason of ["startup", "reload", "resume", "fork"]) {
+      await f.shutdown({ reason });
+      await f.start({ reason });
+      const section = (await f.prompt()).remember;
+      assert.equal(section, base, `${reason} keeps the frozen section`);
+      assert.equal(await f.reminder(), "", `${reason} has no change block`);
+      assert.equal(f.appends.length, 1, `${reason} does not append another entry`);
+    }
+  });
+
+  test("after resume, the first request tails only changes since the frozen baseline", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline fact before resume." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    const stored = JSON.stringify(f.appends[0].data);
+    f.addSystemMessage({ remember: base });
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+
+    await f.call("memory_write", { content: "Fresh fact after resume." });
+    const section = (await f.prompt()).remember;
+    assert.equal(section, base, "resumed section is the stored bytes");
+    assert.equal(f.appends.length, 1, "restore does not persist again");
+    const reminder = await f.reminder();
+    assert.match(reminder, /Fresh fact after resume\./);
+    assert.doesNotMatch(reminder, /Baseline fact before resume\./);
+    assert.equal(await f.reminder(), "", "the tail delta is delivered once");
+    assert.equal(f.appends.length, 1, "advancing the baseline does not append");
+    assert.equal(JSON.stringify(f.appends[0].data), stored, "stored entry stays the freeze baseline");
+  });
+
+  test("a legacy session without a frozen entry freezes fresh and appends one", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Legacy session fact." });
+    f.addSystemMessage({ remember: "<remember>old head without entry</remember>" });
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+
+    const section = (await f.prompt()).remember ?? "";
+    assert.match(section, /Legacy session fact\./);
+    assert.notEqual(section, "<remember>old head without entry</remember>");
+    assert.equal(f.appends.length, 1);
+    assert.equal(f.appends[0].customType, "remember-frozen");
+  });
+
+  test("an empty store never appends a frozen entry", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.prompt();
+    assert.equal(f.appends.length, 0);
+    await f.call("memory_init", {});
+    await f.prompt();
+    await f.prompt();
+    assert.equal(f.appends.length, 0);
+  });
+
+  test("repeated prompts and writes do not append another frozen entry", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Only frozen fact." });
+    const base = (await f.prompt()).remember;
+    assert.equal(f.appends.length, 1);
+    await f.prompt();
+    assert.equal(f.appends.length, 1);
+    await f.call("memory_write", { content: "Later fact." });
+    await f.prompt();
+    assert.equal((await f.prompt()).remember, base);
+    await f.reminder();
+    assert.equal(f.appends.length, 1);
+  });
+
+  test("compaction appends one new frozen entry and ignores the old one on restore", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Fact before compaction." });
+    const first = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    f.addSystemMessage({ remember: first });
+
+    await f.call("memory_write", { content: "Fact after compaction." });
+    await f.compact();
+
+    // The old entry precedes the compaction, so a resumed session must ignore it.
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    const second = (await f.prompt()).remember ?? "";
+    assert.notEqual(second, first, "compaction takes a fresh baseline");
+    assert.match(second, /Fact before compaction\./);
+    assert.match(second, /Fact after compaction\./);
+    assert.equal(f.appends.length, 2, "the new freeze appends exactly one entry");
+    assert.equal(await f.reminder(), "", "a fresh freeze has no tail delta");
+
+    // The new entry after the compaction is the one a later resume restores.
+    f.addSystemMessage({ remember: second });
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, second);
+    assert.equal(f.appends.length, 2);
+  });
+
+  test("a resumed session tails a global-memory change from the stored baseline", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { scope: "global", content: "Global baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    const data = f.appends[0].data as Record<string, unknown>;
+    assert.match(String(data.globalText), /Global baseline fact\./);
+    f.addSystemMessage({ remember: base });
+
+    await f.call("memory_write", { scope: "global", content: "Global changed fact." });
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    const reminder = await f.reminder();
+    assert.match(reminder, /global memory changed/);
+    assert.equal(await f.reminder(), "");
+    assert.equal(f.appends.length, 1);
+  });
+
+  test("a mismatched cwd, corrupt payload, or changed head falls back to a fresh freeze", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Fallback fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(f.appends.length, 1);
+    const valid = f.appends[0].data as Record<string, unknown>;
+
+    // Wrong working directory.
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push(frozenEntry({ ...valid, cwd: f.other }, "custom-wrong-cwd"));
+    f.addSystemMessage({ remember: base });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 2, "cwd mismatch triggers a new freeze");
+
+    // Corrupt state shape.
+    const validAgain = f.appends[1].data as Record<string, unknown>;
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push(frozenEntry({ ...validAgain, state: { facts: "broken", notes: [], nested: [] } }, "custom-corrupt"));
+    f.addSystemMessage({ remember: base });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 3, "corrupt payload triggers a new freeze");
+
+    // Valid entry, but the current system prompt carries a different section.
+    const validThird = f.appends[2].data as Record<string, unknown>;
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push(frozenEntry(validThird, "custom-head-mismatch"));
+    f.addSystemMessage({ remember: "<remember>different head</remember>" });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 4, "head mismatch triggers a new freeze");
+  });
+
+  test("a failing session append never blocks the prompt", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Persisted fact." });
+    f.setAppendFailure(new Error("disk full"));
+    const section = (await f.prompt()).remember ?? "";
+    assert.match(section, /Persisted fact\./);
+    assert.equal(f.appends.length, 0);
+    assert.equal((await f.prompt()).remember, section, "the in-memory freeze still holds");
+    assert.equal(f.appends.length, 0);
   });
 });
 

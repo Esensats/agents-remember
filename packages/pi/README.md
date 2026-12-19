@@ -67,7 +67,27 @@ invalidating the cached prefix of the whole conversation. Once the block is in a
 request the baseline advances past it, so a change is announced when it happens
 rather than standing in every later request. Set `REMEMBER_AUTO_INJECT=0` to turn
 injection off and leave the tools alone: that drops the snapshot section and the
-change reminder, while every `memory_*` tool keeps working.
+change reminder, while every `memory_*` tool keeps working. No frozen entry is
+written or restored in that mode.
+
+Reloads, resumes, forks, and restarts with `--continue` or `--session` restore
+the frozen section and its diff baseline from the newest `remember-frozen`
+custom entry on the active session branch, provided it comes after the latest
+compaction entry. The entry is appended once when a session first freezes real
+content (up to 512 KiB; a larger snapshot stays in memory only) and is never
+rewritten by writes or reminders. After resume the section stays byte-identical
+and only changes since that baseline travel in the tail; the stored entry
+remains the freeze baseline. If the entry is missing (for example in sessions
+from 0.5.2 or earlier), corrupt, recorded for another working directory, older
+than a compaction, or Pi's projected `remember` section differs from its stored
+text, the adapter falls back to a fresh freeze and appends a new entry. A
+compaction forgets the old baseline, so the next request freezes and appends a
+new entry that later resumes use.
+
+The frozen snapshot text and its diff state, including memory facts and note
+titles, are stored in that custom session entry and therefore in the session
+JSONL file as well as in the memory store. Custom entries do not enter model
+context. Keep session files private as you would the memory stores.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
 are listed under `## Nested workspace memory` with their path, fact count, and

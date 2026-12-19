@@ -27,6 +27,13 @@ import {
 /** System-prompt section name; Pi wraps it in a matching <remember> tag. */
 const SNAPSHOT_SECTION = "remember";
 
+/** Custom session-entry type that persists the frozen section across a restart. */
+const FROZEN_ENTRY_TYPE = "remember-frozen";
+const FROZEN_ENTRY_VERSION = 1;
+
+/** Larger snapshots stay in memory only; a session entry must not grow without bound. */
+const MAX_FROZEN_ENTRY_BYTES = 512 * 1024;
+
 /** Bounds for the just-in-time nested-bank notices per session. */
 const MAX_NESTED_NOTICES = 3;
 
@@ -38,6 +45,68 @@ const MUTATING = new Set([
   "memory_init", "memory_write", "memory_store", "memory_update",
   "memory_forget", "memory_restore", "memory_migrate",
 ]);
+
+/** The frozen prompt section and the baseline it was rendered from. */
+interface FrozenEntryData {
+  v: 1;
+  cwd: string;
+  text: string;
+  state: SnapshotState;
+  globalText: string;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Validate the persisted diff state before a resumed session can use it. */
+function isFrozenState(value: unknown): value is SnapshotState {
+  if (!isRecord(value) || !Array.isArray(value.facts) || !Array.isArray(value.notes) || !Array.isArray(value.nested)) {
+    return false;
+  }
+  const factsOk = value.facts.every((fact) =>
+    isRecord(fact) && typeof fact.line === "string" && (fact.meta === undefined || typeof fact.meta === "string"));
+  const notesOk = value.notes.every((note) =>
+    isRecord(note) &&
+    typeof note.id === "string" && typeof note.rel === "string" && typeof note.description === "string" &&
+    typeof note.created === "string" && typeof note.modified === "string");
+  const nestedOk = value.nested.every((store) =>
+    isRecord(store) && typeof store.rel === "string" &&
+    typeof store.facts === "number" && typeof store.notes === "number");
+  return factsOk && notesOk && nestedOk;
+}
+
+/** Parse one custom entry's payload; `null` means ignore it and freeze afresh. */
+function parseFrozenEntry(data: unknown, cwd: string): FrozenEntryData | null {
+  if (!isRecord(data)) return null;
+  if (data.v !== FROZEN_ENTRY_VERSION || data.cwd !== cwd) return null;
+  if (typeof data.text !== "string" || data.text.length === 0) return null;
+  if (typeof data.globalText !== "string") return null;
+  if (!isFrozenState(data.state)) return null;
+  return { v: FROZEN_ENTRY_VERSION, cwd, text: data.text, state: data.state, globalText: data.globalText };
+}
+
+/**
+ * Confirm the session head really carries the frozen section before adopting
+ * its baseline. Without the projection API, the validated entry is enough.
+ */
+function projectedRememberMatches(sessionManager: unknown, expected: string): boolean {
+  const manager = sessionManager as { buildSessionProjection?: () => unknown } | null | undefined;
+  if (typeof manager?.buildSessionProjection !== "function") return true;
+  try {
+    const projection = manager.buildSessionProjection();
+    if (!isRecord(projection) || !Array.isArray(projection.messages)) return false;
+    let current: string | null = null;
+    for (const message of projection.messages) {
+      if (!isRecord(message) || message.role !== "system" || !isRecord(message.sections)) continue;
+      if (!Object.prototype.hasOwnProperty.call(message.sections, SNAPSHOT_SECTION)) continue;
+      const value = message.sections[SNAPSHOT_SECTION];
+      current = typeof value === "string" ? value : null;
+    }
+    return current === expected;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Offer a migration once per workspace and session when a legacy store exists
@@ -135,6 +204,47 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  /** Persist the frozen snapshot as a custom entry that never enters LLM context. */
+  const persistFrozen = (cwd: string, state: SnapshotState, text: string, globalText: string): void => {
+    try {
+      const data: FrozenEntryData = { v: FROZEN_ENTRY_VERSION, cwd, text, state, globalText };
+      if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_FROZEN_ENTRY_BYTES) return;
+      (pi as { appendEntry?: (customType: string, data?: unknown) => void }).appendEntry?.(FROZEN_ENTRY_TYPE, data);
+    } catch {
+      // Session persistence is best effort: an unwritable session never blocks a prompt.
+    }
+  };
+
+  /** Adopt the newest valid frozen entry after the latest compaction on the active branch. */
+  const restoreFrozen = (ctx: { cwd: string; sessionManager?: unknown }): boolean => {
+    try {
+      const manager = ctx.sessionManager as { getBranch?: () => unknown } | null | undefined;
+      if (typeof manager?.getBranch !== "function") return false;
+      const branch = manager.getBranch();
+      if (!Array.isArray(branch)) return false;
+      let lastCompaction = -1;
+      for (let index = 0; index < branch.length; index++) {
+        const entry = branch[index];
+        if (isRecord(entry) && entry.type === "compaction") lastCompaction = index;
+      }
+      let data: FrozenEntryData | null = null;
+      let frozenIndex = -1;
+      for (let index = branch.length - 1; index >= 0; index--) {
+        const entry = branch[index];
+        if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== FROZEN_ENTRY_TYPE) continue;
+        frozenIndex = index;
+        data = parseFrozenEntry(entry.data, ctx.cwd);
+        break;
+      }
+      if (data === null || frozenIndex <= lastCompaction) return false;
+      if (!projectedRememberMatches(manager, data.text)) return false;
+      ledger.freeze(sessionKey, data.state, data.text, data.globalText);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   /** Recompute the change block after a memory write, so the next request is current. */
   const refreshReminder = async (cwd: string): Promise<void> => {
     try {
@@ -150,10 +260,15 @@ export default function (pi: ExtensionAPI) {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    const previousKey = sessionKey;
+    sessionKey = keyOf(ctx);
+    if (previousKey !== sessionKey) ledger.forget(previousKey);
+    ledger.forget(sessionKey);
     noticeWorkspace = null;
     reminder = "";
     pending = null;
     clearNestedNotices();
+    if (config.autoInject) restoreFrozen(ctx);
     // Adopt a store that already exists without a marker (e.g. a copied tree),
     // and surface an invalid version instead of injecting nothing silently.
     const stores = storesFor(ctx.cwd, config);
@@ -197,6 +312,7 @@ export default function (pi: ExtensionAPI) {
       // protect, and its first real snapshot may then appear without waste.
       if (live !== "") {
         ledger.freeze(sessionKey, inputs.state, live, inputs.globalText);
+        persistFrozen(ctx.cwd, inputs.state, live, inputs.globalText);
         frozen = live;
       }
       reminder = "";
