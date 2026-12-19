@@ -10,7 +10,10 @@ import { NESTED_SECTION_HEADER, SNAPSHOT_INTRO } from "./text.ts";
  * entry-count budget. Entries are atomic: a fact line, its metadata comment and
  * a note catalogue line are never cut in half. When a budget excludes entries,
  * one omission line says how many did not fit. Fixed trust framing and section
- * headings stay outside every content budget.
+ * headings stay outside every content budget; the nested heading and
+ * explanation line are part of the nested section and count inside its budget.
+ * Character counts use UTF-16 code units (`String.length`), matching the host
+ * string checks, and whole entries are kept so a surrogate pair is never split.
  *
  * This module is pure: it takes already-read catalogues and a nested scan, never
  * touches the filesystem, and returns deterministic bytes plus usage and the
@@ -18,9 +21,9 @@ import { NESTED_SECTION_HEADER, SNAPSHOT_INTRO } from "./text.ts";
  * `middleTruncate` remain in `inject.ts` for compatibility.
  */
 
-/** One section's limits. `maxChars` counts the section body and its omission line. */
+/** One section's limits. Values must be finite and non-negative; fractions are floored. */
 export interface SectionBudget {
-  /** Characters the section body, omission line included, may use. */
+  /** UTF-16 code units (`String.length`) the section body and omission line may use; the nested header counts too. */
   maxChars: number;
   /** Whole entries the section may show. Omission counts still include all entries. */
   maxEntries: number;
@@ -54,7 +57,7 @@ export const DEFAULT_SNAPSHOT_BUDGETS: SnapshotBudgets = {
 
 /** What one rendered section used, and what its budget left out. */
 export interface SectionUse {
-  /** Characters in the rendered section body (omission line included). */
+  /** UTF-16 code units in the rendered section body (omission line and nested header included). */
   chars: number;
   /** Entries shown. */
   shown: number;
@@ -66,7 +69,7 @@ export interface SectionUse {
   omittedPinned: number;
   /** True when anything was left out, or a nested scan was incomplete. */
   truncated: boolean;
-  /** Characters all entries would have taken without any budget. */
+  /** UTF-16 code units all entries would have taken without any budget (nested header included). */
   totalChars: number;
 }
 
@@ -75,11 +78,11 @@ export interface RenderUsage {
   global: { facts: SectionUse; notes: SectionUse };
   local: { facts: SectionUse; notes: SectionUse };
   nested: SectionUse;
-  /** Characters in the full rendered text, framing and headings included. */
+  /** UTF-16 code units in the full rendered text, framing and headings included. */
   chars: number;
-  /** Sum of every section's rendered `chars` (bodies and omission lines only). */
+  /** Sum of every section's rendered `chars` (bodies, omission lines and the nested header). */
   contentChars: number;
-  /** Sum of every section's `totalChars` (all entries, no budget). */
+  /** Sum of every section's `totalChars` (all entries, no budget; nested header included). */
   totalChars: number;
   /** Sum of every section's `shown` entries. */
   shown: number;
@@ -127,13 +130,22 @@ export interface SnapshotInput {
   nested?: NestedScan | NestedStore[] | null;
 }
 
-/** Configuration for `renderSnapshot`. All framing fields stay outside content budgets. */
+/**
+ * Configuration for `renderSnapshot`. Intro, wrapper and ordinary section
+ * headings stay outside content budgets; nested heading/note count inside the
+ * nested budget as part of its section body.
+ */
 export interface RenderOptions {
   /** Section budgets. Default `DEFAULT_SNAPSHOT_BUDGETS`. */
   budgets?: SnapshotBudgets;
   /** Project name in the default project heading. */
   projectName?: string;
-  /** Include `#note [[...]]` reference lines from `MEMORY.md` as facts. Default true. */
+  /**
+   * Include `#note [[...]]` reference lines from `MEMORY.md` as facts. Default
+   * false: a reference whose rel is present in `catalogue.notes` is omitted so
+   * it is not duplicated by the note titles section. Dangling references are
+   * always kept. Set true to keep every reference line, known ones included.
+   */
   includeNoteRefs?: boolean;
   /** Fixed trust framing above the sections. Default `SNAPSHOT_INTRO`; empty omits it. */
   intro?: string | null;
@@ -157,7 +169,7 @@ export interface RenderOptions {
   wrap?: boolean;
 }
 
-/** The result of one pure render: bytes, usage and state from the same catalogue read. */
+/** The whole-snapshot result of one pure render: bytes, usage and state from the same catalogue read. */
 export interface RenderedSection {
   text: string;
   usage: RenderUsage;
@@ -193,9 +205,27 @@ function useOnly(fitted: FittedSection): SectionUse {
   };
 }
 
-function limitValue(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-  return Math.max(0, Math.floor(value));
+function validateCount(value: number, name: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`${name} must be a finite non-negative number.`);
+  }
+  return Math.floor(value);
+}
+
+function validateSectionBudget(budget: SectionBudget | null | undefined, name: string): void {
+  if (budget === null || budget === undefined || typeof budget !== "object") {
+    throw new RangeError(`${name} must be a budget object.`);
+  }
+  validateCount(budget.maxChars, `${name}.maxChars`);
+  validateCount(budget.maxEntries, `${name}.maxEntries`);
+}
+
+function validateBudgets(budgets: SnapshotBudgets): void {
+  validateSectionBudget(budgets.global?.facts, "budgets.global.facts");
+  validateSectionBudget(budgets.global?.notes, "budgets.global.notes");
+  validateSectionBudget(budgets.local?.facts, "budgets.local.facts");
+  validateSectionBudget(budgets.local?.notes, "budgets.local.notes");
+  validateSectionBudget(budgets.nested, "budgets.nested");
 }
 
 /**
@@ -211,13 +241,13 @@ export function fitWholeEntries(
   options: FitWholeEntriesOptions,
 ): FittedSection {
   const total = blocks.length;
+  const maxChars = validateCount(options.maxChars, "maxChars");
+  const maxEntries = options.maxEntries === undefined ? total : validateCount(options.maxEntries, "maxEntries");
+  const pinnedCount = Math.min(total, options.pinned === undefined ? 0 : validateCount(options.pinned, "pinned"));
   if (total === 0) return { text: "", ...emptyUse() };
 
-  const maxChars = limitValue(options.maxChars, 0);
-  const maxEntries = limitValue(options.maxEntries, total);
   const separator = options.separator ?? "\n\n";
   const header = options.header ?? "";
-  const pinnedCount = Math.min(total, limitValue(options.pinned, 0));
   const tail = options.tail ?? ((counts: FitTailCounts) => `[${counts.omitted} more not shown]`);
 
   // prefix[k] is the joined length of the first k blocks with separators between them.
@@ -333,10 +363,18 @@ function nestedTail(counts: FitTailCounts): string {
   return `- +${counts.omitted} more (memory_status)`;
 }
 
-function fitFacts(facts: readonly MemoryEntry[], budget: SectionBudget, includeNoteRefs: boolean): FittedSection {
+function fitFacts(
+  facts: readonly MemoryEntry[],
+  knownNoteRefs: ReadonlySet<string>,
+  budget: SectionBudget,
+  includeNoteRefs: boolean,
+): FittedSection {
   const candidates = includeNoteRefs
     ? facts
-    : facts.filter((entry) => noteReference(entry) === null);
+    : facts.filter((entry) => {
+      const ref = noteReference(entry);
+      return ref === null || !knownNoteRefs.has(ref);
+    });
   const pinned = candidates.filter((entry) => isPinned(entry));
   const others = candidates.filter((entry) => !isPinned(entry)).reverse();
   const ordered = [...pinned, ...others];
@@ -350,10 +388,28 @@ function fitFacts(facts: readonly MemoryEntry[], budget: SectionBudget, includeN
   });
 }
 
+function parsedTimestamp(value: string): number | null {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Newest first chronologically; equal instants tie; unparseable values sort after valid ones by raw text. */
+function compareTimestampsDesc(a: string, b: string): number {
+  const ta = parsedTimestamp(a);
+  const tb = parsedTimestamp(b);
+  if (ta !== null && tb !== null) {
+    if (ta !== tb) return ta > tb ? -1 : 1;
+    return 0;
+  }
+  if (ta !== null) return -1;
+  if (tb !== null) return 1;
+  return compareText(b, a);
+}
+
 function fitNotes(notes: readonly NoteRecord[], budget: SectionBudget): FittedSection {
   const ordered = [...notes].sort((a, b) =>
-    compareText(b.metadata.modified, a.metadata.modified) ||
-    compareText(b.metadata.created, a.metadata.created) ||
+    compareTimestampsDesc(a.metadata.modified, b.metadata.modified) ||
+    compareTimestampsDesc(a.metadata.created, b.metadata.created) ||
     compareText(a.rel, b.rel));
   const blocks = ordered.map((note) =>
     `- [${note.metadata.id}] [[${note.rel}]] ${note.metadata.description}`);
@@ -429,14 +485,17 @@ function withHeading(heading: string | null | undefined, body: string): string {
  */
 export function renderSnapshot(input: SnapshotInput, options: RenderOptions = {}): RenderedSection {
   const budgets = options.budgets ?? DEFAULT_SNAPSHOT_BUDGETS;
-  const includeNoteRefs = options.includeNoteRefs ?? true;
+  validateBudgets(budgets);
+  const includeNoteRefs = options.includeNoteRefs ?? false;
   const globalCatalogue = input.global ?? { text: "", facts: [], notes: [] };
   const localCatalogue = input.local ?? { text: "", facts: [], notes: [] };
   const state = stateFromCatalogue(localCatalogue, input.nested ?? undefined);
 
-  const globalFacts = fitFacts(globalCatalogue.facts, budgets.global.facts, includeNoteRefs);
+  const globalKnownRefs = new Set(globalCatalogue.notes.map((note) => note.rel));
+  const localKnownRefs = new Set(localCatalogue.notes.map((note) => note.rel));
+  const globalFacts = fitFacts(globalCatalogue.facts, globalKnownRefs, budgets.global.facts, includeNoteRefs);
   const globalNotes = fitNotes(globalCatalogue.notes, budgets.global.notes);
-  const localFacts = fitFacts(localCatalogue.facts, budgets.local.facts, includeNoteRefs);
+  const localFacts = fitFacts(localCatalogue.facts, localKnownRefs, budgets.local.facts, includeNoteRefs);
   const localNotes = fitNotes(localCatalogue.notes, budgets.local.notes);
   const nestedFit = fitNested(input.nested, budgets.nested, options);
 

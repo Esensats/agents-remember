@@ -272,29 +272,49 @@ test("snapshot: notes sort by modified desc, created desc, rel asc and drop whol
   assert.ok(!tight.text.includes("notes/a.md"));
 });
 
-test("snapshot: includeNoteRefs controls #note reference lines without touching notes", () => {
-  const notes = [note("notes/a.md", "fffffff1", "Alpha", "2026-01-01T00:00Z", "2026-01-01T00:00Z")];
-  const facts = [
+test("snapshot: known #note refs dedupe by default, dangling refs stay, true keeps all refs", () => {
+  const localNotes = [note("notes/a.md", "fffffff1", "Alpha", "2026-01-01T00:00Z", "2026-01-01T00:00Z")];
+  const globalNotes = [note("notes/g.md", "fffffff3", "Global", "2026-01-01T00:00Z", "2026-01-01T00:00Z")];
+  const localFacts = [
     fact("normal fact", "<!-- [fffffff2] -->"),
-    fact("#note [[notes/a.md]] Alpha", "<!-- 2026-01-01T00:00Z [fffffff1] modified 2026-01-01T00:00Z -->"),
+    fact("#note [[notes/a.md]] Alpha", "<!-- 2026-01-01T00:00Z [fffffff1] -->"),
+    fact("#note [[notes/missing.md]] Dangling", "<!-- [fffffff4] -->"),
   ];
-  const withRefs = renderSnapshot(
-    { local: catalogue(facts, notes) },
-    plainOptions({ budgets: wideBudgets(), includeNoteRefs: true }),
-  );
-  assert.equal(withRefs.usage.local.facts.total, 2);
-  assert.match(withRefs.text, /#note \[\[notes\/a\.md\]\] Alpha/);
-  assert.match(withRefs.text, /- \[fffffff1\] \[\[notes\/a\.md\]\] Alpha/);
+  const globalFacts = [
+    fact("#note [[notes/g.md]] Global", "<!-- [fffffff5] -->"),
+    fact("#note [[notes/gone.md]] Dangling global", "<!-- [fffffff6] -->"),
+  ];
+  const input = { global: catalogue(globalFacts, globalNotes), local: catalogue(localFacts, localNotes) };
 
-  const withoutRefs = renderSnapshot(
-    { local: catalogue(facts, notes) },
+  const defaults = renderSnapshot(input, plainOptions({ budgets: wideBudgets() }));
+  assert.equal(defaults.usage.global.facts.total, 1);
+  assert.equal(defaults.usage.global.notes.total, 1);
+  assert.equal(defaults.usage.local.facts.total, 2);
+  assert.equal(defaults.usage.local.notes.total, 1);
+  assert.doesNotMatch(defaults.text, /#note \[\[notes\/a\.md\]\]/);
+  assert.doesNotMatch(defaults.text, /#note \[\[notes\/g\.md\]\]/);
+  assert.match(defaults.text, /#note \[\[notes\/missing\.md\]\] Dangling/);
+  assert.match(defaults.text, /#note \[\[notes\/gone\.md\]\] Dangling global/);
+  assert.match(defaults.text, /- \[fffffff1\] \[\[notes\/a\.md\]\] Alpha/);
+  assert.match(defaults.text, /- \[fffffff3\] \[\[notes\/g\.md\]\] Global/);
+
+  const explicitFalse = renderSnapshot(
+    input,
     plainOptions({ budgets: wideBudgets(), includeNoteRefs: false }),
   );
-  assert.equal(withoutRefs.usage.local.facts.total, 1);
-  assert.equal(withoutRefs.usage.local.notes.total, 1);
-  assert.doesNotMatch(withoutRefs.text, /#note/);
-  assert.match(withoutRefs.text, /normal fact/);
-  assert.match(withoutRefs.text, /- \[fffffff1\] \[\[notes\/a\.md\]\] Alpha/);
+  assert.equal(explicitFalse.text, defaults.text);
+  assert.equal(explicitFalse.usage.local.facts.total, 2);
+
+  const explicitTrue = renderSnapshot(
+    input,
+    plainOptions({ budgets: wideBudgets(), includeNoteRefs: true }),
+  );
+  assert.equal(explicitTrue.usage.global.facts.total, 2);
+  assert.equal(explicitTrue.usage.local.facts.total, 3);
+  assert.match(explicitTrue.text, /#note \[\[notes\/a\.md\]\] Alpha/);
+  assert.match(explicitTrue.text, /#note \[\[notes\/g\.md\]\] Global/);
+  assert.match(explicitTrue.text, /#note \[\[notes\/missing\.md\]\] Dangling/);
+  assert.match(explicitTrue.text, /- \[fffffff1\] \[\[notes\/a\.md\]\] Alpha/);
 });
 
 test("snapshot: sections are isolated; a full section never consumes another's budget", () => {
@@ -518,6 +538,142 @@ test("snapshot: rendering is byte-stable and does not mutate inputs", () => {
   }), snapshotBefore);
   assert.ok(first.text.indexOf("notes/a.md") < first.text.indexOf("notes/z.md"));
   assert.ok(first.text.indexOf("- a —") < first.text.indexOf("- a/b —"));
+});
+
+test("snapshot: note timestamps sort chronologically across offsets, seconds and fractions", () => {
+  const notes = [
+    note("notes/a.md", "77777771", "A", "2026-01-01T00:00Z", "2026-01-03T00:00:00Z"),
+    note("notes/b.md", "77777772", "B", "2026-01-02T00:00Z", "2026-01-02T19:00:00-05:00"),
+    note("notes/c.md", "77777773", "C", "2026-01-03T00:00Z", "2026-01-03T01:00:00+02:00"),
+    note("notes/d.md", "77777774", "D", "2026-01-02T00:00Z", "2026-01-02T23:30:00.500Z"),
+    note("notes/e.md", "77777775", "E", "2026-01-02T00:00Z", "2026-01-02T23:30:00Z"),
+  ];
+  const rendered = renderSnapshot(
+    { local: catalogue([], notes) },
+    plainOptions({ budgets: wideBudgets() }),
+  );
+  // b and a are the same instant (19:00-05:00 = 00:00Z), so created desc puts b first.
+  // d has a fractional second after e; c is 01:00+02:00 = 23:00Z, older than both.
+  assert.equal(rendered.text, [
+    "- [77777772] [[notes/b.md]] B",
+    "- [77777771] [[notes/a.md]] A",
+    "- [77777774] [[notes/d.md]] D",
+    "- [77777775] [[notes/e.md]] E",
+    "- [77777773] [[notes/c.md]] C",
+  ].join("\n"));
+});
+
+test("snapshot: zero budgets omit every section with accurate usage", () => {
+  const zero = { maxChars: 0, maxEntries: 0 };
+  const zeroBudgets: SnapshotBudgets = {
+    global: { facts: { ...zero }, notes: { ...zero } },
+    local: { facts: { ...zero }, notes: { ...zero } },
+    nested: { ...zero },
+  };
+  const facts = [fact("one", "<!-- [99999991] -->"), fact("two", "<!-- [99999992] -->")];
+  const notes = [note("notes/a.md", "99999993", "Alpha", "2026-01-01T00:00Z", "2026-01-01T00:00Z")];
+  const rendered = renderSnapshot(
+    { local: catalogue(facts, notes), nested: scanOf([{ rel: "child", facts: 1, notes: 0 }]) },
+    plainOptions({ budgets: zeroBudgets }),
+  );
+  assert.equal(rendered.text, "");
+  assert.equal(rendered.usage.chars, 0);
+  assert.equal(rendered.usage.local.facts.chars, 0);
+  assert.equal(rendered.usage.local.facts.shown, 0);
+  assert.equal(rendered.usage.local.facts.total, 2);
+  assert.equal(rendered.usage.local.facts.omitted, 2);
+  assert.equal(rendered.usage.local.facts.truncated, true);
+  assert.ok(rendered.usage.local.facts.totalChars > 0);
+  assert.equal(rendered.usage.local.notes.omitted, 1);
+  assert.equal(rendered.usage.nested.omitted, 1);
+  assert.equal(rendered.usage.nested.truncated, true);
+
+  const entriesZero = budgetsWith((b) => {
+    b.local.facts = { maxChars: 10000, maxEntries: 0 };
+  });
+  const tailOnly = renderSnapshot(
+    { local: catalogue(facts) },
+    plainOptions({ budgets: entriesZero }),
+  );
+  assert.equal(tailOnly.text, "[2 older facts not shown: memory_read({query})]");
+  assert.equal(tailOnly.usage.local.facts.shown, 0);
+  assert.equal(tailOnly.usage.local.facts.chars, tailOnly.text.length);
+});
+
+test("snapshot: non-finite and negative budgets are rejected; fractions are floored", () => {
+  for (const bad of [Infinity, -Infinity, NaN, -1]) {
+    const budgets = budgetsWith((b) => { b.local.facts.maxChars = bad; });
+    assert.throws(
+      () => renderSnapshot({ local: catalogue([]) }, plainOptions({ budgets })),
+      RangeError,
+      `maxChars ${String(bad)} must throw even for an empty store`,
+    );
+    const entriesBudgets = budgetsWith((b) => { b.local.notes.maxEntries = bad; });
+    assert.throws(
+      () => renderSnapshot({ local: catalogue([]) }, plainOptions({ budgets: entriesBudgets })),
+      RangeError,
+    );
+    assert.throws(() => fitWholeEntries(["a"], { maxChars: bad }), RangeError);
+    assert.throws(() => fitWholeEntries(["a"], { maxChars: 10, maxEntries: bad }), RangeError);
+    assert.throws(() => fitWholeEntries([], { maxChars: bad }), RangeError);
+    assert.throws(() => fitWholeEntries(["a"], { maxChars: 10, pinned: bad }), RangeError);
+  }
+  const floored = renderSnapshot(
+    { local: catalogue([fact("one"), fact("two"), fact("three")]) },
+    plainOptions({ budgets: budgetsWith((b) => { b.local.facts = { maxChars: 10000, maxEntries: 1.9 }; }) }),
+  );
+  assert.equal(floored.usage.local.facts.shown, 1);
+  const fitted = fitWholeEntries(["aaa", "bbb"], { maxChars: 5.9, maxEntries: 2.9 });
+  assert.equal(fitted.shown, 0, "5.9 floors to 5, shorter than the omission line and blocks");
+});
+
+test("snapshot: unicode is counted in UTF-16 units and entries are never split", () => {
+  const meta = "<!-- [88888881] -->";
+  const line = "Ship 🚀🔥 café 𝄞";
+  const block = factBlock(line, meta);
+  assert.equal("🚀".length, 2);
+  const exact = renderSnapshot(
+    { local: catalogue([fact(line, meta)]) },
+    plainOptions({ budgets: budgetsWith((b) => { b.local.facts = { maxChars: block.length, maxEntries: 8 }; }) }),
+  );
+  assert.equal(exact.text, block);
+  assert.equal(exact.usage.local.facts.chars, block.length);
+  assert.equal(exact.text.toWellFormed(), exact.text);
+
+  const oneShort = renderSnapshot(
+    { local: catalogue([fact(line, meta)]) },
+    plainOptions({ budgets: budgetsWith((b) => { b.local.facts = { maxChars: block.length - 1, maxEntries: 8 }; }) }),
+  );
+  assert.equal(oneShort.text, "");
+  assert.equal(oneShort.usage.local.facts.shown, 0);
+  assert.equal(oneShort.text.toWellFormed(), oneShort.text);
+
+  const description = "Café 𝄞 with enough padding to leave room for the omission line";
+  const noteLine = `- [88888882] [[notes/🚀.md]] ${description}`;
+  const notes = [note("notes/🚀.md", "88888882", description, "2026-01-01T00:00Z", "2026-01-01T00:00Z")];
+  const noteFit = renderSnapshot(
+    { local: catalogue([], notes) },
+    plainOptions({ budgets: budgetsWith((b) => { b.local.notes = { maxChars: noteLine.length, maxEntries: 8 }; }) }),
+  );
+  assert.equal(noteFit.text, noteLine);
+  assert.equal(noteFit.usage.local.notes.chars, noteLine.length);
+  assert.equal(noteFit.text.toWellFormed(), noteFit.text);
+  const noteDropped = renderSnapshot(
+    { local: catalogue([], notes) },
+    plainOptions({ budgets: budgetsWith((b) => { b.local.notes = { maxChars: noteLine.length - 1, maxEntries: 8 }; }) }),
+  );
+  assert.equal(noteDropped.text, "[1 older note not shown: memory_read({query})]");
+  assert.equal(noteDropped.usage.local.notes.shown, 0);
+  assert.equal(noteDropped.text.toWellFormed(), noteDropped.text);
+
+  const fitted = fitWholeEntries(["a🚀b", "c"], {
+    maxChars: 3,
+    maxEntries: 1,
+    tail: () => "",
+  });
+  assert.equal(fitted.text, "");
+  assert.equal(fitted.shown, 0);
+  assert.equal(fitted.text.toWellFormed(), fitted.text);
 });
 
 test("snapshot: fitWholeEntries fits the largest k, handles header and empty tail, and sectionUsage totals", () => {
