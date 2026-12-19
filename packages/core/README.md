@@ -80,12 +80,18 @@ frozen-head revision.
 `formatStaleHint(current, snapshotAt, maxChars?)` returns `""` when the two
 revisions are equal, otherwise one bounded line:
 `memory revision N (snapshot at M); re-read memory with memory_read or
-memory_status.` `formatStaleHints()` builds the bounded, scope-labelled block
-for local, global and nested banks and skips revisions already acknowledged.
-Adapters put that hint inside the same bounded tail reminder as the delta for a
-frozen snapshot, clear it after delivery or a current read/status, and only put
-it in a fresh block's header when a mutation raced that first render. Equality
-adds no bytes.
+memory_status.` `staleHintLines()` returns structured whole lines with stable
+bank keys (`local`, `global`, `nested:<rel>`) for every changed,
+unacknowledged bank. `formatStaleHints()` packs whole lines only and stops
+before a line that does not fit. `planReminder(fullDelta, renderDeltaAtBudget,
+hints, maxChars)` packs a delta and as many whole hint lines as fit, re-renders
+the delta in the room left (including a global-change line), and returns only
+the hint lines actually delivered. `acknowledgeHintLines()` merges only those
+delivered keys. Adapters put the plan in the bounded tail reminder, never
+advance or acknowledge an uncommitted DSH block, and put the hint in a fresh
+block's header only when a mutation raced that first render. Equality adds no
+bytes. `SnapshotLedger.adoptSnapshotRevisions()` supplies the current baseline
+once for a legacy persisted entry that has no captured revisions.
 
 Facts are capped at `FACT_LIMIT` (300 grapheme clusters) in `appendEntry` and
 fact updates in `updateMemo`. `trimFactDraft` and `factTooLong` provide the
@@ -162,7 +168,8 @@ without those guarantees, or with unsynchronized clocks, the lock may not exclud
 writers on different hosts. External editors that rewrite store files without
 using the core engine bypass the lock. Store locks are not recursive: a nested
 request from the same process is refused with `StoreLockError` instead of
-deadlocking. Memory is agent-writable data, not trusted instructions; do not
+deadlocking. `initializeMemory` and the migrator strategies do not acquire the
+store lock (they rely on exclusive creation and a staged rename). Memory is agent-writable data, not trusted instructions; do not
 store secrets.
 
 Before writing recovery, the engine creates `recovery/.gitignore` containing

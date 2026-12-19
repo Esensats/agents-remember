@@ -22,7 +22,7 @@ package.
 ## Commands
 
 ```sh
-remember                         # stores, counts, versions, snapshot sizes
+remember                         # stores, counts, versions, revisions, snapshot sizes
 remember ls                      # facts and notes
 remember show <id|path>          # one memo: eight-char ID or notes/… path
 remember search "proxy docker"   # lexical search, note bodies included
@@ -34,8 +34,12 @@ remember browse                  # interactive explorer
 The summary and `ls` count superseded facts; `show <id>` on a fact prints its
 `Supersedes` and `Superseded by` links. `summary`, `ls` and `show` also report
 each bank's monotonic revision (`revision N`), including nested banks in the
-summary. A store without `.revision` shows `revision 0`; the CLI is read-only
-and never creates the revision sidecar, marker or lock.
+summary, paired with nested counts from the same consistent snapshot read. A
+store without `.revision` shows `revision 0`; the CLI is read-only and never
+creates the revision sidecar, marker or lock. A malformed sidecar is an error
+(`revision: null` with the error in summary, or a rejected nested summary /
+scoped command), never silently treated as 0 or an empty bank; `snapshot` adds a
+warning and omits a bank whose revision is malformed.
 
 `ls`, `search`, `recovery`, `snapshot` exit `1` when nothing was found, `2` on a
 usage or store error, `0` otherwise.

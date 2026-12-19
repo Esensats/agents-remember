@@ -91,3 +91,139 @@ test("ledger: per-call maxChars bounds a delta block", () => {
   assert.ok(block.length <= 120, `${block.length} chars`);
   assert.equal(ledger.delta("budget", later, { maxChars: 0 }), "");
 });
+
+import {
+  acknowledgeHintLines,
+  cloneSnapshotRevisions,
+  packStaleHintLines,
+  planReminder,
+  staleHintLines,
+} from "../src/delta.ts";
+
+test("staleHintLines returns whole structured lines per changed bank; acknowledgement is per line", () => {
+  const before = revisions(1, 0, { a: 0, b: 0 });
+  const after = revisions(2, 1, { a: 1, b: 2 });
+  const lines = staleHintLines(after, before, {},);
+  assert.deepEqual(lines.map((line) => line.key), ["local", "global", "nested:a", "nested:b"]);
+  assert.match(lines[0].text, /^local: memory revision 2 \(snapshot at 1\)/);
+  assert.match(lines[2].text, /^nested a: memory revision 1 \(snapshot at 0\)/);
+
+  const delivered = lines.slice(0, 2);
+  const ack = acknowledgeHintLines(null, before, delivered)!;
+  assert.equal(ack.local, 2);
+  assert.equal(ack.global, 1);
+  assert.equal(ack.nested?.a, 0, "undelivered nested banks keep their old acknowledgement");
+  const pending = staleHintLines(after, before, { acknowledged: ack });
+  assert.deepEqual(pending.map((line) => line.key), ["nested:a", "nested:b"]);
+  assert.equal(cloneSnapshotRevisions(ack).local, 2);
+});
+
+test("formatStaleHints keeps whole lines and never cuts a second bank in half", () => {
+  const before = revisions(0, 0);
+  const after = revisions(2, 1);
+  const lines = staleHintLines(after, before).map((line) => line.text);
+  const partial = formatStaleHints(after, before, { maxChars: lines[0].length + 5 });
+  assert.equal(partial, lines[0], "a line that does not fit stays pending instead of being cut");
+  const full = formatStaleHints(after, before, { maxChars: lines.join("\n").length });
+  assert.equal(full, lines.join("\n"));
+});
+
+test("planReminder reserves room for both a global-change line and hints inside the budget", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = stateFromCatalogue({ text: "", facts: [], notes: [] }, undefined, revisions(1, 0));
+  ledger.freeze("g", base, "head", "global before");
+  const fact = { meta: "<!-- 2026-11-01T00:00Z [00000001] -->", line: `A long fact ${"x".repeat(220)}` };
+  const current = stateFromCatalogue({ text: "", facts: [fact], notes: [] }, undefined, revisions(2, 1));
+  const full = ledger.delta("g", current, { globalText: "global after" });
+  assert.match(full, /global memory changed/);
+  assert.ok(full.length <= 900);
+  const hints = staleHintLines(revisions(2, 1), revisions(1, 0));
+  const plan = planReminder(
+    full,
+    (maxChars) => ledger.delta("g", current, { globalText: "global after", maxChars }),
+    hints,
+    900,
+  );
+  assert.ok(plan.text.length <= 900, `${plan.text.length} chars`);
+  assert.equal(plan.deltaDelivered, true);
+  assert.match(plan.text, /global memory changed/);
+  assert.equal(plan.deliveredHints.length, 2, "both hints fit by shrinking the delta");
+  assert.match(plan.text, /local: memory revision 2 \(snapshot at 1\)/);
+  assert.match(plan.text, /global: memory revision 1 \(snapshot at 0\)/);
+});
+
+test("planReminder delivers a whole-line subset and keeps undelivered banks for retry", () => {
+  const nestedBefore: Record<string, number> = {};
+  const nestedAfter: Record<string, number> = {};
+  for (let index = 0; index < 12; index++) {
+    nestedBefore[`repos/bank-${String(index).padStart(2, "0")}`] = 0;
+    nestedAfter[`repos/bank-${String(index).padStart(2, "0")}`] = 1;
+  }
+  const before = revisions(1, 0, nestedBefore);
+  const after = revisions(2, 1, nestedAfter);
+  const hints = staleHintLines(after, before);
+  assert.equal(hints.length, 14);
+  const first = planReminder("", () => "", hints, 500);
+  assert.ok(first.text.length <= 500);
+  assert.ok(first.deliveredHints.length > 0 && first.deliveredHints.length < hints.length);
+  for (const delivered of first.deliveredHints) assert.ok(first.text.includes(delivered.text));
+  const ack = acknowledgeHintLines(null, before, first.deliveredHints)!;
+  let currentAck = ack;
+  let remaining = staleHintLines(after, before, { acknowledged: currentAck });
+  assert.equal(remaining.length, hints.length - first.deliveredHints.length);
+  let rounds = 1;
+  while (remaining.length > 0 && rounds < 10) {
+    const next = planReminder("", () => "", remaining, 500);
+    assert.ok(next.deliveredHints.length > 0);
+    assert.ok(next.text.length <= 500);
+    currentAck = acknowledgeHintLines(currentAck, before, next.deliveredHints)!;
+    remaining = staleHintLines(after, before, { acknowledged: currentAck });
+    rounds++;
+  }
+  assert.equal(remaining.length, 0, "remaining whole lines arrive across retries");
+});
+
+test("planReminder with a tiny budget acknowledges nothing it did not deliver", () => {
+  const hints = staleHintLines(revisions(2, 1), revisions(0, 0));
+  const plan = planReminder("<system_reminder>\nx\n</system_reminder>", (n) =>
+    n < 40 ? "" : "<system_reminder>\nx\n</system_reminder>", hints, 30);
+  assert.equal(plan.deltaDelivered, false);
+  assert.equal(plan.text, "");
+  assert.deepEqual(plan.deliveredHints, []);
+});
+
+test("ledger delta never exceeds maxChars when a global change is included", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = stateFromCatalogue({ text: "", facts: [], notes: [] }, undefined, revisions(1, 0));
+  ledger.freeze("budget", base, "head", "before");
+  const fact = { line: `A fact ${"y".repeat(260)}` };
+  const current = stateFromCatalogue({ text: "", facts: [fact], notes: [] }, undefined, revisions(2, 1));
+  for (const maxChars of [900, 320, 220, 150, 80, 20]) {
+    const block = ledger.delta("budget", current, { globalText: "after", maxChars });
+    assert.ok(block.length <= maxChars, `${maxChars}: got ${block.length}`);
+    if (block !== "") assert.match(block, /global memory changed/);
+  }
+});
+
+test("ledger adoptSnapshotRevisions fills only a missing legacy baseline", () => {
+  const ledger = new SnapshotLedger();
+  const state = stateFromCatalogue({ text: "", facts: [], notes: [] });
+  ledger.freeze("legacy", state, "head");
+  assert.equal(ledger.snapshotAt("legacy"), null);
+  const current = revisions(3, 1);
+  assert.equal(ledger.adoptSnapshotRevisions("legacy", current), true);
+  assert.deepEqual(ledger.snapshotAt("legacy"), current);
+  assert.equal(ledger.adoptSnapshotRevisions("legacy", revisions(9, 9)), false);
+  assert.deepEqual(ledger.snapshotAt("legacy"), current);
+});
+
+
+test("packStaleHintLines returns only whole delivered lines for fresh headers", () => {
+  const hints = staleHintLines(revisions(2, 1), revisions(0, 0));
+  assert.equal(hints.length, 2);
+  const first = packStaleHintLines(hints, hints[0].text.length + 2);
+  assert.equal(first.delivered.length, 1);
+  assert.equal(first.text, hints[0].text);
+  const all = packStaleHintLines(hints, 500);
+  assert.equal(all.delivered.length, 2);
+});

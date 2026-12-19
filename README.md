@@ -67,7 +67,7 @@ The agents get tools; you get an explorer. `@seangle/remember-cli` reads the sam
 stores and never writes to them:
 
 ```sh
-npx @seangle/remember-cli            # summary: stores, counts, snapshot sizes
+npx @seangle/remember-cli            # summary: stores, counts, revisions, snapshot sizes
 npx @seangle/remember-cli ls         # facts and notes
 npx @seangle/remember-cli browse     # interactive, alternate-screen explorer
 npm i -g @seangle/remember-cli       # then just: remember
@@ -278,15 +278,21 @@ the whole conversation. So each session freezes its first snapshot:
   rendered again;
 - each frozen snapshot captures the local, global and nested bank revisions from
   the same consistent read as its catalogue. When the current revisions still
-  match, the injected bytes gain nothing. When any differs, one bounded hint per
-  changed bank — `memory revision N (snapshot at M); re-read memory with
-  memory_read or memory_status.`, prefixed with the bank scope — rides inside
-  the same `deltaChars`-bounded tail block. A delivered block advances the
-  acknowledged revision; a successful `memory_read`, `memory_search` or
-  `memory_status` also clears a pending hint. A fresh block that races with a
-  mutation carries the hint once in its header because its head is not cached
-  yet. Missing `.revision` means 0 for legacy stores, and reads or status never
-  create the sidecar;
+  match, the injected bytes gain nothing. When any differs, one whole bounded
+  line per changed bank — `memory revision N (snapshot at M); re-read memory
+  with memory_read or memory_status.`, prefixed with the bank scope — rides
+  inside the same `deltaChars`-bounded tail block; the delta is re-rendered in
+  the remaining room, including the global-change line. Only banks whose whole
+  line was delivered are acknowledged, and the rest stay pending for a later
+  request. A `memory_read`, `memory_search` or `memory_status` acknowledges
+  only banks whose content the result actually showed (an unfiltered read,
+  matching filtered lines, or a status report) and the revision from that same
+  read; empty filtered results, failed reads, concurrent later changes and
+  alternate-root or unselected-scope calls clear nothing. A fresh
+  block that races with a mutation carries the hint once in its header because
+  its head is not cached yet. Missing `.revision` means 0 for legacy stores;
+  malformed or symlinked `.revision` propagates as an error and never becomes
+  0 or an empty injected snapshot. Reads or status never create the sidecar;
 - the append never touches the head. `Pi` adds it from `context_with_system`,
   whose list is sent as returned; the `context` hook instead makes Pi replay the
   prompt and tool declarations into one leading system message, which moves the
@@ -306,11 +312,14 @@ at-least-once: a crash after intent but before publishing data can still advance
 the revision without a data change. This relies on local filesystem semantics
 for atomic mkdir and rename; NFS or another network filesystem without those
 guarantees, or external editors that bypass the core engine, are not coordinated.
-Store locks are not recursive. Adapters route every mutating call through
-core's locked mutation APIs and hold no process-local path or note queues
-outside the core lock, so concurrent adapter calls serialize once inside core
-without a double-lock deadlock. Reads and status never create `.revision` or
-`.lock`; a missing `.revision` reads 0.
+Store locks are not recursive. Adapters route append, update, forget, restore
+and note-write mutations through core's locked mutation APIs and hold no
+process-local path or note queues outside the core lock, so concurrent adapter
+calls serialize once inside core without a double-lock deadlock. `memory_init`
+(exclusive creation) and `memory_migrate` (staged tree plus rename) do not take
+the store lock, so do not run them concurrently with other writers. Reads and
+status never create `.revision` or `.lock`; a missing `.revision` reads 0, and a
+malformed sidecar fails clearly instead of resetting.
 
 Timestamps are UTC ISO 8601 truncated to the minute (`2026-10-23T03:09Z`).
 Stores written earlier may contain seconds or fractional seconds; those values

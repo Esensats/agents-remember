@@ -1,18 +1,30 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Context } from "@opencode/plugin";
-import { EMPTY_SNAPSHOT_TEXT, SnapshotLedger, ensureStoreVersion, readStoreVersion, type SnapshotRevisions } from "@seangle/remember-core";
+import {
+  acknowledgeHintLines,
+  EMPTY_SNAPSHOT_TEXT,
+  packStaleHintLines,
+  planReminder,
+  SnapshotLedger,
+  staleHintLines,
+  ensureStoreVersion,
+  readStoreVersion,
+  type SnapshotRevisions,
+  type StaleHintLine,
+} from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
 import { loadConfig, storesFor, type RememberConfig } from "./context.ts";
 import {
+  acknowledgeObserved,
   detectForWorkspace,
   formatReport,
   readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
-  staleHintFor,
-  statusText,
+  statusInfo,
   toolSpecs,
+  type ObservedBanks,
 } from "./tools.ts";
 
 /**
@@ -59,12 +71,31 @@ export default {
     const config = loadConfig(ctx.options);
     const migrationNotice = createMigrationNotice();
     const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
-    const hintBudget = (): number => Math.max(0, Math.min(240, config.deltaChars - 40));
+    const ledger = new SnapshotLedger({ maxChars: config.deltaChars, maxSessions: 16 });
+    /** Reminders already handed to a session, so a change is delivered once. */
+    const delivered = new Map<string, string>();
+    /** The cwd each session had when its snapshot was frozen. */
+    const frozenAt = new Map<string, string>();
+    /** Revisions the session already saw in its frozen head, a tail, or a read. */
+    const acknowledged = new Map<string, SnapshotRevisions>();
 
     /** The session's workspace, not the plugin's location: sessions can move. */
     const cwdOf = async (sessionID: string): Promise<string> => {
       const session = await ctx.session.get({ sessionID });
       return session.location.directory;
+    };
+
+    const acknowledgeResult = async (sessionID: string, cwd: string, observed: ObservedBanks | undefined): Promise<void> => {
+      if (observed === undefined || Object.keys(observed).length === 0) return;
+      try {
+        const resolved = await storesFor(cwd, config);
+        if (resolved.status !== "resolved") return;
+        acknowledged.set(sessionID, await acknowledgeObserved(
+          resolved.stores, config, acknowledged.get(sessionID) ?? null, ledger.snapshotAt(sessionID), observed,
+        ) ?? { local: 0, global: 0, nested: {} });
+      } catch {
+        // Advisory: never fail a read over hint tracking.
+      }
     };
 
     await ctx.tool.transform((editor) => {
@@ -85,11 +116,7 @@ export default {
               if (result.isError !== true && readClearing.has(spec.name)) {
                 try {
                   const cwd = await cwdOf(toolCtx.sessionID);
-                  const resolved = await storesFor(cwd, config);
-                  if (resolved.status === "resolved") {
-                    const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-                    acknowledged.set(toolCtx.sessionID, inputs.revisions);
-                  }
+                  await acknowledgeResult(toolCtx.sessionID, cwd, result.observed);
                 } catch {
                   // Advisory: never fail a read over stale-hint tracking.
                 }
@@ -134,47 +161,39 @@ export default {
             }
           }
           try {
-            const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-            acknowledged.set(sessionID, inputs.revisions);
-          } catch {
-            // Advisory: status still reports what it can.
+            const info = await statusInfo(resolved, config);
+            await acknowledgeResult(sessionID, cwd, info.observed);
+            return reply(info.text);
+          } catch (error) {
+            return reply(`remember: ${(error as Error).message}`);
           }
-          return reply(await statusText(resolved, config));
         },
       });
     });
 
-    const ledger = new SnapshotLedger({ maxChars: config.deltaChars, maxSessions: 16 });
-    /** Reminders already handed to a session, so a change is delivered once. */
-    const delivered = new Map<string, string>();
-    /** The cwd each session had when its snapshot was frozen. */
-    const frozenAt = new Map<string, string>();
-    /** Revisions the session already saw in its frozen head, a tail, or a read. */
-    const acknowledged = new Map<string, SnapshotRevisions>();
+    interface ReminderPlanResult {
+      text: string;
+      hints: StaleHintLine[];
+      deltaDelivered: boolean;
+    }
 
     const composeReminder = (
       sessionID: string,
       inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
-    ): string => {
-      if (!ledger.has(sessionID)) return "";
-      const stale = staleHintFor(
-        inputs.revisions,
-        ledger.snapshotAt(sessionID),
-        acknowledged.get(sessionID) ?? null,
-        hintBudget(),
-      );
-      const deltaBudget = Math.max(0, config.deltaChars - (stale === "" ? 0 : stale.length + 2));
-      const delta = ledger.delta(sessionID, inputs.state, {
-        globalText: inputs.globalText,
-        maxChars: deltaBudget,
+    ): ReminderPlanResult => {
+      if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
+      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText });
+      const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
+        acknowledged: acknowledged.get(sessionID) ?? null,
+        maxLineChars: Math.min(240, config.deltaChars),
       });
-      if (stale === "") return delta;
-      if (delta === "") {
-        const wrapped = `<system_reminder>\n${stale}\n</system_reminder>`;
-        return wrapped.length <= config.deltaChars ? wrapped : stale.slice(0, config.deltaChars);
-      }
-      const combined = delta.replace(/<\/system_reminder>$/, `${stale}\n</system_reminder>`);
-      return combined.length <= config.deltaChars ? combined : delta;
+      const plan = planReminder(
+        fullDelta,
+        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText, maxChars }),
+        hints,
+        config.deltaChars,
+      );
+      return { text: plan.text, hints: plan.deliveredHints, deltaDelivered: plan.deltaDelivered };
     };
 
     await ctx.session.hook("context", async (event) => {
@@ -213,23 +232,33 @@ export default {
             // If the store moved between the read and this freeze, the fresh
             // block carries one header hint; its head is not cached yet.
             const after = await readCurrentRevisions(stores, inputs.nested);
-            const header = staleHintFor(after, inputs.revisions, null, hintBudget());
+            const packed = packStaleHintLines(
+              staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) }),
+              Math.min(240, config.deltaChars),
+            );
+            const header = packed.text;
             const fresh = header === "" ? live : `${header}\n\n${live}`;
             ledger.freeze(event.sessionID, inputs.state, fresh, inputs.globalText);
-            acknowledged.set(event.sessionID, header === "" ? inputs.revisions : after);
+            acknowledged.set(event.sessionID, acknowledgeHintLines(
+              inputs.revisions, inputs.revisions, packed.delivered,
+            ) ?? inputs.revisions);
             frozen = fresh;
           } else {
             acknowledged.delete(event.sessionID);
           }
         } else {
-          const reminder = composeReminder(event.sessionID, inputs);
-          if (reminder !== "" && reminder !== delivered.get(event.sessionID)) {
+          const plan = composeReminder(event.sessionID, inputs);
+          if (plan.text !== "" && plan.text !== delivered.get(event.sessionID)) {
             // Durable and appended: the transcript itself keeps the change, so
             // the baseline advances and the next block holds only what is new.
-            await ctx.session.synthetic({ sessionID: event.sessionID, text: reminder });
-            delivered.set(event.sessionID, reminder);
-            ledger.advance(event.sessionID, inputs.state, { globalText: inputs.globalText });
-            acknowledged.set(event.sessionID, inputs.revisions);
+            await ctx.session.synthetic({ sessionID: event.sessionID, text: plan.text });
+            delivered.set(event.sessionID, plan.text);
+            if (plan.deltaDelivered) {
+              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.globalText });
+            }
+            acknowledged.set(event.sessionID, acknowledgeHintLines(
+              acknowledged.get(event.sessionID), ledger.snapshotAt(event.sessionID), plan.hints,
+            ) ?? { local: 0, global: 0, nested: {} });
           }
         }
 

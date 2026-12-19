@@ -549,6 +549,27 @@ describe("DSH store revisions", () => {
     assert.match(wrote.text, /Saved to local memory/);
     assert.equal(await readRevision(nestedDir), 1);
     assert.equal(await readRevision(memoryDir(cwd)), 0);
-    assert.match((await h.call("memory_status", {})).text, /repos\/petri — \d+ facts?, 0 notes, \d+ bytes .*revision 1/);
+    assert.match((await h.call("memory_status", {})).text, /repos\/petri — 2 facts, 0 notes, \d+ bytes .*revision 1/);
+  });
+});
+
+
+describe("DSH malformed revisions", () => {
+  test("malformed local or nested revision errors distinctly and is never reset", async () => {
+    const cwd = await workspace();
+    const h = host(cwd, { nested: true });
+    await h.call("memory_write", { content: "Healthy DSH fact." });
+    await mkdir(join(cwd, "repos", "petri", ".agents", "memory"), { recursive: true });
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"), "Nested DSH fact.\n");
+
+    await writeFile(join(memoryDir(cwd), ".revision"), "broken\n");
+    await assert.rejects(() => h.call("memory_status", {}), /Malformed .*revision|Malformed \.revision/i);
+    await assert.rejects(() => h.call("memory_read", {}), /Malformed .*revision|Malformed \.revision/i);
+    assert.equal(await readFile(join(memoryDir(cwd), ".revision"), "utf8"), "broken\n");
+    await writeFile(join(memoryDir(cwd), ".revision"), "1\n");
+
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", ".revision"), "bad\n");
+    await assert.rejects(() => h.call("memory_status", {}), /nested:.*Malformed|Malformed.*\.revision/is);
   });
 });

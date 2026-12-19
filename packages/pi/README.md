@@ -93,19 +93,30 @@ change reminder, while every `memory_*` tool keeps working. No frozen entry is
 written or restored in that mode.
 
 The frozen snapshot also records the local, global and nested bank revisions
-captured with its catalogue (`SnapshotRevisions`). While all revisions match,
-injection adds nothing and the section stays byte-identical. If a later
-mutation, another process or an adapter write advances a bank revision, one
-bounded scope-labelled hint (`local: memory revision N (snapshot at M); re-read
-memory with memory_read or memory_status.`, also for `global` or `nested <rel>`)
-rides inside the same `REMEMBER_DELTA_CHARS`-bounded `<system_reminder>` tail
-block without changing the head. The hint is delivered once and the acknowledged
-revision advances with the block; a successful `memory_read`, `memory_search`,
-`memory_status` or `/memory status` also clears a pending hint. If a mutation
-races a fresh first render, the hint appears once in that new block's header.
-`memory_status` reports `revision N` for local, global and every nested bank;
-a legacy store without `.revision` reads 0 and reads/status never create the
-sidecar.
+captured with the same consistent read as its catalogue (`SnapshotRevisions`).
+While all revisions match, injection adds nothing and the section stays
+byte-identical. If a later mutation, another process or an adapter write
+advances a bank revision, a whole scope-labelled hint (`local: memory revision
+N (snapshot at M); re-read memory with memory_read or memory_status.`, also for
+`global` or `nested <rel>`) rides inside the same `REMEMBER_DELTA_CHARS`-bounded
+`<system_reminder>` tail block without changing the head. The delta is
+re-rendered in the space left, so the global-change line cannot push a hint out.
+Only banks whose whole line was delivered are acknowledged; any remaining bank
+lines stay pending and arrive on a later request. A `memory_read`,
+`memory_search`, `memory_status` or `/memory status` acknowledges only banks
+whose content the result actually showed (an unfiltered read, matching filtered
+lines, or a status report) and the revision from that same read. An empty
+filtered result, a failed read, an alternate `root`, an unselected scope, or a
+concurrent change after the result clears nothing; a failed `/memory status`
+leaves pending hints. If a mutation races a fresh
+first render, the hint appears once in that new block's header. A persisted
+legacy frozen entry without `SnapshotRevisions` adopts the current revisions
+once on resume as its baseline; earlier moves are covered only by the content
+delta, and later moves emit hints again. `memory_status` reports `revision N`
+for local, global and every nested bank. A legacy store without `.revision`
+reads 0 and reads/status never create the sidecar; a malformed or symlinked
+`.revision` reports an error and skips injection rather than showing a false
+empty store.
 
 Reloads, resumes, forks, and restarts with `--continue` or `--session` restore
 the frozen section and its diff baseline from the newest `remember-frozen`
@@ -281,15 +292,18 @@ Configuration loads when the extension loads; restart or `/reload` after changes
 
 ## Concurrency and safety
 
-Every mutating tool routes through core's locked mutation APIs (`appendEntry`,
-`writeNote`, `updateMemo`, `forgetEntries`, `restoreEntry`); core serializes
-the store across processes with the atomic `.lock/` directory, heartbeats a
-stale-owner takeover and bumps the monotonic `.revision` sidecar once per
-committed change. The adapter holds no host `withFileMutationQueue` or note-path
-queue outside the core lock, so concurrent calls cannot double-lock or deadlock.
-Duplicates, no-ops, reads, status and failed operations do not bump or create
-`.revision`, and a missing sidecar reads 0 for legacy stores without a format
-migration. Coordination relies on local filesystem atomic mkdir/rename and
+Append, update, forget, restore and note-write tools route through core's
+locked mutation APIs (`appendEntry`, `writeNote`, `updateMemo`,
+`forgetEntries`, `restoreEntry`); core serializes the store across processes
+with the atomic `.lock/` directory, heartbeats a stale-owner takeover and bumps
+the monotonic `.revision` sidecar once per committed change. The adapter holds
+no host `withFileMutationQueue` or note-path queue outside the core lock, so
+concurrent calls cannot double-lock or deadlock. `memory_init` (exclusive
+creation) and `memory_migrate` (staged tree plus rename) do not take the store
+lock; do not run them concurrently with other writers. Duplicates, no-ops,
+reads, status and failed operations do not bump or create `.revision`, and a
+missing sidecar reads 0 for legacy stores without a format migration; a
+malformed sidecar is an error and is never reset. Coordination relies on local filesystem atomic mkdir/rename and
 metadata visibility; NFS or another network filesystem without those guarantees
 and external editors that rewrite files directly bypass the lock, so avoid
 simultaneous external writes, including during migration. Path checks are not a

@@ -75,15 +75,26 @@ visible, the next step — even mid-turn — injects a fresh one. Facts and a de
 note catalogue ride in context; note bodies stay on disk until read or searched.
 
 The frozen snapshot captures local, global and nested bank revisions from the
-same consistent read. Matching revisions add no bytes. When a bank moved, one
-bounded scope-labelled hint (`local: memory revision N (snapshot at M); re-read
-memory with memory_read or memory_status.`, also `global` or `nested <rel>`)
-rides inside the same `deltaChars`-bounded `<system_reminder>` change message
-without changing the head; delivery advances the baseline so the hint is sent
-once, and a successful `memory_read`, `memory_search` or `memory_status` clears a
-pending hint. A mutation racing a fresh render puts the hint once in that
-fresh block's header. `memory_status` reports `revision N` for local, global and
-every nested bank; missing `.revision` reads 0 and reads/status never create it.
+same consistent read, including nested counts paired with their revision.
+Matching revisions add no bytes. When a bank moved, a whole bounded
+scope-labelled hint (`local: memory revision N (snapshot at M); re-read memory
+with memory_read or memory_status.`, also `global` or `nested <rel>`) rides
+inside the same `deltaChars`-bounded `<system_reminder>` change message without
+changing the head, with the delta re-rendered to fit both. A change block does
+not advance the baseline or acknowledge hints when it is rendered: DSH waits
+until its digest appears in the committed session surface, so an uncommitted or
+rejected request renders the same reminder again; only the banks whose whole
+lines were delivered are acknowledged, and the rest stay pending. A
+`memory_read`, `memory_search` or `memory_status` acknowledges only banks whose
+content the result actually showed (an unfiltered read, matching filtered
+lines, or a status report) and the revision from that same read; empty filtered
+results, failed reads (no `observed` result), alternate roots, unselected
+scopes and later concurrent changes clear nothing. A mutation racing a fresh render puts
+the hint once in that fresh block's header, and the committed snapshot digest
+freezes the matching baseline without a duplicate. `memory_status` reports
+`revision N` for local, global and every nested bank; missing `.revision` reads
+0 and reads/status never create it, while malformed or symlinked sidecars
+report an error and never inject a false empty snapshot.
 Each scope has a default 3,000-character budget, with middle truncation for large
 stores. A workspace whose project `MEMORY.md` does not exist yet receives a short
 cue instead, so a fresh workspace learns that memory is worth writing; a store
@@ -155,12 +166,15 @@ require `memory_init` before the first write; reads stay available either way.
 
 ## Concurrency and safety
 
-The adapter keeps no local mutation queue: every mutating tool calls core's
-locked mutation APIs, and core serializes each store across DSH, Pi, OpenCode
-and other processes with the atomic `.lock/` owner/heartbeat directory and bumps
-the monotonic `.revision` sidecar once per committed change. Duplicates, no-ops,
-reads and status do not bump or create `.revision`; missing sidecars read 0 for
-legacy stores without a format migration. Coordination relies on local
+The adapter keeps no local mutation queue: append, update, forget, restore and
+note-write tools call core's locked mutation APIs, and core serializes each store
+across DSH, Pi, OpenCode and other processes with the atomic `.lock/`
+owner/heartbeat directory and bumps the monotonic `.revision` sidecar once per
+committed change. `memory_init` (exclusive creation) and `memory_migrate`
+(staged tree plus rename) do not take the store lock; do not run them
+concurrently with other writers. Duplicates, no-ops, reads and status do not
+bump or create `.revision`; missing sidecars read 0 for legacy stores without a
+format migration, and malformed sidecars are errors that are never reset. Coordination relies on local
 filesystem atomic mkdir/rename and metadata visibility; NFS or another network
 filesystem without those guarantees and external editors that bypass the core
 engine are not coordinated, so avoid simultaneous external writes, including

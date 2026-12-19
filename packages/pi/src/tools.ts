@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
@@ -13,7 +13,6 @@ import {
   entryId,
   ensureStoreVersion,
   FACT_LIMIT,
-  formatStaleHints,
   factTooLong,
   findSimilar,
   forgetEntries,
@@ -46,6 +45,8 @@ import {
   searchStores,
   shadowWarnings,
   statMemory,
+  storeHasPendingMutation,
+  StoreRevisionError,
   updateMemo,
   validNoteSlug,
   workspaceAccessError,
@@ -82,9 +83,14 @@ export interface ToolContext {
   config: RememberConfig;
 }
 
+/** Store directories read by one call, mapped to the revision in that result. */
+export type ObservedBanks = Record<string, number>;
+
 export interface ToolResult {
   text: string;
   isError?: boolean;
+  /** Banks whose content this successful result actually showed. */
+  observed?: ObservedBanks;
 }
 
 const ROOT_PARAMETER = Type.Optional(Type.String({
@@ -136,13 +142,83 @@ function failure(message: string): ToolResult {
   return { text: message, isError: true };
 }
 
-/** Store-directory revision, or "unavailable" when the sidecar is malformed. */
-async function revisionOfStoreDir(dir: string): Promise<number | string> {
-  try {
-    return await readStoreRevision({ dir });
-  } catch {
-    return "unavailable";
+/** Store-directory revision; malformed sidecars propagate, missing is 0. */
+async function revisionOfStoreDir(dir: string): Promise<number> {
+  return readStoreRevision({ dir });
+}
+
+/** Read one store around a non-snapshot read; observe only an unchanged revision. */
+async function observeRead<T>(
+  store: StorePaths,
+  read: () => Promise<T>,
+): Promise<{ value: T; observed?: ObservedBanks }> {
+  const before = await readStoreRevision({ dir: store.dir });
+  const value = await read();
+  const after = await readStoreRevision({ dir: store.dir });
+  return before === after ? { value, observed: { [store.dir]: after } } : { value };
+}
+
+/** Observed revisions for a successful stable search read. */
+function observedUnchanged(before: ReadonlyMap<Scope, number>, stores: Record<Scope, StorePaths>, scopes: readonly Scope[], after: ReadonlyMap<Scope, number>): ObservedBanks {
+  const observed: ObservedBanks = {};
+  for (const scope of scopes) {
+    if (before.get(scope) === after.get(scope)) observed[stores[scope].dir] = after.get(scope)!;
   }
+  return observed;
+}
+
+/** Read nested bank content and revision consistently, with a paired scan copy. */
+export async function readNestedConsistent(scan: NestedScan | undefined): Promise<{
+  scan: NestedScan | undefined;
+  revisions: Record<string, number>;
+  observed: ObservedBanks;
+}> {
+  if (scan === undefined) return { scan: undefined, revisions: {}, observed: {} };
+  const revisions: Record<string, number> = {};
+  const observed: ObservedBanks = {};
+  const stores = await Promise.all(scan.stores.map(async (store) => {
+    const dir = dirname(store.memoryFile);
+    const paths: StorePaths = {
+      scope: "local",
+      dir,
+      memoryFile: store.memoryFile,
+      recoveryDir: join(dir, "recovery"),
+      notesDir: join(dir, "notes"),
+    };
+    let snapshot: Awaited<ReturnType<typeof readStoreSnapshot>> | null = null;
+    let noteFiles = 0;
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const candidate = await readStoreSnapshot(paths);
+      let count = 0;
+      try {
+        const entries = await readdir(paths.notesDir, { recursive: true });
+        count = entries.filter((entry) => String(entry).endsWith(".md")).length;
+      } catch {
+        count = 0;
+      }
+      if (await storeHasPendingMutation(paths)) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
+        continue;
+      }
+      const after = await readStoreRevision({ dir });
+      if (after !== candidate.revision) continue;
+      if (await storeHasPendingMutation(paths)) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
+        continue;
+      }
+      if (await readStoreRevision({ dir }) !== candidate.revision) continue;
+      snapshot = candidate;
+      noteFiles = count;
+      break;
+    }
+    if (snapshot === null) {
+      throw new StoreRevisionError(`Nested store revision kept changing while reading ${JSON.stringify(dir)}.`);
+    }
+    revisions[store.rel] = snapshot.revision;
+    observed[dir] = snapshot.revision;
+    return { ...store, facts: snapshot.facts.length, notes: noteFiles };
+  }));
+  return { scan: { ...scan, stores }, revisions, observed };
 }
 
 
@@ -169,12 +245,20 @@ export function formatReport(report: MigrationReport & { plan?: { source: string
   return lines.join("\n");
 }
 
-export async function statusText(resolved: ResolvedStores, config: RememberConfig): Promise<string> {
+export interface StatusInfo {
+  text: string;
+  /** Banks whose revision and content this status call actually reported. */
+  observed: ObservedBanks;
+}
+
+export async function statusInfo(resolved: ResolvedStores, config: RememberConfig): Promise<StatusInfo> {
   const stores = resolved.stores;
   const root = resolved.root;
   const lines: string[] = [];
+  const observed: ObservedBanks = {};
   for (const scope of ["global", "local"] as const) {
     const stat = await statMemory(stores[scope]);
+    observed[stores[scope].dir] = stat.revision;
     lines.push(stat.exists
       ? `${scope}: ${stat.path} — ${stat.entries} facts, ${stat.superseded} superseded, ${stat.notesCount} notes, ${stat.bytes} bytes, ${stat.recoveryCount} recovery file(s), revision ${stat.revision}`
       : `${scope}: ${stat.path} — no memory yet${scope === "local" ? (config.autoInit ? "; the first write creates it" : "; run memory_init first") : ""}, revision ${stat.revision}`);
@@ -188,16 +272,22 @@ export async function statusText(resolved: ResolvedStores, config: RememberConfi
   lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${config.projectRootPolicy}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
   const scan = config.nested ? await nestedFor(root, config) : undefined;
   if (config.nested) {
+    const nested = await readNestedConsistent(scan);
+    Object.assign(observed, nested.observed);
     lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${root}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
       `${scan?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
-    for (const store of scan?.stores ?? []) {
-      const revision = await revisionOfStoreDir(dirname(store.memoryFile));
+    for (const store of nested.scan?.stores ?? []) {
+      const revision = nested.revisions[store.rel];
       lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile}), revision ${revision}`);
     }
   } else {
     lines.push("nested: off (REMEMBER_NESTED=1 turns it on)");
   }
-  return lines.join("\n");
+  return { text: lines.join("\n"), observed };
+}
+
+export async function statusText(resolved: ResolvedStores, config: RememberConfig): Promise<string> {
+  return (await statusInfo(resolved, config)).text;
 }
 
 /** Scan the canonical workspace root's children for banks of their own; never throws. */
@@ -222,7 +312,7 @@ export interface SnapshotInputs {
 }
 
 /** Read the revision of one store directory without creating anything. */
-export async function readRevisionOfStoreDir(dir: string): Promise<number | string> {
+export async function readRevisionOfStoreDir(dir: string): Promise<number> {
   return revisionOfStoreDir(dir);
 }
 
@@ -233,20 +323,16 @@ export async function readCurrentRevisions(
 ): Promise<SnapshotRevisions> {
   const nestedRevisions: Record<string, number> = {};
   for (const store of nested?.stores ?? []) {
-    try {
-      nestedRevisions[store.rel] = await readStoreRevision({ dir: dirname(store.memoryFile) });
-    } catch {
-      // An unreadable nested sidecar cannot clear or repeat a hint.
-    }
+    nestedRevisions[store.rel] = await readStoreRevision({ dir: dirname(store.memoryFile) });
   }
   const [local, global] = await Promise.all([
-    readStoreRevision({ dir: stores.local.dir }).catch(() => 0),
-    readStoreRevision({ dir: stores.global.dir }).catch(() => 0),
+    readStoreRevision({ dir: stores.local.dir }),
+    readStoreRevision({ dir: stores.global.dir }),
   ]);
   return { local, global, nested: nestedRevisions };
 }
 
-/** Read both stores and the nested banks in one pass; never throws on a bad store. */
+/** Read both stores and the nested banks consistently; malformed revisions throw. */
 export async function readSnapshotInputs(
   stores: Record<Scope, StorePaths>,
   config: RememberConfig,
@@ -256,41 +342,83 @@ export async function readSnapshotInputs(
     try {
       await assertCurrentStoreVersion(store);
       return await readStoreSnapshot(store);
-    } catch {
+    } catch (cause) {
+      if (cause instanceof StoreRevisionError) throw cause;
       return null;
     }
   };
   const root = workspaceRootOf(stores.local);
-  const [globalSnapshot, localSnapshot, nested] = await Promise.all([
+  const [globalSnapshot, localSnapshot, rawNested] = await Promise.all([
     read(stores.global),
     read(stores.local),
     nestedFor(root, config),
   ]);
+  const nested = await readNestedConsistent(rawNested);
   const local = localSnapshot ?? { revision: 0, text: "", facts: [], notes: [] };
-  const revisions = await readCurrentRevisions(stores, nested);
-  // Revisions come from the same consistent snapshot reads when available.
-  if (localSnapshot !== null) revisions.local = localSnapshot.revision;
-  if (globalSnapshot !== null) revisions.global = globalSnapshot.revision;
+  const revisions: SnapshotRevisions = {
+    local: localSnapshot?.revision ?? await readStoreRevision({ dir: stores.local.dir }),
+    global: globalSnapshot?.revision ?? await readStoreRevision({ dir: stores.global.dir }),
+    nested: nested.revisions,
+  };
   return {
     globalText: globalSnapshot?.text ?? "",
     localText: local.text,
     revisions,
-    state: stateFromCatalogue(local, advertisedNestedScan(nested), revisions),
-    nested,
+    state: stateFromCatalogue(local, advertisedNestedScan(nested.scan), revisions),
+    nested: nested.scan,
   };
 }
 
-/** Bounded stale-snapshot hint for one request, or "" when current matches. */
-export function staleHintFor(
-  current: SnapshotRevisions,
+/** Map store directories to the session's local, global and nested banks. */
+export interface SessionBank {
+  kind: "local" | "global" | "nested";
+  rel?: string;
+}
+
+export async function sessionBankDirs(
+  stores: Record<Scope, StorePaths>,
+  config: RememberConfig,
+): Promise<Map<string, SessionBank>> {
+  const banks = new Map<string, SessionBank>();
+  banks.set(resolve(stores.local.dir), { kind: "local" });
+  banks.set(resolve(stores.global.dir), { kind: "global" });
+  const scan = await nestedFor(workspaceRootOf(stores.local), config);
+  for (const store of scan?.stores ?? []) {
+    banks.set(resolve(dirname(store.memoryFile)), { kind: "nested", rel: store.rel });
+  }
+  return banks;
+}
+
+/** Merge observed bank revisions into acknowledgements only for session banks. */
+export async function acknowledgeObserved(
+  stores: Record<Scope, StorePaths>,
+  config: RememberConfig,
+  current: SnapshotRevisions | null,
   snapshotAt: SnapshotRevisions | null,
-  acknowledged: SnapshotRevisions | null,
-  maxChars: number,
-): string {
-  return formatStaleHints(current, snapshotAt, {
-    acknowledged,
-    maxChars: Math.max(0, Math.min(240, maxChars)),
-  });
+  observed: ObservedBanks | undefined,
+): Promise<SnapshotRevisions | null> {
+  const base = current ?? snapshotAt;
+  if (observed === undefined || Object.keys(observed).length === 0) return base;
+  const banks = await sessionBankDirs(stores, config);
+  const next: SnapshotRevisions = base === null
+    ? { local: 0, global: 0, nested: {} }
+    : { local: base.local, global: base.global, ...(base.nested === undefined ? {} : { nested: { ...base.nested } }) };
+  let changed = false;
+  for (const [dir, revision] of Object.entries(observed)) {
+    const bank = banks.get(resolve(dir));
+    if (bank === undefined) continue;
+    if (bank.kind === "local") {
+      if (next.local !== revision) { next.local = revision; changed = true; }
+    } else if (bank.kind === "global") {
+      if (next.global !== revision) { next.global = revision; changed = true; }
+    } else if (bank.rel !== undefined) {
+      if (next.nested?.[bank.rel] !== revision) {
+        next.nested = { ...(next.nested ?? {}), [bank.rel]: revision };
+        changed = true;
+      }
+    }
+  }
+  return changed ? next : base;
 }
 
 /** Render a snapshot from inputs the caller chose: live reads, or a frozen state. */
@@ -575,6 +703,8 @@ export function toolSpecs(ctx: ToolContext) {
 
         if (args.id !== undefined) {
           if (args.query !== undefined || args.path !== undefined) return failure("Specify id alone, or use query/path without id.");
+          const before = new Map<Scope, number>();
+          for (const scope of scopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
           const memo = await readMemo(target.stores, args.id, scopes);
           if (memo.status === "error") return failure(memo.message);
           const linkLines: string[] = [];
@@ -589,23 +719,30 @@ export function toolSpecs(ctx: ToolContext) {
               }
             }
           }
+          const after = await readStoreRevision({ dir: memo.store.dir });
+          const observed: ObservedBanks = after === before.get(memo.store.scope) ? { [memo.store.dir]: after } : {};
           const out = `## ${memo.store.scope} memo ${args.id} — ${memo.store.memoryFile}\n\n${memo.entry.meta ?? ""}\n${memo.entry.line}` +
             (linkLines.length > 0 ? `\n\n${linkLines.join("\n")}` : "") +
             (memo.noteText !== undefined ? `\n\n## Note: ${memo.noteRel}\n\n${memo.noteText}` : "");
-          return { text: formatTruncated(truncateTail(out, NOTE_CAP)) };
+          return { text: formatTruncated(truncateTail(out, NOTE_CAP)), observed };
         }
 
         if (args.path !== undefined) {
           const resolved = resolveNotePath(target.stores, args.path, scopes);
           if (resolved.status === "error") return failure(resolved.message);
-          const text = await readFile(resolved.absPath, "utf8");
-          return { text: formatTruncated(truncateTail(`## ${resolved.store.scope} note: ${resolved.rel}\n\n${text}`, NOTE_CAP)) };
+          const read = await observeRead(resolved.store, () => readFile(resolved.absPath, "utf8"));
+          return {
+            text: formatTruncated(truncateTail(`## ${resolved.store.scope} note: ${resolved.rel}\n\n${read.value}`, NOTE_CAP)),
+            ...(read.observed === undefined ? {} : { observed: read.observed }),
+          };
         }
 
         const sections: string[] = [];
+        const observed: ObservedBanks = {};
         for (const scope of scopes) {
           const store = target.stores[scope];
-          const text = await readCatalogue(store);
+          const snapshot = await readStoreSnapshot(store);
+          const text = snapshot.text;
           let body = text;
           if (args.query) {
             const q = args.query.toLowerCase();
@@ -614,10 +751,11 @@ export function toolSpecs(ctx: ToolContext) {
               .map((entry) => `${entry.meta ? `${entry.meta}\n` : ""}${entry.line}`)
               .join("\n");
           }
+          if (!args.query || body.trim().length > 0) observed[store.dir] = snapshot.revision;
           const label = scope === "local" ? `local (${basename(target.root)})` : "global";
           sections.push(`## ${label} memory — ${store.memoryFile}${existsSync(store.memoryFile) ? "" : " (missing)"}\n\n${body.trim() || "(empty)"}`);
         }
-        return { text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)) };
+        return { text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)), observed };
       },
     },
     {
@@ -636,12 +774,20 @@ export function toolSpecs(ctx: ToolContext) {
         if (target.status === "error") return failure(target.message);
         const preparationError = await prepareReads(target.stores, scopes);
         if (preparationError) return failure(preparationError);
+        const before = new Map<Scope, number>();
+        for (const scope of scopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
         const hits = await searchStores(target.stores, args.query, scopes, 20);
-        if (hits.length === 0) return { text: "No matches in memory." };
+        const after = new Map<Scope, number>();
+        for (const scope of scopes) after.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
+        const hitScopes = new Set(hits.map((hit) => hit.scope));
+        const observed = observedUnchanged(
+          before, target.stores, scopes.filter((scope) => hitScopes.has(scope)), after,
+        );
+        if (hits.length === 0) return { text: "No matches in memory.", observed };
         const lines = hits.map((hit) =>
           `[${hit.scope}/${hit.file}] ${hit.id ? `[id=${hit.id}] ` : ""}${hit.line}${hit.matchLines > 1 ? ` (+${hit.matchLines - 1} more matching lines)` : ""}`,
         );
-        return { text: formatTruncated(truncateTail(lines.join("\n"), READ_CAP)) };
+        return { text: formatTruncated(truncateTail(lines.join("\n"), READ_CAP)), observed };
       },
     },
     {
@@ -715,7 +861,8 @@ export function toolSpecs(ctx: ToolContext) {
       async execute(args: { root?: string }, exec: ToolExec): Promise<ToolResult> {
         const target = await targetStores(args.root, ["local"], exec);
         if (target.status === "error") return failure(target.message);
-        return { text: await statusText(target, ctx.config) };
+        const info = await statusInfo(target, ctx.config);
+        return { text: info.text, observed: info.observed };
       },
     },
     {

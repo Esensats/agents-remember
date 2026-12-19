@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   advertisedNestedScan, assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
-  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreVersion, resolveNotePath,
+  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreSnapshot, readStoreVersion, resolveNotePath, storeHasPendingMutation,
   resolveProjectStores, searchStores, shadowWarnings, statMemory, storeHasContent, supersededBy, supersedesIds,
   type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type Scope, type SearchHit, type ShadowedBank, type StorePaths,
 } from "@seangle/remember-core";
@@ -216,6 +216,7 @@ async function assertScopesCurrent(ctx: Context, scopes: Scope[]): Promise<void>
   for (const scope of scopes) {
     try {
       await assertCurrentStoreVersion(ctx.stores[scope]);
+      await readStoreRevision({ dir: ctx.stores[scope].dir });
     } catch (error) {
       throw new CliError(`${scopeLabel(ctx, scope)}: ${errorMessage(error)}`, 1);
     }
@@ -239,6 +240,7 @@ export interface SnapshotInfo {
 async function catalogueFor(store: StorePaths, label: string): Promise<{ text: string; warning: string | null }> {
   try {
     await assertCurrentStoreVersion(store);
+    await readStoreRevision({ dir: store.dir });
   } catch (error) {
     return { text: "", warning: `${label}: ${errorMessage(error)}` };
   }
@@ -260,6 +262,55 @@ export async function nestedFor(ctx: Context): Promise<NestedScan | undefined> {
   });
 }
 
+/** Pair each discovered nested bank's catalogue counts with its revision. */
+async function nestedConsistent(scan: NestedScan | undefined): Promise<{
+  scan: NestedScan | undefined;
+  revisions: Record<string, number>;
+}> {
+  if (scan === undefined) return { scan: undefined, revisions: {} };
+  const revisions: Record<string, number> = {};
+  const stores = await Promise.all(scan.stores.map(async (store) => {
+    const dir = dirname(store.memoryFile);
+    const paths: StorePaths = {
+      scope: "local",
+      dir,
+      memoryFile: store.memoryFile,
+      recoveryDir: join(dir, "recovery"),
+      notesDir: join(dir, "notes"),
+    };
+    let snapshot: Awaited<ReturnType<typeof readStoreSnapshot>> | null = null;
+    let noteFiles = 0;
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const candidate = await readStoreSnapshot(paths);
+      let count = 0;
+      try {
+        const entries = await readdir(paths.notesDir, { recursive: true });
+        count = entries.filter((entry) => String(entry).endsWith(".md")).length;
+      } catch {
+        count = 0;
+      }
+      if (await storeHasPendingMutation(paths)) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
+        continue;
+      }
+      const after = await readStoreRevision({ dir });
+      if (after !== candidate.revision) continue;
+      if (await storeHasPendingMutation(paths)) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
+        continue;
+      }
+      if (await readStoreRevision({ dir }) !== candidate.revision) continue;
+      snapshot = candidate;
+      noteFiles = count;
+      break;
+    }
+    if (snapshot === null) throw new Error(`Nested store revision kept changing while reading ${JSON.stringify(dir)}.`);
+    revisions[store.rel] = snapshot.revision;
+    return { ...store, facts: snapshot.facts.length, notes: noteFiles };
+  }));
+  return { scan: { ...scan, stores }, revisions };
+}
+
 /** One line per nested bank, for the summary view. */
 export function nestedLines(scan: NestedScan | undefined): string[] {
   if (scan === undefined) return [];
@@ -277,11 +328,19 @@ export async function snapshotFor(
   globalLabel: string,
   wrap: boolean,
 ): Promise<SnapshotInfo> {
-  const [global, local, nested] = await Promise.all([
+  const [global, local, rawNested] = await Promise.all([
     globalPaths ? catalogueFor(globalPaths, globalLabel) : Promise.resolve({ text: "", warning: null }),
     catalogueFor(ctx.local, "local"),
     nestedFor(ctx),
   ]);
+  let nested = rawNested;
+  let nestedWarning: string | null = null;
+  try {
+    nested = (await nestedConsistent(rawNested)).scan;
+  } catch (error) {
+    nested = undefined;
+    nestedWarning = `nested: ${errorMessage(error)}`;
+  }
   const snapshot = buildSnapshot(global.text, local.text, basename(ctx.root), {
     maxGlobalChars: ctx.budgets.global,
     maxLocalChars: ctx.budgets.local,
@@ -302,6 +361,7 @@ export async function snapshotFor(
       ...shadowWarnings(ctx.shadowed, ctx.local.dir),
       global.warning,
       local.warning,
+      nestedWarning,
     ].filter((warning): warning is string => warning !== null),
   };
 }
@@ -319,7 +379,7 @@ export interface StoreInfo {
   recovery: number;
   bytes: number;
   /** Committed mutation revision; missing `.revision` reads 0 and creates nothing. */
-  revision: number;
+  revision: number | null;
   error: string | null;
 }
 
@@ -343,7 +403,7 @@ export async function describeStore(label: string, paths: StorePaths): Promise<S
   } catch (error) {
     return {
       label, scope: paths.scope, dir: paths.dir, exists: false,
-      version: null, needsMigration: false, facts: 0, superseded: 0, notes: 0, recovery: 0, bytes: 0, revision: 0,
+      version: null, needsMigration: false, facts: 0, superseded: 0, notes: 0, recovery: 0, bytes: 0, revision: null,
       error: errorMessage(error),
     };
   }
@@ -386,17 +446,19 @@ export async function summarize(ctx: Context, wrap = true): Promise<StoreSummary
   if (ctx.ambiguousGlobal) {
     warnings.push(`several global stores found (${present.map((candidate) => candidate.label).join(", ")}); scoped commands need --global-dir`);
   }
-  const nested = await Promise.all((scan?.stores ?? []).map(async (store) => {
-    let revision = 0;
-    try {
-      revision = await readStoreRevision({ dir: dirname(store.memoryFile) });
-    } catch {
-      // Keep the summary usable when one nested sidecar is unreadable.
-    }
-    return {
-      rel: store.rel, facts: store.facts, notes: store.notes, bytes: store.bytes, revision,
-    };
-  }));
+  let nested: { rel: string; facts: number; notes: number; bytes: number; revision: number }[];
+  try {
+    const paired = await nestedConsistent(scan);
+    nested = (paired.scan?.stores ?? []).map((store) => ({
+      rel: store.rel,
+      facts: store.facts,
+      notes: store.notes,
+      bytes: store.bytes,
+      revision: paired.revisions[store.rel],
+    }));
+  } catch (error) {
+    throw new CliError(`nested: ${errorMessage(error)}`, 2);
+  }
   return {
     workspace: ctx.root, dirName: ctx.dirName, local, candidates,
     ambiguousGlobal: ctx.ambiguousGlobal, globalLabel: ctx.globalLabel,

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import fsPromises, { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -139,4 +139,133 @@ test("DSH frozen snapshot emits one stale hint, advances, clears on read, and ke
   await core.writeStoreRevision({ dir: join(root, ".agents", "memory") }, 4);
   await h.call("memory_read", {});
   assert.equal((await h.step()).messages.length, 0, "a read clears the pending stale hint");
+});
+
+
+test("DSH retries an uncommitted change reminder and acknowledges only after the digest is committed", async () => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { content: "Retry baseline fact." });
+  const firstSnapshot = await h.step();
+  h.remember(firstSnapshot.messages[0]);
+  await h.step(); // freeze baseline
+
+  await h.call("memory_write", { content: "Retry pending fact." });
+  const firstChange = await h.step();
+  assert.equal(firstChange.messages.length, 1);
+  const text = messageText(firstChange.messages[0]);
+  assert.match(text, /Retry pending fact\./);
+  assert.match(text, /local: memory revision 2 \(snapshot at 1\)/);
+
+  // The request was not committed: the same reminder is rendered again.
+  const retry = await h.step();
+  assert.equal(retry.messages.length, 1);
+  assert.equal(messageText(retry.messages[0]), text, "the uncommitted reminder is retried byte-identically");
+
+  // A second mutation while still uncommitted stays pending too; nothing was acknowledged.
+  const core = await import("@seangle/remember-core");
+  await core.writeStoreRevision({ dir: join(root, ".agents", "memory") }, 3);
+  const updated = await h.step();
+  assert.equal(updated.messages.length, 1);
+  assert.match(messageText(updated.messages[0]), /local: memory revision 3 \(snapshot at 1\)/);
+
+  h.remember(updated.messages[0]);
+  const quiet = await h.step();
+  assert.equal(quiet.messages.length, 0, "the committed digest advances the baseline and clears hints");
+});
+
+test("DSH failed reads and unrelated-bank reads leave pending hints; a successful local read clears", async () => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { content: "Read failure baseline." });
+  const firstSnapshot = await h.step();
+  h.remember(firstSnapshot.messages[0]);
+  await h.step();
+  const core = await import("@seangle/remember-core");
+  const localDir = join(root, ".agents", "memory");
+
+  await core.writeStoreRevision({ dir: localDir }, 2);
+  const failed = await h.call("memory_read", { path: "notes/missing-note.md" });
+  assert.match(failed.text, /Note not found/);
+  const afterFailed = await h.step();
+  assert.equal(afterFailed.messages.length, 1);
+  assert.match(messageText(afterFailed.messages[0]), /local: memory revision 2 \(snapshot at 1\)/);
+  h.remember(afterFailed.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await core.writeStoreRevision({ dir: localDir }, 3);
+  await h.call("memory_read", { scope: "global" });
+  const scopeGlobal = await h.step();
+  assert.equal(scopeGlobal.messages.length, 1);
+  assert.match(messageText(scopeGlobal.messages[0]), /local: memory revision 3 \(snapshot at 1\)/);
+  h.remember(scopeGlobal.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await core.writeStoreRevision({ dir: localDir }, 4);
+  await h.call("memory_read", { scope: "local" });
+  assert.equal((await h.step()).messages.length, 0, "the observed local read clears its pending hint");
+
+  await core.writeStoreRevision({ dir: localDir }, 5);
+  await h.call("memory_read", { scope: "local" });
+  await core.writeStoreRevision({ dir: localDir }, 6);
+  const concurrent = await h.step();
+  assert.equal(concurrent.messages.length, 1, "a revision bump after the read stays pending");
+  assert.match(messageText(concurrent.messages[0]), /local: memory revision 6 \(snapshot at 1\)/);
+});
+
+test("DSH malformed revision reports an error and injects no false snapshot", async () => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { content: "Healthy DSH injection fact." });
+  const revPath = join(root, ".agents", "memory", ".revision");
+  await writeFile(revPath, "broken\n", "utf8");
+
+  const status = await h.call("memory_status", {});
+  assert.match(status.text, /Malformed .*revision|Malformed \.revision/i);
+  const read = await h.call("memory_read", {});
+  assert.match(read.text, /Malformed .*revision|Malformed \.revision/i);
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 0, "malformed revision skips fresh injection");
+  assert.equal(await readFile(revPath, "utf8"), "broken\n", "malformed sidecar is never reset");
+
+  await writeFile(revPath, "1\n", "utf8");
+  const healthy = await h.step();
+  assert.equal(healthy.messages.length, 1);
+  assert.match(messageText(healthy.messages[0]), /Healthy DSH injection fact\./);
+});
+
+test("DSH fresh-block race header stays consistent when the committed digest is observed", async (t) => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { content: "Fresh race baseline fact." });
+  const revPath = join(root, ".agents", "memory", ".revision");
+  const realOpen = fsPromises.open;
+  const realWrite = fsPromises.writeFile;
+  let revisionOpens = 0;
+  const mock = t.mock.method(fsPromises, "open", async (path: unknown, ...args: unknown[]) => {
+    if (typeof path === "string" && path === revPath) {
+      revisionOpens++;
+      if (revisionOpens === 4) await realWrite(revPath, "2\n", "utf8");
+    }
+    return (realOpen as (...values: unknown[]) => Promise<unknown>)(path, ...args);
+  });
+  syncBuiltinESMExports();
+  let raced;
+  try {
+    raced = await h.step();
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(revisionOpens, 4, "the revision moved between the fresh read and its header check");
+  assert.equal(raced.messages.length, 1);
+  const message = raced.messages[0];
+  assert.match(messageText(message), /local: memory revision 2 \(snapshot at 1\)/);
+  assert.match(messageText(message), /Fresh race baseline fact\./);
+
+  h.remember(message);
+  const next = await h.step();
+  assert.equal(next.messages.length, 0, "the committed fresh digest freezes the same baseline without a duplicate snapshot");
+  const again = await h.step();
+  assert.equal(again.messages.length, 0);
 });

@@ -3,29 +3,35 @@ import { realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  acknowledgeHintLines,
   advertiseRoot,
   describeCounts,
   EMPTY_SNAPSHOT_TEXT,
   nestedBankReminder,
+  packStaleHintLines,
+  planReminder,
   SnapshotLedger,
   ensureStoreVersion,
   readStoreVersion,
+  staleHintLines,
   type NestedStore,
   type SnapshotRevisions,
   type SnapshotState,
+  type StaleHintLine,
 } from "@seangle/remember-core";
 import { migrate } from "@seangle/remember-migrators";
 import { registerMemoryCommand } from "./command.ts";
 import { loadConfig, storesFor, type RememberConfig } from "./context.ts";
 import {
+  acknowledgeObserved,
   detectForWorkspace,
   formatReport,
   readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
-  staleHintFor,
-  statusText,
+  statusInfo,
   toolSpecs,
+  type ObservedBanks,
 } from "./tools.ts";
 
 /** System-prompt section name; Pi wraps it in a matching <remember> tag. */
@@ -190,7 +196,12 @@ export default function (pi: ExtensionAPI) {
   let sessionKey = "session";
   let reminder = "";
   /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
-  let pending: { state: SnapshotState; globalText: string; revisions: SnapshotRevisions } | null = null;
+  let pending: {
+    state: SnapshotState;
+    globalText: string;
+    hints: StaleHintLine[];
+    deltaDelivered: boolean;
+  } | null = null;
   /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
   let acknowledged: SnapshotRevisions | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
@@ -345,24 +356,27 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const hintBudget = (): number => Math.max(0, Math.min(240, config.deltaChars - 40));
+  interface ReminderPlanResult {
+    text: string;
+    hints: StaleHintLine[];
+    deltaDelivered: boolean;
+  }
 
-  /** Bounded tail block: change delta plus any unacknowledged stale-revision hint. */
-  const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string => {
-    if (!ledger.has(sessionKey)) return "";
-    const stale = staleHintFor(inputs.revisions, ledger.snapshotAt(sessionKey), acknowledged, hintBudget());
-    const deltaBudget = Math.max(0, config.deltaChars - (stale === "" ? 0 : stale.length + 2));
-    const delta = ledger.delta(sessionKey, inputs.state, {
-      globalText: inputs.globalText,
-      maxChars: deltaBudget,
+  /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
+  const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
+    if (!ledger.has(sessionKey)) return { text: "", hints: [], deltaDelivered: false };
+    const fullDelta = ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText });
+    const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
+      acknowledged,
+      maxLineChars: Math.min(240, config.deltaChars),
     });
-    if (stale === "") return delta;
-    if (delta === "") {
-      const wrapped = `<system_reminder>\n${stale}\n</system_reminder>`;
-      return wrapped.length <= config.deltaChars ? wrapped : stale.slice(0, config.deltaChars);
-    }
-    const combined = delta.replace(/<\/system_reminder>$/, `${stale}\n</system_reminder>`);
-    return combined.length <= config.deltaChars ? combined : delta;
+    const plan = planReminder(
+      fullDelta,
+      (maxChars) => ledger.delta(sessionKey, inputs.state, { globalText: inputs.globalText, maxChars }),
+      hints,
+      config.deltaChars,
+    );
+    return { text: plan.text, hints: plan.deliveredHints, deltaDelivered: plan.deltaDelivered };
   };
 
   /** Recompute the change block after a memory write, so the next request is current. */
@@ -375,23 +389,26 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-      reminder = composeReminder(inputs);
+      const plan = composeReminder(inputs);
+      reminder = plan.text;
       pending = reminder === ""
         ? null
-        : { state: inputs.state, globalText: inputs.globalText, revisions: inputs.revisions };
+        : { state: inputs.state, globalText: inputs.globalText, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
     } catch {
       reminder = "";
       pending = null;
     }
   };
 
-  /** A read or status tool already gave the model current memory: drop a pending stale hint. */
-  const acknowledgeCurrent = async (cwd: string): Promise<void> => {
+  /** Merge revisions actually observed by a successful read/status result. */
+  const acknowledgeResult = async (cwd: string, observed: ObservedBanks | undefined): Promise<void> => {
+    if (observed === undefined || Object.keys(observed).length === 0) return;
     try {
       const resolved = await storesFor(cwd, config);
       if (resolved.status !== "resolved") return;
-      const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-      acknowledged = inputs.revisions;
+      acknowledged = await acknowledgeObserved(
+        resolved.stores, config, acknowledged, ledger.snapshotAt(sessionKey), observed,
+      );
       await refreshReminder(cwd);
     } catch {
       // Advisory: never fail a read over hint tracking.
@@ -457,7 +474,17 @@ export default function (pi: ExtensionAPI) {
       acknowledged = null;
       return;
     }
-    const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+    let inputs: Awaited<ReturnType<typeof readSnapshotInputs>>;
+    try {
+      inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+    } catch {
+      // A malformed revision sidecar never injects a false empty snapshot.
+      delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
+      reminder = "";
+      pending = null;
+      acknowledged = null;
+      return;
+    }
     nestedStores = inputs.nested?.stores ?? [];
 
     const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
@@ -468,11 +495,27 @@ export default function (pi: ExtensionAPI) {
       if (live !== "") {
         // If the store advanced between the read and this freeze, tell the
         // model in the fresh block's header once; the head is not cached yet.
-        const after = await readCurrentRevisions(resolved.stores, inputs.nested);
-        const header = staleHintFor(after, inputs.revisions, null, hintBudget());
+        let after = inputs.revisions;
+        let header = "";
+        let freshAck: SnapshotRevisions | null = inputs.revisions;
+        try {
+          after = await readCurrentRevisions(resolved.stores, inputs.nested);
+          const packed = packStaleHintLines(
+            staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) }),
+            Math.min(240, config.deltaChars),
+          );
+          header = packed.text;
+          freshAck = acknowledgeHintLines(inputs.revisions, inputs.revisions, packed.delivered);
+        } catch {
+          delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
+          reminder = "";
+          pending = null;
+          acknowledged = null;
+          return;
+        }
         const fresh = header === "" ? live : `${header}\n\n${live}`;
         ledger.freeze(sessionKey, inputs.state, fresh, inputs.globalText);
-        acknowledged = header === "" ? ledger.snapshotAt(sessionKey) : after;
+        acknowledged = freshAck;
         persistFrozen(ctx.cwd, inputs.state, fresh, inputs.globalText);
         frozen = fresh;
       } else {
@@ -481,10 +524,17 @@ export default function (pi: ExtensionAPI) {
       reminder = "";
       pending = null;
     } else {
-      reminder = composeReminder(inputs);
+      // A legacy persisted frozen entry has no captured revisions; adopt the
+      // current revisions as its baseline on first use, then hint on later moves.
+      if (ledger.snapshotAt(sessionKey) === null) {
+        ledger.adoptSnapshotRevisions(sessionKey, inputs.revisions);
+        acknowledged = inputs.revisions;
+      }
+      const plan = composeReminder(inputs);
+      reminder = plan.text;
       pending = reminder === ""
         ? null
-        : { state: inputs.state, globalText: inputs.globalText, revisions: inputs.revisions };
+        : { state: inputs.state, globalText: inputs.globalText, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
     }
 
     let notice = "";
@@ -544,8 +594,10 @@ export default function (pi: ExtensionAPI) {
       } as never,
     ];
     if (pending !== null) {
-      ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
-      acknowledged = pending.revisions;
+      if (pending.deltaDelivered) {
+        ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
+      }
+      acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), pending.hints);
       pending = null;
       reminder = "";
     }
@@ -573,7 +625,7 @@ export default function (pi: ExtensionAPI) {
           );
           if (result.isError !== true) {
             if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
-            else if (READ_CLEARING.has(spec.name)) await acknowledgeCurrent(toolCtx.cwd);
+            else if (READ_CLEARING.has(spec.name)) await acknowledgeResult(toolCtx.cwd, result.observed);
           }
           return {
             content: [{ type: "text" as const, text: result.text }],
@@ -595,8 +647,13 @@ export default function (pi: ExtensionAPI) {
     status: async (ctx) => {
       const resolved = await storesFor(ctx.cwd, config);
       if (resolved.status === "error") return `pi-remember: ${resolved.message}`;
-      await acknowledgeCurrent(ctx.cwd);
-      return statusText(resolved, config);
+      try {
+        const info = await statusInfo(resolved, config);
+        await acknowledgeResult(ctx.cwd, info.observed);
+        return info.text;
+      } catch (error) {
+        return `pi-remember: ${(error as Error).message}`;
+      }
     },
     migrate: async (ctx) => {
       const resolved = await storesFor(ctx.cwd, config);

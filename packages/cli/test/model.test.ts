@@ -338,3 +338,60 @@ test("CLI status, list and show expose revisions without creating sidecars", asy
   assert.equal(await readFile(join(ctx.local.dir, ".revision"), "utf8"), "4\n");
   assert.equal(existsSync(join(ctx.local.dir, ".lock")), false);
 });
+
+test("CLI reports malformed revision sidecars and pairs nested counts with revisions", async () => {
+  const plain = createStyle(false);
+  const fixture = await makeFixture();
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);
+  await writeFile(join(fixture.local, ".revision"), "bad\n");
+
+  const summary = await summarize(ctx, false);
+  assert.equal(summary.local.revision, null, "malformed is unknown, not missing=0");
+  assert.match(summary.local.error ?? "", /Malformed .*revision|Malformed \.revision/i);
+  assert.ok(summary.warnings.some((warning) => /local:.*Malformed/i.test(warning)), summary.warnings.join("\n"));
+  assert.match(renderSummary(summary, plain), /error:.*Malformed/i);
+  const listing = await loadListing(ctx, "local");
+  assert.equal(listing.facts.length, 0);
+  assert.match(listing.stores[0].error ?? "", /Malformed/i);
+  await assert.rejects(() => readItem(ctx, "4f4cadfe", "local"), /Malformed/i);
+  await assert.rejects(() => runSearch(ctx, "proxy", "local", 10), /Malformed/i);
+  const snap = await snapshotFor(ctx, ctx.global, "pi", false);
+  assert.ok(snap.warnings.some((warning) => /local:.*Malformed/i.test(warning)));
+  assert.doesNotMatch(snap.text, /Widgets pipeline/);
+  assert.equal(await readFile(join(fixture.local, ".revision"), "utf8"), "bad\n");
+
+  const nestedFixture = await makeFixture();
+  const nestedDir = await writeStore(join(nestedFixture.root, "repos", "petri", ".agents", "memory"), {
+    index: "<!-- 2026-11-01T10:00:00Z [abcdabcd] -->\nNested first fact.\n",
+    notes: [],
+  });
+  const nestedCtx = await createContext(nestedFixture.root, { dirName: ".agents" }, nestedFixture.env, nestedFixture.home);
+  let first = await summarize(nestedCtx, false);
+  assert.equal(first.nested[0].facts, 1);
+  assert.equal(first.nested[0].revision, 0);
+
+  await writeFile(join(nestedDir, "MEMORY.md"), [
+    "<!-- 2026-11-01T10:00:00Z [abcdabcd] -->",
+    "Nested first fact.",
+    "<!-- 2026-11-01T10:05:00Z [abcdabce] -->",
+    "Nested second fact.",
+    "",
+  ].join("\n"));
+  await writeFile(join(nestedDir, ".revision"), "1\n");
+  first = await summarize(nestedCtx, false);
+  assert.equal(first.nested[0].facts, 2, "cached discovery counts are replaced by the consistent snapshot");
+  assert.equal(first.nested[0].revision, 1);
+  const nestedSnap = await snapshotFor(nestedCtx, nestedCtx.global, "pi", false);
+  assert.match(nestedSnap.text, /repos\/petri .* — 2 facts, 0 notes/);
+
+  await writeFile(join(nestedDir, ".revision"), "broken\n");
+  await assert.rejects(() => summarize(nestedCtx, false), (error: unknown) => {
+    assert.ok(error instanceof CliError);
+    assert.match(error.message, /nested:.*Malformed/i);
+    return true;
+  });
+  const brokenSnap = await snapshotFor(nestedCtx, nestedCtx.global, "pi", false);
+  assert.ok(brokenSnap.warnings.some((warning) => /nested:.*Malformed/i.test(warning)), brokenSnap.warnings.join("\n"));
+  assert.doesNotMatch(brokenSnap.text, /## Nested workspace memory/, "malformed nested revision is not rendered");
+  assert.equal(await readFile(join(nestedDir, ".revision"), "utf8"), "broken\n");
+});

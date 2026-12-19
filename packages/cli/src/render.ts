@@ -219,7 +219,7 @@ export interface JsonStore {
   notes: number;
   recovery: number;
   bytes: number;
-  revision: number;
+  revision: number | null;
   error: string | null;
 }
 
