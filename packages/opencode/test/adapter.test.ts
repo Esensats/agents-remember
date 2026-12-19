@@ -816,3 +816,261 @@ describe("project root policy", () => {
     assert.match(shadowed, /memory_migrate only converts legacy \.pi\/memory/);
   });
 });
+
+describe("store revisions and stale hints", () => {
+  const readRevision = async (dir: string): Promise<number> => {
+    const core = await import("@seangle/remember-core");
+    return core.readStoreRevision({ dir });
+  };
+
+  test("status shows revision per bank; reads and no-ops create no sidecar; mutations bump once", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+
+    const initial = success(await host.call("memory_status"));
+    assert.match(initial, /local: .*revision 0/);
+    assert.match(initial, /global: .*revision 0/);
+    assert.equal(existsSync(join(memoryDir(root), ".revision")), false);
+    assert.equal(existsSync(join(globalDir, ".revision")), false);
+    success(await host.call("memory_read"));
+    success(await host.call("memory_write", { content: "  " }));
+    success(await host.call("memory_forget", { text: "no such entry" }));
+    assert.equal(existsSync(join(memoryDir(root), ".revision")), false);
+
+    await host.call("memory_init");
+    assert.equal(await readRevision(memoryDir(root)), 0);
+    const written = await host.call("memory_write", { content: "Revision fact." });
+    const id = memoId(written);
+    assert.equal(await readRevision(memoryDir(root)), 1);
+    assert.equal(await readFile(join(memoryDir(root), ".revision"), "utf8"), "1\n");
+    success(await host.call("memory_write", { content: "Revision fact." }));
+    assert.equal(await readRevision(memoryDir(root)), 1);
+    success(await host.call("memory_update", { id, content: "Revision fact edited." }));
+    assert.equal(await readRevision(memoryDir(root)), 2);
+    const note = await host.call("memory_store", { title: "Revision note", content: "Body.", slug: "revision-note" });
+    assert.equal(await readRevision(memoryDir(root)), 3);
+    const forgot = await host.call("memory_forget", { text: "Revision note" });
+    const recovery = textOf(forgot).match(/Recovery id: ([a-f0-9]{8})/i)![1];
+    assert.equal(await readRevision(memoryDir(root)), 4);
+    success(await host.call("memory_restore", { recoveryId: recovery }));
+    assert.equal(await readRevision(memoryDir(root)), 5);
+    success(await host.call("memory_write", { scope: "global", content: "Global revision fact." }));
+    assert.equal(await readRevision(globalDir), 1);
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /local: .*revision 5/);
+    assert.match(status, /global: .*revision 1/);
+    assert.equal(existsSync(join(memoryDir(root), ".lock")), false);
+    assert.ok(memoId(note));
+  });
+
+  test("concurrent adapter mutations serialize through the core store lock", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    const writes = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+      host.call("memory_write", { content: `Concurrent opencode fact ${index}.` })));
+    for (const result of writes) assert.match(success(result), /Saved to local memory/);
+    assert.equal(await readRevision(memoryDir(root)), 5);
+    assert.equal(existsSync(join(memoryDir(root), ".lock")), false);
+  });
+
+  test("frozen prompt stays byte-identical; one bounded stale hint reaches the tail and clears", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Baseline opencode fact." });
+    const [first] = await host.inject();
+    assert.match(first.text, /Baseline opencode fact\./);
+    assert.deepEqual(host.synthetics, []);
+
+    await host.call("memory_write", { content: "Later opencode fact." });
+    const [frozen] = await host.inject();
+    assert.equal(frozen.text, first.text, "the frozen head stays byte-identical");
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /^<system_reminder>/);
+    assert.match(host.synthetics[0], /Later opencode fact\./);
+    assert.match(host.synthetics[0], /local: memory revision 2 \(snapshot at 1\)/);
+    assert.ok(host.synthetics[0].length <= 900);
+    await host.inject();
+    assert.equal(host.synthetics.length, 1, "a delivered hint is not repeated");
+
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 3);
+    await host.inject();
+    assert.equal(host.synthetics.length, 2);
+    assert.match(host.synthetics[1], /local: memory revision 3 \(snapshot at 1\)/);
+    await host.inject();
+    assert.equal(host.synthetics.length, 2);
+
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 4);
+    success(await host.call("memory_read"));
+    const [afterRead] = await host.inject();
+    assert.equal(afterRead.text, first.text);
+    assert.equal(host.synthetics.length, 2, "a read clears the pending stale hint");
+  });
+
+  test("global and nested bank revisions surface in status and stale hints", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    await mkdir(join(root, "repos", "petri", ".agents", "memory"), { recursive: true });
+    await writeFile(join(root, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+    await writeFile(join(root, "repos", "petri", ".agents", "memory", "MEMORY.md"), "Nested opencode fact.\n");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /repos\/petri — 1 fact, 0 notes, \d+ bytes .*revision 0/);
+    await host.call("memory_write", { content: "Parent opencode fact." });
+    const [first] = await host.inject();
+    await host.call("memory_write", { scope: "global", content: "Global opencode fact." });
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /global: memory revision 1 \(snapshot at 0\)/);
+    assert.match(host.synthetics[0], /global memory changed/);
+
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: join(root, "repos", "petri", ".agents", "memory") }, 1);
+    const [stillFrozen] = await host.inject();
+    assert.equal(stillFrozen.text, first.text);
+    assert.equal(host.synthetics.length, 2);
+    assert.match(host.synthetics[1], /nested repos\/petri: memory revision 1 \(snapshot at 0\)/);
+    assert.match(success(await host.call("memory_status")), /repos\/petri — \d+ facts?, 0 notes, \d+ bytes .*revision 1/);
+  });
+});
+
+describe("stale hints: retries, observed reads, malformed revisions, nested consistency", () => {
+  const hintLabels = (text: string): string[] => text.split("\n")
+    .map((line) => /^(local|global|nested [^:]+): memory revision /.exec(line)?.[1])
+    .filter((label): label is string => label !== undefined);
+
+  test("many banks deliver whole hint lines across retries and acknowledge only delivered banks", async () => {
+    const root = await workspace();
+    const nests = ["a", "b", "c", "d"];
+    for (const name of nests) {
+      const dir = join(root, "repos", name, ".agents", "memory");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+      await writeFile(join(dir, "MEMORY.md"), `Nested ${name} fact.\n`);
+    }
+    const host = fakeHost(root, { globalDir: join(root, "global-memory"), deltaChars: 260 });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "OpenCode budget baseline." });
+    const [first] = await host.inject();
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 2);
+    await core.writeStoreRevision({ dir: join(root, "global-memory") }, 1);
+    for (const name of nests) {
+      await core.writeStoreRevision({ dir: join(root, "repos", name, ".agents", "memory") }, 1);
+    }
+    const seen = new Set<string>();
+    let rounds = 0;
+    while (rounds < 12) {
+      rounds++;
+      const deliveredBefore = host.synthetics.length;
+      const [system] = await host.inject();
+      assert.equal(system.text, first.text, "head stays byte-identical");
+      if (host.synthetics.length === deliveredBefore) {
+        assert.equal(seen.size, 6, "a quiet request means every bank was delivered");
+        break;
+      }
+      assert.equal(host.synthetics.length, deliveredBefore + 1);
+      const reminder = host.synthetics.at(-1)!;
+      assert.ok(reminder.length <= 260, `${reminder.length} chars`);
+      for (const line of reminder.split("\n")) {
+        if (line.startsWith("<system_reminder>") || line === "</system_reminder>" || line === "") continue;
+        assert.match(line, /^(local|global|nested [^:]+): memory revision \d+ \(snapshot at \d+\); re-read memory with memory_read or memory_status\.$/);
+        for (const label of hintLabels(line)) seen.add(label);
+      }
+    }
+    assert.deepEqual([...seen].sort(), [
+      "local", "global", ...nests.map((name) => `nested repos/${name}`),
+    ].sort());
+    const deliveredCount = host.synthetics.length;
+    await host.inject();
+    assert.equal(host.synthetics.length, deliveredCount, "nothing remains after all banks were acknowledged");
+    assert.ok(rounds > 2);
+  });
+
+  test("successful reads clear only observed banks; alternate root, failed reads and later changes stay pending", async () => {
+    const root = await workspace();
+    const other = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "OpenCode read baseline." });
+    const [first] = await host.inject();
+    const core = await import("@seangle/remember-core");
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 2);
+    await core.writeStoreRevision({ dir: join(root, "global-memory") }, 1);
+
+    success(await host.call("memory_read", { scope: "global" }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.deepEqual(hintLabels(host.synthetics[0]), ["local"]);
+
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 3);
+    await mkdir(join(other, ".agents", "memory"), { recursive: true });
+    await writeFile(join(other, ".agents", "memory", "remember.json"), '{"version":1}\n');
+    await writeFile(join(other, ".agents", "memory", "MEMORY.md"), "Other fact.\n");
+    await core.writeStoreRevision({ dir: join(other, ".agents", "memory") }, 3);
+    success(await host.call("memory_read", { root: other, scope: "local" }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 2);
+    assert.match(host.synthetics[1], /local: memory revision 3 \(snapshot at 1\)/);
+
+    success(await host.call("memory_read", { scope: "local" }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 2, "observed local read clears the pending hint");
+    const [head] = await host.inject();
+    assert.equal(head.text, first.text);
+
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 4);
+    success(await host.call("memory_read", { scope: "local" }));
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 5);
+    await host.inject();
+    assert.equal(host.synthetics.length, 3);
+    assert.match(host.synthetics[2], /local: memory revision 5 \(snapshot at 1\)/);
+
+    await core.writeStoreRevision({ dir: memoryDir(root) }, 6);
+    const failed = await host.call("memory_read", { path: "notes/does-not-exist.md" });
+    failure(failed, /Note not found/);
+    await host.inject();
+    assert.equal(host.synthetics.length, 4);
+    assert.match(host.synthetics[3], /local: memory revision 6 \(snapshot at 1\)/);
+  });
+
+  test("malformed revision sidecars report errors and do not inject a false empty snapshot", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Healthy OpenCode fact." });
+    const [first] = await host.inject();
+    await writeFile(join(memoryDir(root), ".revision"), "broken\n");
+    const status = await host.call("memory_status");
+    failure(status, /Malformed .*revision|Malformed \.revision/i);
+    const failedRead = await host.call("memory_read");
+    failure(failedRead, /Malformed .*revision|Malformed \.revision/i);
+    assert.deepEqual(await host.inject(), [], "malformed revision skips injection instead of an empty store");
+    assert.equal(await readFile(join(memoryDir(root), ".revision"), "utf8"), "broken\n");
+    await writeFile(join(memoryDir(root), ".revision"), "1\n");
+    const [restored] = await host.inject();
+    assert.equal(restored.text, first.text);
+  });
+
+  test("nested status counts and revision come from the same consistent read; malformed nested revision errors", async () => {
+    const root = await workspace();
+    const nestedDir = join(root, "repos", "petri", ".agents", "memory");
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(nestedDir, "MEMORY.md"), "Nested baseline.\n");
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    assert.match(success(await host.call("memory_status")), /repos\/petri — 1 fact, 0 notes, \d+ bytes .*revision 0/);
+    success(await host.call("memory_write", { root: "repos/petri", content: "Nested second fact." }));
+    const status = success(await host.call("memory_status"));
+    assert.match(status, /repos\/petri — 2 facts, 0 notes, \d+ bytes .*revision 1/);
+    await writeFile(join(nestedDir, ".revision"), "bad\n");
+    failure(await host.call("memory_status"), /nested:.*Malformed|Malformed.*\.revision/is);
+  });
+});

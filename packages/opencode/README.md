@@ -61,8 +61,25 @@ byte-identical. The system prompt is the first bytes of every request, so
 re-rendering it after a write would discard the provider's cached prefix for the
 whole conversation. A later change is delivered once as a `<system_reminder>`
 synthetic message: it appends at the end, leaves the head untouched, and the
-baseline advances so the next block holds only what is new. Facts and a derived
-note catalogue ride in context; note bodies stay on disk until read or searched.
+baseline advances so the next block holds only what is new. The frozen snapshot
+also captures the local, global and nested bank revisions from the same
+consistent read. Equal revisions add no bytes; when a bank moved, a whole
+bounded scope-labelled hint (`local: memory revision N (snapshot at M); re-read
+memory with memory_read or memory_status.`, also `global` or `nested <rel>`)
+rides in the same `deltaChars`-bounded reminder, with the delta re-rendered to
+fit both. Only banks whose whole line was delivered are acknowledged; any
+remaining lines stay pending for a later request. A `memory_read`,
+`memory_search` or `memory_status` acknowledges only banks whose content the
+result actually showed (an unfiltered read, matching filtered lines, or a status
+report) and the revision from that same read; empty filtered results, failed
+reads, alternate roots, unselected scopes and later concurrent changes clear
+nothing. A failed `/memory status` leaves pending hints. A fresh block that races a mutation
+carries the hint once in its header. `memory_status` reports a revision for
+local, global and each nested bank; nested counts and revision come from the
+same consistent read. Missing `.revision` reads 0 and reads/status never create
+the sidecar; malformed or symlinked sidecars report an error and never inject a
+false empty snapshot. Facts and a derived note catalogue ride in context; note
+bodies stay on disk until read or searched.
 Each scope has a default 3,000-character budget, with middle truncation for large
 stores. Child workspaces with a bank of their own are discovered below the
 resolved project root and listed under `## Nested workspace memory` with their
@@ -114,7 +131,7 @@ history.
 | `memory_update` | Replace one memo's content, edit one fact by literal find/replace, or update fact `supersedes` links, preserving identity and path | local |
 | `memory_forget` | Recoverably remove matches by text/description/path/metadata | local |
 | `memory_restore` | Undo a deletion or update with its recovery ID | both |
-| `memory_status` | Inspect paths, counts (including superseded facts), configuration, and snapshot size | both |
+| `memory_status` | Inspect paths, per-bank revisions, counts (including superseded facts), configuration, and snapshot size | both |
 | `memory_migrate` | Explicitly migrate a supported legacy store | explicit paths or local defaults |
 
 Fact length is counted in grapheme clusters (combining marks, ZWJ emoji and flags stay whole). An over-limit `memory_write` or fact `memory_update` reports the character count and overage, includes a trimmed draft cut at the last word boundary or grapheme boundary, and points to `memory_store` for multi-line text. Note bodies have no fact limit.
@@ -170,11 +187,21 @@ when the plugin loads; OpenCode reloads plugins after a config save.
 
 ## Concurrency and safety
 
-The adapter serializes mutations per `MEMORY.md` within one plugin process. It
-does not coordinate with other OpenCode processes, Pi, or DSH; avoid simultaneous
-writes to a shared store, including during migration. Path checks are not a
-sandbox against hostile concurrent filesystem changes. Stored paths, credentials,
-or remembered facts never grant permission for remote access.
+The adapter keeps no local mutation queue: append, update, forget, restore and
+note-write tools call core's locked mutation APIs, and core serializes each store
+across OpenCode, Pi, DSH and other processes with the atomic `.lock/`
+owner/heartbeat directory and bumps the monotonic `.revision` sidecar once per
+committed change. `memory_init` (exclusive creation) and `memory_migrate`
+(staged tree plus rename) do not take the store lock; do not run them
+concurrently with other writers. Duplicates, no-ops, reads and status do not
+bump or create `.revision`; a missing sidecar reads 0 for existing stores with
+no format migration, and a malformed sidecar is an error that is never reset. Coordination relies on local
+filesystem atomic mkdir/rename and metadata visibility; NFS or another network
+filesystem without those guarantees and external editors that rewrite store
+files directly bypass the lock, so avoid simultaneous external writes, including
+during migration. Path checks are not a sandbox against hostile concurrent
+filesystem changes. Stored paths, credentials, or remembered facts never grant
+permission for remote access.
 
 ## Local development
 

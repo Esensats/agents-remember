@@ -25,11 +25,23 @@ export interface StateNote {
   modified: string;
 }
 
+/** Store revisions captured with a snapshot, when known. */
+export interface SnapshotRevisions {
+  /** Local store revision at snapshot capture. */
+  local: number;
+  /** Global store revision at snapshot capture. */
+  global: number;
+  /** Nested-bank revisions at snapshot capture, keyed by discovered relative label. */
+  nested?: Record<string, number>;
+}
+
 /** The memory a snapshot was rendered from, in the form the diff needs. */
 export interface SnapshotState {
   facts: MemoryEntry[];
   notes: StateNote[];
   nested: { rel: string; facts: number; notes: number }[];
+  /** Store revisions captured with the same read, when available. */
+  revisions?: SnapshotRevisions;
 }
 
 /** A fact whose pin state changed between two states, without a new identity. */
@@ -84,13 +96,39 @@ function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["
 }
 
 /** Read one store into the state the snapshot and its diff are built from. */
-export async function captureState(store: StorePaths, nested?: NestedScan | NestedStore[]): Promise<SnapshotState> {
-  return stateFromCatalogue(await readCatalogueWithEntries(store), nested);
+export async function captureState(
+  store: StorePaths,
+  nested?: NestedScan | NestedStore[],
+  revisions?: SnapshotRevisions,
+): Promise<SnapshotState> {
+  return stateFromCatalogue(await readCatalogueWithEntries(store), nested, revisions);
 }
 
 /** The same state, from a catalogue that was already read for the snapshot text. */
-export function stateFromCatalogue(catalogue: Catalogue, nested?: NestedScan | NestedStore[]): SnapshotState {
-  return { facts: catalogue.facts, notes: notesOf(catalogue.notes), nested: nestedOf(nested) };
+export function stateFromCatalogue(
+  catalogue: Catalogue,
+  nested?: NestedScan | NestedStore[],
+  revisions?: SnapshotRevisions,
+): SnapshotState {
+  const state: SnapshotState = { facts: catalogue.facts, notes: notesOf(catalogue.notes), nested: nestedOf(nested) };
+  if (revisions !== undefined) {
+    state.revisions = {
+      local: revisions.local,
+      global: revisions.global,
+      ...(revisions.nested === undefined ? {} : { nested: { ...revisions.nested } }),
+    };
+  }
+  return state;
+}
+
+/** Copy revisions so a frozen snapshot keeps its own numbers. */
+function copyRevisions(revisions: SnapshotRevisions | undefined): SnapshotRevisions | undefined {
+  if (revisions === undefined) return undefined;
+  return {
+    local: revisions.local,
+    global: revisions.global,
+    ...(revisions.nested === undefined ? {} : { nested: { ...revisions.nested } }),
+  };
 }
 
 /** A fact's identity: its memo ID, or its normalized line for entries without one. */
@@ -250,6 +288,265 @@ export function formatDelta(delta: SnapshotDelta, options: DeltaFormatOptions): 
 export interface DeltaRenderOptions {
   /** Ignored by the diff, but a change here adds one line: the global scope is not diffed. */
   globalText?: string;
+  /** Optional per-call budget override; default is the ledger's `maxChars`. */
+  maxChars?: number;
+}
+
+const DEFAULT_STALE_HINT_CHARS = 240;
+
+/**
+ * One bounded stale-snapshot line, or `""` when `current` equals `snapshotAt`.
+ * The text names the current store revision and the revision the frozen
+ * snapshot was rendered from. It stays on one line and never exceeds maxChars.
+ */
+export function formatStaleHint(
+  current: number,
+  snapshotAt: number,
+  maxChars: number = DEFAULT_STALE_HINT_CHARS,
+): string {
+  if (current === snapshotAt) return "";
+  if (!Number.isSafeInteger(current) || current < 0 ||
+      !Number.isSafeInteger(snapshotAt) || snapshotAt < 0) return "";
+  const cap = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (cap === 0) return "";
+  const line = `memory revision ${current} (snapshot at ${snapshotAt}); re-read memory with memory_read or memory_status.`;
+  if (line.length <= cap) return line;
+  return cap === 1 ? "…" : `${line.slice(0, cap - 1)}…`;
+}
+
+export interface StaleHintLine {
+  /** Stable bank key: `local`, `global`, or `nested:<relative label>`. */
+  key: string;
+  /** Display label without separator, e.g. `local` or `nested repos/a`. */
+  label: string;
+  current: number;
+  snapshotAt: number;
+  /** Complete bounded hint line, including the label prefix. */
+  text: string;
+}
+
+export interface StaleHintLinesOptions {
+  /** Revisions the session already knows about; equal current values are not repeated. */
+  acknowledged?: SnapshotRevisions | null;
+  /** Include nested-bank revision hints. Default true. */
+  includeNested?: boolean;
+  /** Per-line character cap, including label prefix. Default 240. */
+  maxLineChars?: number;
+}
+
+/**
+ * One structured stale-hint line per changed, unacknowledged bank. Each line
+ * stays whole within `maxLineChars`; adapters can pack lines against their
+ * remaining reminder budget and acknowledge only the lines they delivered.
+ */
+export function staleHintLines(
+  current: SnapshotRevisions | null | undefined,
+  snapshotAt: SnapshotRevisions | null | undefined,
+  options: StaleHintLinesOptions = {},
+): StaleHintLine[] {
+  if (current === undefined || current === null || snapshotAt === undefined || snapshotAt === null) return [];
+  const requested = options.maxLineChars === undefined ? DEFAULT_STALE_HINT_CHARS : options.maxLineChars;
+  const maxLineChars = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+  if (maxLineChars === 0) return [];
+  const acknowledged = options.acknowledged ?? undefined;
+  const lines: StaleHintLine[] = [];
+  const add = (key: string, label: string, now: number, at: number, ack: number | undefined) => {
+    if (now === at) return;
+    if (ack !== undefined && now === ack) return;
+    const prefix = `${label}: `;
+    if (maxLineChars <= prefix.length) return;
+    const hint = formatStaleHint(now, at, maxLineChars - prefix.length);
+    if (hint !== "") lines.push({ key, label, current: now, snapshotAt: at, text: `${prefix}${hint}` });
+  };
+  if (typeof current.local === "number" && typeof snapshotAt.local === "number") {
+    add("local", "local", current.local, snapshotAt.local, acknowledged?.local);
+  }
+  if (typeof current.global === "number" && typeof snapshotAt.global === "number") {
+    add("global", "global", current.global, snapshotAt.global, acknowledged?.global);
+  }
+  if (options.includeNested !== false && snapshotAt.nested !== undefined) {
+    const currentNested = current.nested ?? {};
+    for (const rel of Object.keys(currentNested).sort()) {
+      const now = currentNested[rel];
+      const at = snapshotAt.nested[rel] ?? 0;
+      add(`nested:${rel}`, `nested ${rel}`, now, at, acknowledged?.nested?.[rel]);
+    }
+  }
+  return lines;
+}
+
+export interface StaleHintsOptions {
+  /** Revisions the session already knows about; equal current values are not repeated. */
+  acknowledged?: SnapshotRevisions | null;
+  /** Total character budget for the returned hint block. Default 240. */
+  maxChars?: number;
+  /** Include nested-bank revision hints. Default true. */
+  includeNested?: boolean;
+}
+
+/**
+ * Bounded stale-hint block for one frozen snapshot. Returns `""` when every
+ * bank revision equals the frozen snapshot revision or the current revision
+ * was already acknowledged. Whole lines only: a line that does not fit is left
+ * for a later reminder instead of being cut in half.
+ */
+export function formatStaleHints(
+  current: SnapshotRevisions | null | undefined,
+  snapshotAt: SnapshotRevisions | null | undefined,
+  options: StaleHintsOptions = {},
+): string {
+  const requested = options.maxChars === undefined ? DEFAULT_STALE_HINT_CHARS : options.maxChars;
+  const maxChars = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+  if (maxChars === 0) return "";
+  const lines = staleHintLines(current, snapshotAt, {
+    acknowledged: options.acknowledged,
+    includeNested: options.includeNested,
+    maxLineChars: maxChars,
+  });
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const next = used + (kept.length > 0 ? 1 : 0) + line.text.length;
+    if (next > maxChars) break;
+    kept.push(line.text);
+    used = next;
+  }
+  return kept.join("\n");
+}
+
+/** Pack whole stale-hint lines into a budget and report exactly what fit. */
+export function packStaleHintLines(
+  lines: readonly StaleHintLine[],
+  maxChars: number,
+): { text: string; delivered: StaleHintLine[] } {
+  const budget = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  const kept = packHintLines(lines, budget);
+  return { text: kept.map((line) => line.text).join("\n"), delivered: kept };
+}
+
+/** Copy one revisions record, including its nested map. */
+export function cloneSnapshotRevisions(revisions: SnapshotRevisions): SnapshotRevisions {
+  return copyRevisions(revisions)!;
+}
+
+/**
+ * Return acknowledged revisions after delivering only `lines`. Banks not in
+ * `lines` keep their previous acknowledgement (or the frozen snapshot value).
+ */
+export function acknowledgeHintLines(
+  previous: SnapshotRevisions | null | undefined,
+  snapshotAt: SnapshotRevisions | null | undefined,
+  lines: readonly StaleHintLine[],
+): SnapshotRevisions | null {
+  if (lines.length === 0) return previous ?? snapshotAt ?? null;
+  const base = previous ?? snapshotAt;
+  const next: SnapshotRevisions = base === null || base === undefined
+    ? { local: 0, global: 0, nested: {} }
+    : cloneSnapshotRevisions(base);
+  for (const line of lines) {
+    if (line.key === "local") next.local = line.current;
+    else if (line.key === "global") next.global = line.current;
+    else if (line.key.startsWith("nested:")) {
+      const rel = line.key.slice("nested:".length);
+      next.nested = { ...(next.nested ?? {}), [rel]: line.current };
+    }
+  }
+  return next;
+}
+
+export interface ReminderPlan {
+  /** Complete tail block within the requested budget, or "" when nothing is pending. */
+  text: string;
+  /** True when the returned block carries the delta and the host may advance its baseline. */
+  deltaDelivered: boolean;
+  /** Stale-hint banks included in `text`; callers acknowledge only these. */
+  deliveredHints: StaleHintLine[];
+}
+
+const REMINDER_WRAP_OVERHEAD = SYSTEM_REMINDER_OPEN.length + SYSTEM_REMINDER_CLOSE.length + 2;
+
+function packHintLines(lines: readonly StaleHintLine[], budget: number): StaleHintLine[] {
+  const kept: StaleHintLine[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const next = used + (kept.length > 0 ? 1 : 0) + line.text.length;
+    if (next > budget) break;
+    kept.push(line);
+    used = next;
+  }
+  return kept;
+}
+
+/**
+ * Pack a full delta (rendered at the full budget) and whole stale-hint lines
+ * into one bounded tail block. Never drops a delta silently or acknowledges a
+ * hint line that did not fit. Hints that do not fit stay pending for a later
+ * request; `renderDeltaAtBudget` re-renders the delta with the remaining room.
+ */
+export function planReminder(
+  fullDelta: string,
+  renderDeltaAtBudget: (maxChars: number) => string,
+  hints: readonly StaleHintLine[],
+  maxChars: number,
+): ReminderPlan {
+  const budget = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (budget === 0) return { text: "", deltaDelivered: false, deliveredHints: [] };
+
+  if (fullDelta === "") {
+    if (hints.length === 0) return { text: "", deltaDelivered: false, deliveredHints: [] };
+    const inner = budget - REMINDER_WRAP_OVERHEAD;
+    if (inner > 0) {
+      const kept = packHintLines(hints, inner);
+      if (kept.length > 0) {
+        return {
+          text: `${SYSTEM_REMINDER_OPEN}\n${kept.map((line) => line.text).join("\n")}\n${SYSTEM_REMINDER_CLOSE}`,
+          deltaDelivered: false,
+          deliveredHints: kept,
+        };
+      }
+    }
+    // A very small budget can still carry whole lines without the wrapper.
+    const kept = packHintLines(hints, budget);
+    return {
+      text: kept.map((line) => line.text).join("\n"),
+      deltaDelivered: false,
+      deliveredHints: kept,
+    };
+  }
+
+  if (hints.length === 0) {
+    return fullDelta.length <= budget
+      ? { text: fullDelta, deltaDelivered: true, deliveredHints: [] }
+      : { text: "", deltaDelivered: false, deliveredHints: [] };
+  }
+
+  const attach = (delta: string, lines: readonly StaleHintLine[]): string => {
+    if (lines.length === 0) return delta;
+    const hintText = lines.map((line) => line.text).join("\n");
+    return delta.replace(SYSTEM_REMINDER_CLOSE, `${hintText}\n${SYSTEM_REMINDER_CLOSE}`);
+  };
+
+  // Prefer every hint line plus the full delta.
+  const allText = attach(fullDelta, hints);
+  if (fullDelta.length <= budget && allText.length <= budget) {
+    return { text: allText, deltaDelivered: true, deliveredHints: [...hints] };
+  }
+
+  // Keep as many whole hint lines as fit, re-rendering the delta in the room left.
+  for (let count = hints.length - 1; count >= 0; count--) {
+    const kept = hints.slice(0, count);
+    const hintBytes = kept.length === 0 ? 0 : kept.reduce((total, line) => total + line.text.length, 0) + (kept.length - 1);
+    const deltaBudget = budget - (kept.length === 0 ? 0 : hintBytes + 1);
+    if (deltaBudget <= 0) continue;
+    const rendered = renderDeltaAtBudget(deltaBudget);
+    if (rendered === "") continue;
+    const text = attach(rendered, kept);
+    if (text.length <= budget) {
+      return { text, deltaDelivered: true, deliveredHints: kept };
+    }
+  }
+  // Even the bare delta did not fit at this budget.
+  return { text: "", deltaDelivered: false, deliveredHints: [] };
 }
 
 export interface LedgerOptions {
@@ -261,6 +558,8 @@ export interface LedgerOptions {
 
 interface Frozen {
   state: SnapshotState;
+  /** Revisions of the frozen head; `advance` does not move this. */
+  snapshotAt?: SnapshotRevisions;
   /** Text of the snapshot rendered from `state`, so the host can compare bytes. */
   text?: string;
   /** Global catalogue at freeze time; any change is reported as one line. */
@@ -294,6 +593,23 @@ export class SnapshotLedger {
     return this.#frozen.get(session)?.text ?? null;
   }
 
+  /** Store revisions captured when this session's snapshot was frozen. */
+  snapshotAt(session: string): SnapshotRevisions | null {
+    return copyRevisions(this.#frozen.get(session)?.snapshotAt) ?? null;
+  }
+
+  /**
+   * Adopt revisions for a frozen entry persisted before revisions were
+   * captured (or otherwise missing). Existing revisions are never replaced.
+   * Returns true when this call supplied the missing snapshot revisions.
+   */
+  adoptSnapshotRevisions(session: string, revisions: SnapshotRevisions): boolean {
+    const frozen = this.#frozen.get(session);
+    if (frozen === undefined || frozen.snapshotAt !== undefined) return false;
+    frozen.snapshotAt = copyRevisions(revisions);
+    return true;
+  }
+
   has(session: string): boolean {
     return this.#frozen.has(session);
   }
@@ -301,8 +617,10 @@ export class SnapshotLedger {
   /** Keep `state` as this session's baseline. Returns the state, so callers can render it. */
   freeze(session: string, state: SnapshotState, text?: string, globalText?: string): SnapshotState {
     this.#frozen.delete(session);
+    const snapshotAt = copyRevisions(state.revisions);
     this.#frozen.set(session, {
       state,
+      ...(snapshotAt === undefined ? {} : { snapshotAt }),
       ...(text === undefined ? {} : { text }),
       ...(globalText === undefined ? {} : { globalText }),
     });
@@ -345,12 +663,27 @@ export class SnapshotLedger {
   delta(session: string, current: SnapshotState, options: DeltaRenderOptions = {}): string {
     const frozen = this.#frozen.get(session);
     if (frozen === undefined) return "";
-    const block = formatDelta(diffStates(frozen.state, current), { maxChars: this.#maxChars });
+    const requested = options.maxChars === undefined ? this.#maxChars : options.maxChars;
+    const maxChars = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+    const delta = diffStates(frozen.state, current);
+    const block = formatDelta(delta, { maxChars });
     const globalMoved = options.globalText !== undefined && frozen.globalText !== undefined &&
       options.globalText !== frozen.globalText;
     if (!globalMoved) return block;
-    if (block === "") return `${SYSTEM_REMINDER_OPEN}\n${GLOBAL_CHANGED_LINE}\n${SYSTEM_REMINDER_CLOSE}`;
-    return block.replace(SYSTEM_REMINDER_CLOSE, `${GLOBAL_CHANGED_LINE}\n${SYSTEM_REMINDER_CLOSE}`);
+    const globalBlock = `${SYSTEM_REMINDER_OPEN}\n${GLOBAL_CHANGED_LINE}\n${SYSTEM_REMINDER_CLOSE}`;
+    const addGlobal = (base: string) =>
+      base.replace(SYSTEM_REMINDER_CLOSE, `${GLOBAL_CHANGED_LINE}\n${SYSTEM_REMINDER_CLOSE}`);
+    if (block === "") return globalBlock.length <= maxChars ? globalBlock : "";
+    const combined = addGlobal(block);
+    if (combined.length <= maxChars) return combined;
+    // Re-render the delta with room reserved for the global line; never return
+    // a block larger than the requested budget.
+    const reducedBudget = maxChars - (GLOBAL_CHANGED_LINE.length + 1);
+    if (reducedBudget <= 0) return "";
+    const reduced = formatDelta(delta, { maxChars: reducedBudget });
+    if (reduced === "") return "";
+    const fitted = addGlobal(reduced);
+    return fitted.length <= maxChars ? fitted : "";
   }
 
   get size(): number {

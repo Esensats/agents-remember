@@ -480,3 +480,96 @@ describe("DSH project root policy", () => {
     assert.match(shadowed, /memory_migrate only converts legacy \.pi\/memory/);
   });
 });
+
+describe("DSH store revisions", () => {
+  const readRevision = async (dir: string): Promise<number> => {
+    const core = await import("@seangle/remember-core");
+    return core.readStoreRevision({ dir });
+  };
+
+  test("status shows revision per bank; reads and no-ops create no sidecar; mutations bump once", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const initial = (await h.call("memory_status", {})).text;
+    assert.match(initial, /local: .*revision 0/);
+    assert.match(initial, /global: .*revision 0/);
+    assert.equal(existsSync(join(memoryDir(cwd), ".revision")), false);
+    assert.equal(existsSync(join(cwd, "global-memory", ".revision")), false);
+    await h.call("memory_read", {});
+    await h.call("memory_write", { content: "  " });
+    await h.call("memory_forget", { text: "no such entry" });
+    assert.equal(existsSync(join(memoryDir(cwd), ".revision")), false);
+
+    await h.call("memory_init", {});
+    assert.equal(await readRevision(memoryDir(cwd)), 0);
+    const write = await h.call("memory_write", { content: "DSH revision fact." });
+    const id = /Memo ID: ([a-f0-9]{8})/.exec(write.text)![1];
+    assert.equal(await readRevision(memoryDir(cwd)), 1);
+    assert.equal(await readFile(join(memoryDir(cwd), ".revision"), "utf8"), "1\n");
+    await h.call("memory_write", { content: "DSH revision fact." });
+    assert.equal(await readRevision(memoryDir(cwd)), 1);
+    await h.call("memory_update", { id, content: "DSH revision fact edited." });
+    assert.equal(await readRevision(memoryDir(cwd)), 2);
+    await h.call("memory_store", { title: "DSH revision note", content: "Body.", slug: "dsh-revision-note" });
+    assert.equal(await readRevision(memoryDir(cwd)), 3);
+    const forgot = await h.call("memory_forget", { text: "DSH revision note" });
+    const recovery = /Recovery id: ([a-f0-9]{8})/i.exec(forgot.text)![1];
+    assert.equal(await readRevision(memoryDir(cwd)), 4);
+    await h.call("memory_restore", { recoveryId: recovery });
+    assert.equal(await readRevision(memoryDir(cwd)), 5);
+    await h.call("memory_write", { scope: "global", content: "DSH global revision fact." });
+    assert.equal(await readRevision(join(cwd, "global-memory")), 1);
+    const status = (await h.call("memory_status", {})).text;
+    assert.match(status, /local: .*revision 5/);
+    assert.match(status, /global: .*revision 1/);
+    assert.equal(existsSync(join(memoryDir(cwd), ".lock")), false);
+  });
+
+  test("concurrent adapter mutations serialize through the core store lock", async () => {
+    const cwd = await workspace();
+    const h = host(cwd);
+    const writes = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+      h.call("memory_write", { content: `Concurrent DSH fact ${index}.` })));
+    for (const result of writes) assert.match(result.text, /Saved to local memory/);
+    assert.equal(await readRevision(memoryDir(cwd)), 5);
+    assert.equal(existsSync(join(memoryDir(cwd), ".lock")), false);
+  });
+
+  test("nested bank status lines show each bank's revision", async () => {
+    const cwd = await workspace();
+    const nestedDir = join(cwd, "repos", "petri", ".agents", "memory");
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(nestedDir, "MEMORY.md"), "Nested DSH fact.\n");
+    const h = host(cwd, { nested: true });
+    const status = (await h.call("memory_status", {})).text;
+    assert.match(status, /repos\/petri — 1 fact, 0 notes, \d+ bytes .*revision 0/);
+    assert.equal(existsSync(join(nestedDir, ".revision")), false);
+    const wrote = await h.call("memory_write", { root: "repos/petri", content: "Nested DSH revision fact." });
+    assert.match(wrote.text, /Saved to local memory/);
+    assert.equal(await readRevision(nestedDir), 1);
+    assert.equal(await readRevision(memoryDir(cwd)), 0);
+    assert.match((await h.call("memory_status", {})).text, /repos\/petri — 2 facts, 0 notes, \d+ bytes .*revision 1/);
+  });
+});
+
+
+describe("DSH malformed revisions", () => {
+  test("malformed local or nested revision errors distinctly and is never reset", async () => {
+    const cwd = await workspace();
+    const h = host(cwd, { nested: true });
+    await h.call("memory_write", { content: "Healthy DSH fact." });
+    await mkdir(join(cwd, "repos", "petri", ".agents", "memory"), { recursive: true });
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "remember.json"), '{"version":1}\n');
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"), "Nested DSH fact.\n");
+
+    await writeFile(join(memoryDir(cwd), ".revision"), "broken\n");
+    await assert.rejects(() => h.call("memory_status", {}), /Malformed .*revision|Malformed \.revision/i);
+    await assert.rejects(() => h.call("memory_read", {}), /Malformed .*revision|Malformed \.revision/i);
+    assert.equal(await readFile(join(memoryDir(cwd), ".revision"), "utf8"), "broken\n");
+    await writeFile(join(memoryDir(cwd), ".revision"), "1\n");
+
+    await writeFile(join(cwd, "repos", "petri", ".agents", "memory", ".revision"), "bad\n");
+    await assert.rejects(() => h.call("memory_status", {}), /nested:.*Malformed|Malformed.*\.revision/is);
+  });
+});

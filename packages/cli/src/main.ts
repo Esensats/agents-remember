@@ -18,7 +18,7 @@ Usage
   remember [options]              same as: remember summary
 
 Commands
-  summary              store locations, counts, versions and injected snapshot sizes
+  summary              store locations, counts, versions, revisions and injected snapshot sizes
   ls                   list facts and notes in the selected scopes
   show <id|path>       read one memo by eight-character ID or note path
   search <query>       lexical search across facts and note bodies

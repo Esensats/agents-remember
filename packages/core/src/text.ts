@@ -199,8 +199,8 @@ export const TOOL_COPY = {
   },
   memory_status: {
     description:
-      "Show memory locations, counts, sizes, nested banks, and the size of the injected snapshot. Creates nothing.",
-    promptSnippet: "Show memory paths, counts, and snapshot size",
+      "Show memory locations, counts, sizes, per-bank revisions, nested banks, and the size of the injected snapshot. Creates nothing.",
+    promptSnippet: "Show memory paths, counts, revisions, and snapshot size",
   },
   memory_init: {
     description:
