@@ -7,7 +7,8 @@ import { factTooLong, normalizeFact, rawFactTooLong, tokenize } from "./text.ts"
 import {
   readStoreRevision, storeHasPendingMutation, withStoreMutation,
   StoreRevisionError, type StoreLockHandle,
-} from "./coordination.ts";export type { NoteMetadata } from "./notes.ts";
+} from "./coordination.ts";
+export type { NoteMetadata } from "./notes.ts";
 export * from "./coordination.ts";
 
 /** Record intent, publish one state change, bump the revision, and clear intent. */
@@ -642,7 +643,8 @@ export async function readStoreSnapshot(
 
 export interface AppendOptions {
   /** Existing facts in this same store that the new fact supersedes. */
-  supersedes?: readonly string[];}
+  supersedes?: readonly string[];
+}
 
 export interface AppendResult {
   duplicate: boolean;
@@ -701,7 +703,8 @@ export async function appendEntry(
       else await writeFile(store.memoryFile, nextText, { encoding: "utf8", flag: "wx" });
     });
     return { duplicate: false, line, id, similar, supersedes: supersedes ?? [] };
-  });}
+  });
+}
 
 export interface ForgetResult {
   removed: MemoryEntry[];
@@ -728,7 +731,8 @@ export async function forgetEntries(
         removed.push(e);
       } else {
         kept.push(e);
-      }    }
+      }
+    }
     const indexed = new Set(removed.map(noteReference));
     removed.push(...notes.filter((note) => !indexed.has(note.rel)).map((note) => note.entry));
     if (removed.length === 0) return { removed, recoveryId: null };
@@ -903,7 +907,8 @@ export async function restoreEntry(
             ...(metaRestoreChanged ? { meta: record.meta as string | undefined } : {}),
             line: before.replace(/\s+$/, ""),
           }],
-        };      };
+        };
+      };
       return memo.notePath ? queue(memo.notePath, restore) : restore();
     }
     if ((record.kind !== undefined && record.kind !== "forget") ||
@@ -1541,4 +1546,5 @@ export async function pinEntry(
       await replaceFile(store.memoryFile, nextText);
     });
     return { status: "updated" as const, entry: nextEntry, pinned: isPinned(nextEntry) };
-  });}
+  });
+}
