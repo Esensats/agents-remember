@@ -406,7 +406,7 @@ describe("adapter registration", () => {
   });
 
   test("config defaults and environment overrides", async () => {
-    const { loadConfig } = await import(new URL(`context.${packageRoot ? "js" : "ts"}`, adapterBase).href);
+    const { loadConfig, snapshotBudgets } = await import(new URL(`context.${packageRoot ? "js" : "ts"}`, adapterBase).href);
     const defaults = loadConfig({});
     assert.equal(defaults.dirName, ".agents");
     assert.ok(defaults.globalDir.endsWith(join(".pi", "agent", "memory")));
@@ -414,6 +414,62 @@ describe("adapter registration", () => {
     assert.equal(defaults.projectRootPolicy, "repo-shared");
     assert.equal(defaults.injectCharsLocal, 3000);
     assert.equal(defaults.autoInject, true);
+    const defaultBudgets = snapshotBudgets(defaults);
+    assert.equal(defaultBudgets.global.facts.maxChars, 3000);
+    assert.equal(defaultBudgets.global.notes.maxChars, 3000);
+    assert.equal(defaultBudgets.local.facts.maxEntries, 8);
+    assert.equal(defaultBudgets.local.notes.maxEntries, 8);
+    assert.equal(defaultBudgets.nested.maxChars, 600);
+    assert.equal(defaultBudgets.nested.maxEntries, 6);
+
+    const specific = loadConfig({
+      REMEMBER_INJECT_FACTS_CHARS_LOCAL: "150",
+      REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "2",
+      REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "1",
+      REMEMBER_INJECT_ENTRIES_NESTED: "3",
+    });
+    assert.equal(specific.injectCharsFactsLocal, 150);
+    assert.equal(specific.injectFactsEntriesLocal, 2);
+    assert.equal(specific.injectNotesEntriesLocal, 1);
+    assert.equal(specific.injectEntriesNested, 3);
+    const mapped = snapshotBudgets(specific);
+    assert.equal(mapped.local.facts.maxChars, 150);
+    assert.equal(mapped.local.notes.maxChars, 3000, "unset section cap keeps the scope cap");
+    assert.equal(mapped.local.facts.maxEntries, 2);
+    assert.equal(mapped.local.notes.maxEntries, 1);
+    assert.equal(mapped.nested.maxChars, 600);
+    assert.equal(mapped.nested.maxEntries, 3);
+
+    const invalid = loadConfig({
+      REMEMBER_INJECT_CHARS_GLOBAL: "0",
+      REMEMBER_INJECT_CHARS_LOCAL: "-5",
+      REMEMBER_INJECT_CHARS_NESTED: "0.5",
+      REMEMBER_INJECT_FACTS_CHARS_LOCAL: "0",
+      REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "0.5",
+      REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL: "-2",
+      REMEMBER_INJECT_ENTRIES_NESTED: "0",
+    });
+    const invalidMapped = snapshotBudgets(invalid);
+    assert.equal(invalidMapped.global.facts.maxChars, 3000);
+    assert.equal(invalidMapped.local.facts.maxChars, 3000);
+    assert.equal(invalidMapped.local.notes.maxChars, 3000);
+    assert.equal(invalidMapped.local.facts.maxEntries, 8);
+    assert.equal(invalidMapped.global.notes.maxEntries, 8);
+    assert.equal(invalidMapped.nested.maxChars, 600);
+    assert.equal(invalidMapped.nested.maxEntries, 6);
+
+    const floored = snapshotBudgets({
+      ...defaults,
+      injectCharsLocal: 1.9,
+      injectCharsFactsLocal: -1,
+      injectFactsEntriesLocal: 2.9,
+      injectNotesEntriesLocal: 0.5,
+      injectCharsNested: 0.5,
+    });
+    assert.equal(floored.local.facts.maxChars, 1, "invalid override falls back to the floored scope cap");
+    assert.equal(floored.local.facts.maxEntries, 2);
+    assert.equal(floored.local.notes.maxEntries, 8, "a fraction below one falls back");
+    assert.equal(floored.nested.maxChars, 600);
 
     const overridden = loadConfig({
       REMEMBER_DIR_NAME: ".shared",
@@ -731,6 +787,100 @@ describe("prompt injection", () => {
     assert.equal((await f.prompt()).remember, base, "the section is unchanged");
     assert.match(await f.reminder(), /global memory changed/);
     assert.equal(await f.reminder(), "", "the read-it line is an event, not a standing state");
+  });
+
+  test("structured snapshot keeps whole entries, prioritizes pinned facts, and reports usage", async (t) => {
+    const noteHeader = (description: string, id: string, created: string, modified: string) => [
+      "---",
+      `description: "${description}"`,
+      `memory-id: "${id}"`,
+      `created-date: "${created}"`,
+      `last-modified-date: "${modified}"`,
+      "---",
+      "",
+      "",
+    ].join("\n");
+    const f = await fixture(t, {
+      env: {
+        REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "2",
+        REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "1",
+        REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL: "1",
+      },
+      before: async ({ cwd, globalDir }) => {
+        const localDir = join(cwd, ".agents", "memory");
+        await mkdir(join(localDir, "notes"), { recursive: true });
+        await writeFile(join(localDir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(localDir, "MEMORY.md"), [
+          "<!-- 2026-11-01T10:00Z [aaaa0001] -->",
+          "Oldest unpinned local.",
+          "<!-- 2026-11-02T10:00Z [aaaa0002] pin -->",
+          "Pinned local fact.",
+          "<!-- 2026-11-03T10:00Z [aaaa0003] -->",
+          "Newer unpinned local.",
+          "<!-- 2026-11-04T10:00Z [aaaa0004] -->",
+          "Newest unpinned local.",
+          "",
+        ].join("\n"));
+        await writeFile(
+          join(localDir, "notes", "2026-11-01-old.md"),
+          `${noteHeader("Old local note", "bbbb0001", "2026-11-01T10:00Z", "2026-11-01T10:00Z")}Old body.\n`,
+        );
+        await writeFile(
+          join(localDir, "notes", "2026-11-02-new.md"),
+          `${noteHeader("New local note", "bbbb0002", "2026-11-02T10:00Z", "2026-11-02T10:00Z")}New body.\n`,
+        );
+        await mkdir(join(globalDir, "notes"), { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(globalDir, "MEMORY.md"), [
+          "<!-- 2026-11-01T10:00Z [cccc0001] -->",
+          "Global first fact.",
+          "<!-- 2026-11-02T10:00Z [cccc0002] pin -->",
+          "Global pinned fact.",
+          "",
+        ].join("\n"));
+      },
+    });
+
+    const section = (await f.prompt()).remember ?? "";
+    assert.match(section, /## Global memory/);
+    assert.match(section, /## Project memory \(workspace\)/);
+    assert.match(section, /### Facts/);
+    assert.match(section, /### Note titles/);
+    const pinnedIndex = section.indexOf("Pinned local fact.");
+    const newestIndex = section.indexOf("Newest unpinned local.");
+    assert.ok(pinnedIndex >= 0 && newestIndex > pinnedIndex, "pinned fact comes before newer unpinned facts");
+    assert.doesNotMatch(section, /Newer unpinned local\./);
+    assert.doesNotMatch(section, /Oldest unpinned local\./);
+    assert.doesNotMatch(section, /aaaa0003/, "an omitted entry's metadata is not partially injected");
+    assert.match(section, /\[2 older facts not shown: memory_read\(\{query\}\)\]/);
+    assert.match(section, /- \[bbbb0002\] \[\[notes\/2026-11-02-new\.md\]\] New local note/);
+    assert.doesNotMatch(section, /bbbb0001/);
+    assert.match(section, /\[1 older note not shown: memory_read\(\{query\}\)\]/);
+    assert.match(section, /Global pinned fact\./);
+    assert.doesNotMatch(section, /Global first fact\./);
+    assert.match(section, /\[1 older fact not shown: memory_read\(\{query\}\)\]/);
+    assert.doesNotMatch(section, /New body\./, "note bodies stay on disk");
+
+    const status = success(await f.call("memory_status", {}));
+    assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
+    assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+    assert.match(status, /effective facts\/notes chars global 20000\/20000, local 20000\/20000, nested 600; entries global 1\/8, local 2\/1, nested 6/);
+  });
+
+  test("tiny positive budget shows a bounded overflow cue for existing memory", async (t) => {
+    const f = await fixture(t, {
+      env: {
+        REMEMBER_INJECT_CHARS_GLOBAL: "1",
+        REMEMBER_INJECT_CHARS_LOCAL: "1",
+        REMEMBER_INJECT_CHARS_NESTED: "1",
+      },
+    });
+    await f.call("memory_init", {});
+    await f.call("memory_write", { content: "Existing fact hidden by a tiny budget." });
+    const section = (await f.prompt()).remember ?? "";
+    assert.match(section, /Memory exists, but none of it fits the configured snapshot budget/);
+    assert.match(section, /memory_read or memory_status/);
+    assert.doesNotMatch(section, /This project has no memory yet/);
   });
 
   test("nested banks of child workspaces are listed, never merged", async (t) => {

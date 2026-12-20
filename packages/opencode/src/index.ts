@@ -4,6 +4,7 @@ import type { Context } from "@opencode/plugin";
 import {
   acknowledgeHintLines,
   EMPTY_SNAPSHOT_TEXT,
+  SNAPSHOT_OVERFLOW_TEXT,
   packStaleHintLines,
   planReminder,
   SnapshotLedger,
@@ -182,14 +183,14 @@ export default {
       inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     ): ReminderPlanResult => {
       if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
-      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText });
+      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text });
       const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
         acknowledged: acknowledged.get(sessionID) ?? null,
         maxLineChars: Math.min(240, config.deltaChars),
       });
       const plan = planReminder(
         fullDelta,
-        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.globalText, maxChars }),
+        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text, maxChars }),
         hints,
         config.deltaChars,
       );
@@ -238,7 +239,7 @@ export default {
             );
             const header = packed.text;
             const fresh = header === "" ? live : `${header}\n\n${live}`;
-            ledger.freeze(event.sessionID, inputs.state, fresh, inputs.globalText);
+            ledger.freeze(event.sessionID, inputs.state, fresh, inputs.global.text);
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               inputs.revisions, inputs.revisions, packed.delivered,
             ) ?? inputs.revisions);
@@ -254,7 +255,7 @@ export default {
             await ctx.session.synthetic({ sessionID: event.sessionID, text: plan.text });
             delivered.set(event.sessionID, plan.text);
             if (plan.deltaDelivered) {
-              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.globalText });
+              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.global.text });
             }
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               acknowledged.get(event.sessionID), ledger.snapshotAt(event.sessionID), plan.hints,
@@ -268,7 +269,11 @@ export default {
         // exactly where a first fact would be worth writing. An unreadable
         // store is not empty, so it never gets this line.
         const storeAbsent = !existsSync(stores.local.memoryFile);
-        const frozenOrCue = frozen ?? (live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : "");
+        const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
+          inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
+          (inputs.nested?.stores.length ?? 0) > 0;
+        const cue = hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
+        const frozenOrCue = frozen ?? (live === "" ? cue : "");
         const text = [notice, frozenOrCue].filter((part) => part.trim().length > 0).join("\n\n");
         if (!text) return;
         event.system.push({ type: "text", text });

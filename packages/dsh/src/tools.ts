@@ -5,7 +5,6 @@ import {
   advertisedNestedScan,
   appendEntry,
   assertCurrentStoreVersion,
-  buildSnapshot,
   describeCounts,
   discoverNestedStores,
   entryId,
@@ -23,6 +22,7 @@ import {
   readMemo,
   readStoreRevision,
   readStoreSnapshot,
+  renderSnapshot as renderCoreSnapshot,
   resolveNotePath,
   restoreEntry,
   ROOT_PARAMETER_TEXT,
@@ -49,10 +49,11 @@ import {
   workspaceAccessError,
   workspaceRootOf,
   writeNote,
+  type Catalogue,
   type MemoryEntry,
+  type RenderUsage,
   type NestedScan,
   type Scope,
-  type Snapshot,
   type SnapshotRevisions,
   type SnapshotState,
   type StorePaths,
@@ -62,6 +63,7 @@ import { detectMigrations, migrate, type MigrationReport } from "@seangle/rememb
 import {
   globalDirectory,
   projectRootPolicyOf,
+  snapshotBudgets,
   storesFor,
   type RememberConfig,
   type ResolvedStores,
@@ -290,8 +292,18 @@ export async function statusInfo(resolved: ResolvedStores, config: RememberConfi
   }
   const snapshot = await snapshotFor(stores, config, basename(root), root);
   lines.push(`injected snapshot (current session: ${resolved.target}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
+  const usage = snapshot.usage;
+  const section = (label: string, use: RenderUsage["nested"]) =>
+    `${label} ${use.shown}/${use.total}${use.omitted > 0 ? ` (omitted ${use.omitted}${use.omittedPinned > 0 ? `, ${use.omittedPinned} pinned` : ""})` : ""}`;
+  const omitted = usage.total - usage.shown;
+  lines.push(`snapshot usage: ${section("global facts", usage.global.facts)}, ${section("global notes", usage.global.notes)}, ` +
+    `${section("local facts", usage.local.facts)}, ${section("local notes", usage.local.notes)}, ${section("nested", usage.nested)}; ` +
+    `${usage.shown}/${usage.total} entries shown, ${omitted} omitted${usage.truncated ? ", truncated" : ""}`);
   lines.push(`the session keeps its first snapshot and receives later changes as <system_reminder> messages, ${config.deltaChars} chars each at most`);
-  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${projectRootPolicyOf(config)}, autoInject=${config.autoInject ? "on" : "off"}, autoInit=${config.autoInit ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
+  const budgets = snapshotBudgets(config);
+  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${projectRootPolicyOf(config)}, autoInject=${config.autoInject ? "on" : "off"}, autoInit=${config.autoInit ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}; ` +
+    `effective facts/notes chars global ${budgets.global.facts.maxChars}/${budgets.global.notes.maxChars}, local ${budgets.local.facts.maxChars}/${budgets.local.notes.maxChars}, nested ${budgets.nested.maxChars}; ` +
+    `entries global ${budgets.global.facts.maxEntries}/${budgets.global.notes.maxEntries}, local ${budgets.local.facts.maxEntries}/${budgets.local.notes.maxEntries}, nested ${budgets.nested.maxEntries}`);
   const scan = config.nested ? await nestedFor(root, config) : undefined;
   if (config.nested) {
     const nested = await readNestedConsistent(scan);
@@ -323,10 +335,21 @@ export async function nestedFor(root: string, config: RememberConfig): Promise<N
   });
 }
 
+/** A rendered snapshot with the renderer's per-section usage. */
+export interface Snapshot {
+  text: string;
+  globalChars: number;
+  localChars: number;
+  nestedChars: number;
+  usage: RenderUsage;
+}
+
+const EMPTY_CATALOGUE: Catalogue = { text: "", facts: [], notes: [] };
+
 /** What a snapshot is rendered from, and the state a later change is derived from. */
 export interface SnapshotInputs {
-  globalText: string;
-  localText: string;
+  global: Catalogue;
+  local: Catalogue;
   state: SnapshotState;
   /** Revisions from the same consistent read as state, local and global. */
   revisions: SnapshotRevisions;
@@ -376,17 +399,18 @@ export async function readSnapshotInputs(
     nestedFor(root, config),
   ]);
   const nested = await readNestedConsistent(rawNested);
-  const local = localSnapshot ?? { revision: 0, text: "", facts: [], notes: [] };
+  const globalCatalogue: Catalogue = globalSnapshot ?? EMPTY_CATALOGUE;
+  const localCatalogue: Catalogue = localSnapshot ?? EMPTY_CATALOGUE;
   const revisions: SnapshotRevisions = {
     local: localSnapshot?.revision ?? await readStoreRevision({ dir: stores.local.dir }),
     global: globalSnapshot?.revision ?? await readStoreRevision({ dir: stores.global.dir }),
     nested: nested.revisions,
   };
   return {
-    globalText: globalSnapshot?.text ?? "",
-    localText: local.text,
+    global: globalCatalogue,
+    local: localCatalogue,
     revisions,
-    state: stateFromCatalogue(local, advertisedNestedScan(nested.scan), revisions),
+    state: stateFromCatalogue(localCatalogue, advertisedNestedScan(nested.scan), revisions),
     nested: nested.scan,
   };
 }
@@ -449,11 +473,20 @@ export function renderSnapshot(
   config: RememberConfig,
   projectName: string,
 ): Snapshot {
-  return buildSnapshot(inputs.globalText, inputs.localText, projectName, {
-    maxGlobalChars: config.injectCharsGlobal,
-    maxLocalChars: config.injectCharsLocal,
-    maxNestedChars: config.injectCharsNested,
-  }, advertisedNestedScan(inputs.nested));
+  const rendered = renderCoreSnapshot(
+    { global: inputs.global, local: inputs.local, nested: advertisedNestedScan(inputs.nested) },
+    {
+      budgets: snapshotBudgets(config),
+      projectName,
+    },
+  );
+  return {
+    text: rendered.text,
+    globalChars: rendered.usage.global.facts.chars + rendered.usage.global.notes.chars,
+    localChars: rendered.usage.local.facts.chars + rendered.usage.local.notes.chars,
+    nestedChars: rendered.usage.nested.chars,
+    usage: rendered.usage,
+  };
 }
 
 /** Map the model-facing tools onto the host-agnostic engine. */

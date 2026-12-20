@@ -80,8 +80,21 @@ same consistent read. Missing `.revision` reads 0 and reads/status never create
 the sidecar; malformed or symlinked sidecars report an error and never inject a
 false empty snapshot. Facts and a derived note catalogue ride in context; note
 bodies stay on disk until read or searched.
-Each scope has a default 3,000-character budget, with middle truncation for large
-stores. Child workspaces with a bank of their own are discovered below the
+Snapshots use core's structured whole-entry renderer: facts, note titles and
+nested banks have independent character and entry-count budgets per scope, whole
+entries with metadata comments are never cut, pinned facts come first and then
+newest-first, note titles sort by modified date, and each truncated section
+adds one accurate omission line (including pinned overflow). Known `#note`
+references are deduplicated from facts because note titles list every note.
+`injectCharsGlobal` and `injectCharsLocal` each cap that scope's facts and notes
+sections by default (3,000 characters each; facts and notes default to 8 entries
+each). Optional per-section options set independent caps and entry counts (see
+Configuration). Newly rendered snapshots have different bytes than the older
+20/80 middle-truncated block; an existing frozen session snapshot keeps its
+bytes. `memory_status` reports per-section snapshot usage and effective
+per-section budgets/overrides. When memory exists but no entry fits the
+configured budget, the snapshot is a bounded cue naming `memory_read` and
+`memory_status` instead of an empty block or no-memory cue. Child workspaces with a bank of their own are discovered below the
 resolved project root and listed under `## Nested workspace memory` with their
 relative label and advertised absolute canonical root (counts only, never their
 facts); read one with `memory_read({root: "<advertised absolute path>"})`.
@@ -173,14 +186,22 @@ Plugin options in `opencode.json(c)`:
 | `nested` | `true` — list child workspaces that keep a bank |
 | `nestedDepth` | `2` — directory levels below the session workspace |
 | `injectCharsNested` | `600` — budget of the nested section |
+| `injectEntriesNested` | `6` — nested banks shown at most |
 | `deltaChars` | `900` — budget of one `<system_reminder>` |
 | `globalDir` | `$XDG_DATA_HOME/opencode/memory` |
-| `injectCharsGlobal` | `3000` |
-| `injectCharsLocal` | `3000` |
+| `injectCharsGlobal` | `3000` — cap for global facts and notes sections |
+| `injectCharsLocal` | `3000` — cap for local facts and notes sections |
+| `injectCharsFactsGlobal` / `injectCharsFactsLocal` | unset — uses the scope cap |
+| `injectCharsNotesGlobal` / `injectCharsNotesLocal` | unset — uses the scope cap |
+| `injectFactsEntriesGlobal` / `injectFactsEntriesLocal` | `8` |
+| `injectNotesEntriesGlobal` / `injectNotesEntriesLocal` | `8` |
 | `autoInject` | `true` |
 | `autoInit` | `true` — the first write creates the project store |
 
-Budgets must be positive numbers; invalid values fall back to the default. Set
+Budgets must be positive integers; fractions are floored, and invalid,
+nonpositive or sub-one values fall back to the scope or core default. Each
+section keeps whole entries; a character budget also counts its own omission
+line. Set
 `autoInject: false` to disable injection, not the tools. Set `autoInit: false`
 to require `memory_init` before the first write. Configuration is read
 when the plugin loads; OpenCode reloads plugins after a config save.

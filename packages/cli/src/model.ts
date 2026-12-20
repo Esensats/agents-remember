@@ -3,10 +3,10 @@ import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
-  advertisedNestedScan, assertCurrentStoreVersion, buildSnapshot, CURRENT_VERSION, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
-  parseNote, parseProjectRootPolicy, readCatalogue, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreSnapshot, readStoreVersion, resolveNotePath, storeHasPendingMutation,
+  advertisedNestedScan, assertCurrentStoreVersion, CURRENT_VERSION, DEFAULT_SNAPSHOT_BUDGETS, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
+  parseNote, parseProjectRootPolicy, readCatalogueWithEntries, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreSnapshot, readStoreVersion, renderSnapshot as renderCoreSnapshot, resolveNotePath, SNAPSHOT_OVERFLOW_TEXT, storeHasPendingMutation,
   resolveProjectStores, searchStores, shadowWarnings, statMemory, storeHasContent, supersededBy, supersedesIds,
-  type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type Scope, type SearchHit, type ShadowedBank, type StorePaths,
+  type Catalogue, type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type RenderUsage, type Scope, type SearchHit, type ShadowedBank, type SnapshotBudgets, type StorePaths,
 } from "@seangle/remember-core";
 import type { ScopeFilter } from "./args.ts";
 
@@ -35,6 +35,19 @@ function intFromEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): num
   if (!raw) return fallback;
   const value = Number.parseInt(raw, 10);
   return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function optionalIntFromEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const raw = env[name]?.trim();
+  if (!raw) return undefined;
+  const value = Number.parseInt(raw, 10);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function positive(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  return Number.isFinite(floored) && floored > 0 ? floored : fallback;
 }
 
 /** Build path layout exactly like the adapters, without creating anything. */
@@ -109,6 +122,8 @@ export interface Context {
   /** Store record accepted by core: global falls back to an absent path. */
   stores: Record<Scope, StorePaths>;
   budgets: { global: number; local: number; nested: number };
+  /** Core per-section budgets mapped from the scope character settings. */
+  snapshotBudgets: SnapshotBudgets;
   /** Nested-bank discovery, as the adapters run it. */
   nested: { on: boolean; depth: number };
 }
@@ -147,6 +162,36 @@ export async function createContext(
     local: intFromEnv(env, "REMEMBER_INJECT_CHARS_LOCAL", 3000),
     nested: intFromEnv(env, "REMEMBER_INJECT_CHARS_NESTED", 600),
   };
+  const defaults = DEFAULT_SNAPSHOT_BUDGETS;
+  const globalCap = positive(budgets.global, 3000);
+  const localCap = positive(budgets.local, 3000);
+  const nestedCap = positive(budgets.nested, 600);
+  const snapshotBudgets: SnapshotBudgets = {
+    global: {
+      facts: {
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_GLOBAL"), globalCap),
+        maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL"), defaults.global.facts.maxEntries),
+      },
+      notes: {
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_GLOBAL"), globalCap),
+        maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL"), defaults.global.notes.maxEntries),
+      },
+    },
+    local: {
+      facts: {
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_LOCAL"), localCap),
+        maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_ENTRIES_LOCAL"), defaults.local.facts.maxEntries),
+      },
+      notes: {
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_LOCAL"), localCap),
+        maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_ENTRIES_LOCAL"), defaults.local.notes.maxEntries),
+      },
+    },
+    nested: {
+      maxChars: nestedCap,
+      maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_ENTRIES_NESTED"), defaults.nested.maxEntries),
+    },
+  };
   const nested = {
     on: env.REMEMBER_NESTED === undefined || !["0", "false", "no", "off"].includes(env.REMEMBER_NESTED.trim().toLowerCase()),
     depth: Math.min(8, intFromEnv(env, "REMEMBER_NESTED_DEPTH", 2)),
@@ -165,7 +210,7 @@ export async function createContext(
     return {
       root, target, dirName: options.dirName, projectRootPolicy: policy, shadowed, local,
       global: paths, globalLabel: "global", ambiguousGlobal: false, explicitGlobal: true,
-      candidates: [candidate], stores: { local, global: paths }, budgets, nested,
+      candidates: [candidate], stores: { local, global: paths }, budgets, snapshotBudgets, nested,
     };
   }
 
@@ -186,7 +231,7 @@ export async function createContext(
     ambiguousGlobal: present.length > 1, explicitGlobal: false,
     candidates,
     stores: { local, global: chosen?.paths ?? absentStore("global", root, options.dirName) },
-    budgets, nested,
+    budgets, snapshotBudgets, nested,
   };
 }
 
@@ -234,20 +279,26 @@ export interface SnapshotInfo {
   globalBudget: number;
   localBudget: number;
   nestedBudget: number;
+  /** Per-section renderer usage; drives status and JSON output. */
+  usage: RenderUsage;
+  /** Effective per-section budgets after config mapping. */
+  budgets: SnapshotBudgets;
   warnings: string[];
 }
 
-async function catalogueFor(store: StorePaths, label: string): Promise<{ text: string; warning: string | null }> {
+const EMPTY_CATALOGUE: Catalogue = { text: "", facts: [], notes: [] };
+
+async function catalogueFor(store: StorePaths, label: string): Promise<{ catalogue: Catalogue; warning: string | null }> {
   try {
     await assertCurrentStoreVersion(store);
     await readStoreRevision({ dir: store.dir });
   } catch (error) {
-    return { text: "", warning: `${label}: ${errorMessage(error)}` };
+    return { catalogue: EMPTY_CATALOGUE, warning: `${label}: ${errorMessage(error)}` };
   }
   try {
-    return { text: await readCatalogue(store), warning: null };
+    return { catalogue: await readCatalogueWithEntries(store), warning: null };
   } catch (error) {
-    return { text: "", warning: `${label}: ${errorMessage(error)}` };
+    return { catalogue: EMPTY_CATALOGUE, warning: `${label}: ${errorMessage(error)}` };
   }
 }
 
@@ -329,7 +380,7 @@ export async function snapshotFor(
   wrap: boolean,
 ): Promise<SnapshotInfo> {
   const [global, local, rawNested] = await Promise.all([
-    globalPaths ? catalogueFor(globalPaths, globalLabel) : Promise.resolve({ text: "", warning: null }),
+    globalPaths ? catalogueFor(globalPaths, globalLabel) : Promise.resolve({ catalogue: EMPTY_CATALOGUE, warning: null }),
     catalogueFor(ctx.local, "local"),
     nestedFor(ctx),
   ]);
@@ -341,22 +392,30 @@ export async function snapshotFor(
     nested = undefined;
     nestedWarning = `nested: ${errorMessage(error)}`;
   }
-  const snapshot = buildSnapshot(global.text, local.text, basename(ctx.root), {
-    maxGlobalChars: ctx.budgets.global,
-    maxLocalChars: ctx.budgets.local,
-    maxNestedChars: ctx.budgets.nested,
-    wrap,
-  }, advertisedNestedScan(nested));
+  const rendered = renderCoreSnapshot(
+    { global: global.catalogue, local: local.catalogue, nested: advertisedNestedScan(nested) },
+    {
+      budgets: ctx.snapshotBudgets,
+      projectName: basename(ctx.root),
+      wrap,
+    },
+  );
+  const hasContent = local.catalogue.facts.length > 0 || local.catalogue.notes.length > 0 ||
+    global.catalogue.facts.length > 0 || global.catalogue.notes.length > 0 ||
+    (nested?.stores.length ?? 0) > 0;
+  const text = rendered.text === "" && hasContent ? SNAPSHOT_OVERFLOW_TEXT : rendered.text;
   return {
     globalLabel,
-    text: snapshot.text,
-    chars: snapshot.text.length,
-    globalChars: snapshot.globalChars,
-    localChars: snapshot.localChars,
-    nestedChars: snapshot.nestedChars,
+    text,
+    chars: text.length,
+    globalChars: rendered.usage.global.facts.chars + rendered.usage.global.notes.chars,
+    localChars: rendered.usage.local.facts.chars + rendered.usage.local.notes.chars,
+    nestedChars: rendered.usage.nested.chars,
     globalBudget: ctx.budgets.global,
     localBudget: ctx.budgets.local,
     nestedBudget: ctx.budgets.nested,
+    usage: rendered.usage,
+    budgets: ctx.snapshotBudgets,
     warnings: [
       ...shadowWarnings(ctx.shadowed, ctx.local.dir),
       global.warning,

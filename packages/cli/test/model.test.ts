@@ -8,7 +8,7 @@ import {
   runSearch, scopesFor, snapshotFor, summarize,
 } from "../src/model.ts";
 import { FACT_ONE, NOTE_ID, NOTE_REL, makeFixture, writeStore } from "./fixtures.ts";
-import { createStyle, renderListing, renderShow, renderSummary, listingJson, showJson, summaryJson } from "../src/render.ts";
+import { createStyle, renderListing, renderShow, renderSummary, listingJson, showJson, snapshotJson, summaryJson } from "../src/render.ts";
 
 test("single discovered global store is selected", async () => {
   const fixture = await makeFixture();
@@ -194,6 +194,164 @@ test("snapshot respects scopes, budgets and the optional wrapper", async () => {
   const localOnly = await snapshotFor(ctx, null, "none", false);
   assert.equal(localOnly.globalChars, 0);
   assert.doesNotMatch(localOnly.text, /## Global memory/);
+});
+
+test("structured snapshot renders whole entries with pinned priority, section isolation and usage", async () => {
+  const fixture = await makeFixture();
+  await writeFile(join(fixture.local, "MEMORY.md"), [
+    "<!-- 2026-11-01T10:00Z [aaaa0001] -->",
+    "Oldest project fact.",
+    "<!-- 2026-11-02T10:00Z [aaaa0002] pin -->",
+    "Pinned project fact.",
+    "<!-- 2026-11-03T10:00Z [aaaa0003] -->",
+    "Newest project fact.",
+    "",
+  ].join("\n"));
+  const newNote = "notes/2026-10-27-new-note.md";
+  await writeFile(join(fixture.local, newNote), [
+    "---",
+    'description: "Newest project note"',
+    'memory-id: "dddd0002"',
+    'created-date: "2026-10-27T09:00Z"',
+    'last-modified-date: "2026-10-27T09:00Z"',
+    "---",
+    "",
+    "Body that stays on disk.",
+    "",
+  ].join("\n"));
+
+  const env = {
+    ...fixture.env,
+    REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "2",
+    REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "1",
+    REMEMBER_INJECT_FACTS_CHARS_LOCAL: "10000",
+  };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  assert.equal(ctx.snapshotBudgets.local.facts.maxChars, 10000);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxChars, 3000, "unset section keeps the scope cap");
+  assert.equal(ctx.snapshotBudgets.local.facts.maxEntries, 2);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxEntries, 1);
+
+  const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
+  assert.match(snapshot.text, /## Global memory/);
+  assert.match(snapshot.text, /## Project memory \(workspace\)/);
+  assert.match(snapshot.text, /### Facts/);
+  assert.match(snapshot.text, /### Note titles/);
+  assert.match(snapshot.text, /Global fact about the machine\./);
+  const pinnedIndex = snapshot.text.indexOf("Pinned project fact.");
+  const newestIndex = snapshot.text.indexOf("Newest project fact.");
+  assert.ok(pinnedIndex >= 0 && newestIndex > pinnedIndex, "pinned fact comes first");
+  assert.doesNotMatch(snapshot.text, /Oldest project fact\./);
+  assert.doesNotMatch(snapshot.text, /aaaa0001/, "omitted metadata stays whole and absent");
+  assert.match(snapshot.text, /\[1 older fact not shown: memory_read\(\{query\}\)\]/);
+  assert.match(snapshot.text, /- \[dddd0002\] \[\[notes\/2026-10-27-new-note\.md\]\] Newest project note/);
+  assert.doesNotMatch(snapshot.text, /Explorer design for the remember CLI/);
+  assert.match(snapshot.text, /\[1 older note not shown: memory_read\(\{query\}\)\]/);
+  assert.doesNotMatch(snapshot.text, /Body that stays on disk\./, "note bodies stay on disk");
+
+  assert.equal(snapshot.usage.global.facts.shown, 1);
+  assert.equal(snapshot.usage.global.facts.total, 1);
+  assert.equal(snapshot.usage.local.facts.shown, 2);
+  assert.equal(snapshot.usage.local.facts.total, 3);
+  assert.equal(snapshot.usage.local.facts.omitted, 1);
+  assert.equal(snapshot.usage.local.notes.shown, 1);
+  assert.equal(snapshot.usage.local.notes.total, 2);
+  assert.equal(snapshot.usage.local.notes.omitted, 1);
+  assert.equal(snapshot.usage.truncated, true);
+  assert.equal(snapshot.globalChars, snapshot.usage.global.facts.chars + snapshot.usage.global.notes.chars);
+  assert.equal(snapshot.localChars, snapshot.usage.local.facts.chars + snapshot.usage.local.notes.chars);
+
+  const json = snapshotJson(snapshot) as {
+    text: string; chars: number; globalChars: number; globalBudget: number; nestedBudget: number;
+    usage: typeof snapshot.usage; budgets: typeof snapshot.budgets;
+  };
+  assert.equal(json.text, snapshot.text);
+  assert.equal(json.chars, snapshot.text.length);
+  assert.equal(json.globalChars, snapshot.globalChars);
+  assert.equal(json.globalBudget, 3000);
+  assert.equal(json.nestedBudget, 600);
+  assert.deepEqual(json.usage, snapshot.usage);
+  assert.equal(json.budgets.local.facts.maxEntries, 2);
+});
+
+test("a tight section character budget drops whole entries without touching other sections", async () => {
+  const fixture = await makeFixture();
+  await writeFile(join(fixture.local, "MEMORY.md"), [
+    "<!-- 2026-11-01T10:00Z [eeee0001] -->",
+    "A long project fact whose entry cannot fit the tiny section budget.",
+    "",
+  ].join("\n"));
+  const env = { ...fixture.env, REMEMBER_INJECT_FACTS_CHARS_LOCAL: "80" };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
+  assert.match(snapshot.text, /\[1 older fact not shown: memory_read\(\{query\}\)\]/);
+  assert.doesNotMatch(snapshot.text, /A long project fact/);
+  assert.doesNotMatch(snapshot.text, /eeee0001/, "the fact comment is never cut in half");
+  assert.match(snapshot.text, /Explorer design for the remember CLI/, "the note section keeps its own budget");
+  assert.equal(snapshot.usage.local.facts.shown, 0);
+  assert.equal(snapshot.usage.local.facts.total, 1);
+  assert.equal(snapshot.usage.local.facts.omitted, 1);
+  assert.ok(snapshot.usage.local.facts.chars <= 80);
+  assert.equal(snapshot.usage.local.notes.shown, 1);
+  assert.equal(snapshot.usage.truncated, true);
+});
+
+test("snapshot budget config rejects invalid, zero and sub-one values consistently", async () => {
+  const fixture = await makeFixture();
+  const env = {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_GLOBAL: "0",
+    REMEMBER_INJECT_CHARS_LOCAL: "-5",
+    REMEMBER_INJECT_CHARS_NESTED: "0.5",
+    REMEMBER_INJECT_FACTS_CHARS_LOCAL: "0",
+    REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "0.5",
+    REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "0",
+    REMEMBER_INJECT_ENTRIES_NESTED: "0",
+  };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  assert.equal(ctx.snapshotBudgets.global.facts.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.global.notes.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.facts.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.facts.maxEntries, 8);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxEntries, 8);
+  assert.equal(ctx.snapshotBudgets.nested.maxChars, 600);
+  assert.equal(ctx.snapshotBudgets.nested.maxEntries, 6);
+
+  const floored = await createContext(fixture.root, { dirName: ".agents" }, {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_LOCAL: "1.9",
+    REMEMBER_INJECT_FACTS_CHARS_LOCAL: "1.9",
+    REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "1.9",
+    REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "0.5",
+  }, fixture.home);
+  assert.equal(floored.snapshotBudgets.local.facts.maxChars, 1);
+  assert.equal(floored.snapshotBudgets.local.notes.maxChars, 1);
+  assert.equal(floored.snapshotBudgets.local.facts.maxEntries, 1);
+  assert.equal(floored.snapshotBudgets.local.notes.maxEntries, 8);
+});
+
+test("tiny positive budgets show a bounded overflow cue for existing content", async () => {
+  const fixture = await makeFixture();
+  const env = {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_GLOBAL: "1",
+    REMEMBER_INJECT_CHARS_LOCAL: "1",
+    REMEMBER_INJECT_NOTES_CHARS_LOCAL: "1",
+    REMEMBER_INJECT_CHARS_NESTED: "1",
+  };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
+  assert.match(snapshot.text, /Memory exists, but none of it fits the configured snapshot budget/);
+  assert.match(snapshot.text, /memory_read or memory_status/);
+  assert.equal(snapshot.chars, snapshot.text.length);
+  assert.equal(snapshot.usage.shown, 0);
+  assert.ok(snapshot.usage.total > 0);
+  assert.equal(snapshot.usage.truncated, true);
+  const json = snapshotJson(snapshot) as { text: string; chars: number; usage: { truncated: boolean } };
+  assert.equal(json.text, snapshot.text);
+  assert.equal(json.chars, snapshot.text.length);
+  assert.equal(json.usage.truncated, true);
 });
 
 test("summary reports counts and per-candidate snapshots", async () => {

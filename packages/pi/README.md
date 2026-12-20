@@ -68,9 +68,29 @@ stores with `pi-remember.json` and refuses an initialized target, so it cannot
 merge an existing `.agents/memory` bank.
 
 Facts and a derived note catalogue enter the named `remember` system-prompt
-section. Note bodies remain on disk until read or searched. Each scope has a
-default 3,000-character budget, with middle truncation for large stores.
-Read/search before assuming the snapshot is complete.
+section, rendered by core's structured whole-entry renderer. Fact lines with
+their metadata comments and note catalogue lines are never cut in half. Facts
+and note titles have independent character and entry-count budgets for the
+global and project scopes, so a full section cannot remove another section's
+entries or the trust framing. Facts render pinned first and then newest-first;
+note titles render most recently modified first with deterministic tie-breaks.
+Excluded entries produce one omission line per section with accurate counts
+(including pinned overflow). Known `#note` references are deduplicated from
+facts because the note-titles section lists every note. Note bodies remain on
+disk until read or searched. `memory_status` reports per-section snapshot usage, totals and effective
+per-section budgets/overrides. When memory exists but no entry fits the
+configured budget, the section carries a bounded cue naming `memory_read` and
+`memory_status` instead of staying empty or showing the no-memory cue.
+
+Existing `REMEMBER_INJECT_CHARS_GLOBAL` / `_LOCAL` each cap both the facts and
+the notes section of that scope by default (3,000 characters each), and
+`REMEMBER_INJECT_CHARS_NESTED` caps the nested section (600, header included).
+Optional per-section overrides set independent caps and entry counts: facts and
+notes default to 8 entries each, and the nested section to 6 entries. Newly
+rendered snapshots have different bytes than the older 20/80 middle-truncated
+block (section subheadings, pinned-first order, note-title lines and omission
+lines); an existing frozen session snapshot is restored unchanged and keeps its
+bytes. Read/search before assuming the snapshot is complete.
 
 The section is written once per session and then held byte-identical: the system
 prompt is the first bytes of each request, so re-rendering it after a memory
@@ -275,17 +295,24 @@ with the new engine. Do not use the old extension against this store afterward.
 | `REMEMBER_DIR_NAME` | `.agents` (workspace configuration directory, not a store path) |
 | `REMEMBER_GLOBAL_DIR` | `~/.pi/agent/memory` |
 | `REMEMBER_PROJECT_ROOT_POLICY` | `repo-shared` (`worktree-isolated` or `directory`) |
-| `REMEMBER_INJECT_CHARS_GLOBAL` | `3000` |
-| `REMEMBER_INJECT_CHARS_LOCAL` | `3000` |
+| `REMEMBER_INJECT_CHARS_GLOBAL` | `3000` (cap for global facts and notes sections) |
+| `REMEMBER_INJECT_CHARS_LOCAL` | `3000` (cap for local facts and notes sections) |
+| `REMEMBER_INJECT_FACTS_CHARS_GLOBAL` / `_LOCAL` | unset (uses the scope cap) |
+| `REMEMBER_INJECT_NOTES_CHARS_GLOBAL` / `_LOCAL` | unset (uses the scope cap) |
+| `REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL` / `_LOCAL` | `8` |
+| `REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL` / `_LOCAL` | `8` |
 | `REMEMBER_AUTO_INJECT` | `1` |
 | `REMEMBER_AUTO_INIT` | `1` (the first write creates the local store; `0` requires `memory_init`) |
 | `REMEMBER_NESTED` | `1` (list child workspaces with a bank of their own) |
 | `REMEMBER_NESTED_DEPTH` | `2` (directory levels below the workspace) |
-| `REMEMBER_INJECT_CHARS_NESTED` | `600` |
+| `REMEMBER_INJECT_CHARS_NESTED` | `600` (nested heading and rows) |
+| `REMEMBER_INJECT_ENTRIES_NESTED` | `6` |
 | `REMEMBER_DELTA_CHARS` | `900` (one `<system_reminder>` block) |
 
-Budgets must be positive integers; invalid/nonpositive values fall back to the
-default. Set `REMEMBER_AUTO_INJECT=0` to disable injection, not the tools.
+Budgets must be positive integers; fractions are floored, and invalid,
+nonpositive or sub-one values fall back to the scope/default value. Each
+section keeps whole entries; a character budget also counts its own omission
+line. Set `REMEMBER_AUTO_INJECT=0` to disable injection, not the tools.
 `REMEMBER_NESTED=0` leaves child banks out of the section; the `root` parameter
 still reaches any workspace.
 Configuration loads when the extension loads; restart or `/reload` after changes.

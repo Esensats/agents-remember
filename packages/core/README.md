@@ -62,6 +62,26 @@ path to show from any session working directory, and `advertisedNestedScan()`
 builds the snapshot display copy with both relative label and absolute path.
 `buildSnapshot()` lists what it found after the two scopes.
 
+`renderSnapshot(input, options)` is the shared whole-entry snapshot renderer.
+It takes already-read `Catalogue` values (`{ text, facts, notes }`) for the
+global and project scopes plus a `NestedScan`, never touches the filesystem, and
+returns `{ text, usage, state }`. Facts, note titles and nested banks have
+independent `maxChars` and `maxEntries` budgets (`DEFAULT_SNAPSHOT_BUDGETS`
+follows the 1,200-char / 8-fact, 400-char / 8-note and 400-char / 6-nested
+defaults). Fact blocks, metadata comments and note catalogue lines stay whole:
+an entry that does not fit is omitted, and one omission line per section counts
+all omitted entries and omitted pinned facts. Pinned facts come first, then
+remaining facts newest-first; notes sort by modified date, then created date,
+then relative path; nested banks sort by depth then relative path. Fixed trust
+framing and section headings stay outside content budgets; the nested heading
+and explanation count inside the nested budget. Usage returns per-section
+`chars`, `shown`, `total`, `omitted`, `omittedPinned`, `truncated` and
+`totalChars`, plus totals. `fitWholeEntries()` exposes the same atomic fitting
+primitive, and `sectionUsage()` sums section usage records. `SNAPSHOT_OVERFLOW_TEXT`
+is the bounded cue hosts inject when memory exists but no entry fits the
+configured budget. `buildSnapshot()` and `middleTruncate()` remain in `inject.ts`
+for compatibility; adapters and the CLI use `renderSnapshot()`.
+
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later
 change: the system prompt stays byte-identical and the provider's prefix cache

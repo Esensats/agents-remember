@@ -11,7 +11,7 @@ const migratorsSource = new URL("../../migrators/src/index.ts", import.meta.url)
 const stub = (source: string) => `data:text/javascript,${encodeURIComponent(source)}`;
 const modules = new Map([
   ["@deepseek-ai/schemastery", stub(`
-    const schema = () => { const item = {}; item.default = () => item; return item; };
+    const schema = () => { const item = {}; item.default = () => item; item.min = () => item; item.step = () => item; return item; };
     const z = { string: schema, number: schema, boolean: schema, union: schema, const: schema, object: schema };
     export default z;
   `)],
@@ -41,7 +41,7 @@ async function workspace(): Promise<string> {
   return root;
 }
 
-function mounted(root: string) {
+function mounted(root: string, overrides: Record<string, unknown> = {}) {
   const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<{ text: string }> }>();
   let preStep: ((event: unknown, next: () => Promise<any>) => Promise<any>) | undefined;
   const config = {
@@ -56,6 +56,7 @@ function mounted(root: string) {
     injectCharsNested: 600,
     deltaChars: 900,
     autoInit: true,
+    ...overrides,
   };
   const ctx = {
     tools: { register(definition: { name: string; execute: any }) { tools.set(definition.name, definition); } },
@@ -141,6 +142,113 @@ test("DSH frozen snapshot emits one stale hint, advances, clears on read, and ke
   assert.equal((await h.step()).messages.length, 0, "a read clears the pending stale hint");
 });
 
+
+test("DSH structured snapshot keeps whole entries, prioritizes pinned facts, and reports usage", async () => {
+  const root = await workspace();
+  const globalDir = join(root, "global-memory");
+  const noteHeader = (description: string, id: string, modified: string) => [
+    "---",
+    `description: "${description}"`,
+    `memory-id: "${id}"`,
+    "created-date: 2026-11-01T10:00Z",
+    `last-modified-date: "${modified}"`,
+    "---",
+    "",
+    "",
+  ].join("\n");
+  const localDir = join(root, ".agents", "memory");
+  await fsPromises.mkdir(join(localDir, "notes"), { recursive: true });
+  await writeFile(join(localDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(localDir, "MEMORY.md"), [
+    "<!-- 2026-11-01T10:00Z [aaaa0001] -->",
+    "Oldest unpinned local.",
+    "<!-- 2026-11-02T10:00Z [aaaa0002] pin -->",
+    "Pinned local fact.",
+    "<!-- 2026-11-03T10:00Z [aaaa0003] -->",
+    "Newer unpinned local.",
+    "<!-- 2026-11-04T10:00Z [aaaa0004] -->",
+    "Newest unpinned local.",
+    "",
+  ].join("\n"));
+  await writeFile(
+    join(localDir, "notes", "2026-11-01-old.md"),
+    `${noteHeader("Old local note", "bbbb0001", "2026-11-01T10:00Z")}Old body.\n`,
+  );
+  await writeFile(
+    join(localDir, "notes", "2026-11-02-new.md"),
+    `${noteHeader("New local note", "bbbb0002", "2026-11-02T10:00Z")}New body.\n`,
+  );
+  await fsPromises.mkdir(join(globalDir, "notes"), { recursive: true });
+  await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(globalDir, "MEMORY.md"), [
+    "<!-- 2026-11-01T10:00Z [cccc0001] -->",
+    "Global first fact.",
+    "<!-- 2026-11-02T10:00Z [cccc0002] pin -->",
+    "Global pinned fact.",
+    "",
+  ].join("\n"));
+
+  const h = mounted(root, {
+    injectFactsEntriesLocal: 2,
+    injectNotesEntriesLocal: 1,
+    injectFactsEntriesGlobal: 1,
+  });
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 1);
+  const text = messageText(decision.messages[0]);
+  assert.match(text, /<remember>/);
+  assert.match(text, /## Global memory/);
+  assert.match(text, /## Project memory \(dsh-remember-injection-[^)]+\)/);
+  assert.match(text, /### Facts/);
+  assert.match(text, /### Note titles/);
+  const pinnedIndex = text.indexOf("Pinned local fact.");
+  const newestIndex = text.indexOf("Newest unpinned local.");
+  assert.ok(pinnedIndex >= 0 && newestIndex > pinnedIndex);
+  assert.doesNotMatch(text, /Newer unpinned local\./);
+  assert.doesNotMatch(text, /Oldest unpinned local\./);
+  assert.doesNotMatch(text, /aaaa0003/);
+  assert.match(text, /\[2 older facts not shown: memory_read\(\{query\}\)\]/);
+  assert.match(text, /- \[bbbb0002\] \[\[notes\/2026-11-02-new\.md\]\] New local note/);
+  assert.doesNotMatch(text, /bbbb0001/);
+  assert.match(text, /\[1 older note not shown: memory_read\(\{query\}\)\]/);
+  assert.match(text, /Global pinned fact\./);
+  assert.doesNotMatch(text, /Global first fact\./);
+  assert.doesNotMatch(text, /New body\./, "note bodies stay on disk");
+
+  const status = (await h.call("memory_status", {})).text;
+  assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
+  assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+});
+
+test("DSH invalid budgets fall back without throwing and status shows effective budgets", async () => {
+  const root = await workspace();
+  const h = mounted(root, {
+    injectCharsGlobal: 0,
+    injectCharsLocal: -5,
+    injectCharsNested: 0.5,
+    injectCharsFactsLocal: -2,
+    injectFactsEntriesLocal: 0.5,
+    injectNotesEntriesLocal: -1,
+    injectEntriesNested: 0,
+  });
+  await h.call("memory_write", { content: "Invalid budget fallback fact." });
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 1);
+  assert.match(messageText(decision.messages[0]), /Invalid budget fallback fact\./);
+  const status = (await h.call("memory_status", {})).text;
+  assert.match(status, /effective facts\/notes chars global 3000\/3000, local 3000\/3000, nested 600; entries global 8\/8, local 8\/8, nested 6/);
+});
+
+test("DSH tiny positive budget shows a bounded overflow cue for existing memory", async () => {
+  const root = await workspace();
+  const h = mounted(root, { injectCharsGlobal: 1, injectCharsLocal: 1, injectCharsNested: 1 });
+  await h.call("memory_write", { content: "Existing memory hidden by tiny budget." });
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 1);
+  const text = messageText(decision.messages[0]);
+  assert.match(text, /Memory exists, but none of it fits the configured snapshot budget/);
+  assert.match(text, /memory_read or memory_status/);
+});
 
 test("DSH retries an uncommitted change reminder and acknowledges only after the digest is committed", async () => {
   const root = await workspace();
