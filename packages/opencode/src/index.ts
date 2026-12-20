@@ -4,6 +4,7 @@ import type { Context } from "@opencode/plugin";
 import {
   acknowledgeHintLines,
   EMPTY_SNAPSHOT_TEXT,
+  SNAPSHOT_OVERFLOW_TEXT,
   packStaleHintLines,
   planReminder,
   SnapshotLedger,
@@ -268,7 +269,11 @@ export default {
         // exactly where a first fact would be worth writing. An unreadable
         // store is not empty, so it never gets this line.
         const storeAbsent = !existsSync(stores.local.memoryFile);
-        const frozenOrCue = frozen ?? (live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : "");
+        const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
+          inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
+          (inputs.nested?.stores.length ?? 0) > 0;
+        const cue = hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
+        const frozenOrCue = frozen ?? (live === "" ? cue : "");
         const text = [notice, frozenOrCue].filter((part) => part.trim().length > 0).join("\n\n");
         if (!text) return;
         event.system.push({ type: "text", text });

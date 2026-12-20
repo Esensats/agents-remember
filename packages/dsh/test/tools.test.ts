@@ -487,6 +487,49 @@ describe("DSH project root policy", () => {
     assert.equal(mapped.global.facts.maxChars, 3000);
     assert.equal(mapped.global.facts.maxEntries, 8);
     assert.equal(mapped.nested.maxEntries, 3);
+
+    const base = {
+      dirName: ".agents",
+      globalDir: "",
+      injectCharsGlobal: 3000,
+      injectCharsLocal: 3000,
+      injectCharsNested: 600,
+      deltaChars: 900,
+      autoInject: true,
+      nested: true,
+      nestedDepth: 2,
+      autoInit: true,
+    };
+    const invalid = snapshotBudgets({
+      ...base,
+      injectCharsGlobal: -5,
+      injectCharsLocal: 0,
+      injectCharsNested: 0.5,
+      injectCharsFactsLocal: -2,
+      injectFactsEntriesLocal: 0.5,
+      injectNotesEntriesLocal: 0,
+      injectEntriesNested: 0,
+    });
+    assert.equal(invalid.global.facts.maxChars, 3000);
+    assert.equal(invalid.local.facts.maxChars, 3000);
+    assert.equal(invalid.local.notes.maxChars, 3000);
+    assert.equal(invalid.local.facts.maxEntries, 8);
+    assert.equal(invalid.local.notes.maxEntries, 8);
+    assert.equal(invalid.nested.maxChars, 600);
+    assert.equal(invalid.nested.maxEntries, 6);
+    const floored = snapshotBudgets({
+      ...base,
+      injectCharsLocal: 1.9,
+      injectCharsFactsLocal: 1.9,
+      injectFactsEntriesLocal: 2.9,
+      injectNotesEntriesLocal: 0.5,
+      injectCharsNested: 0.5,
+    });
+    assert.equal(floored.local.facts.maxChars, 1);
+    assert.equal(floored.local.notes.maxChars, 1);
+    assert.equal(floored.local.facts.maxEntries, 2);
+    assert.equal(floored.local.notes.maxEntries, 8);
+    assert.equal(floored.nested.maxChars, 600);
   });
 
   test("invalid project root policy is rejected with a clear error", async () => {

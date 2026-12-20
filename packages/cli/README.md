@@ -112,9 +112,14 @@ default (3,000 characters each; 8 facts and 8 notes by default), and
 `REMEMBER_INJECT_NOTES_CHARS_GLOBAL` / `_LOCAL`,
 `REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL` / `_LOCAL`,
 `REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL` / `_LOCAL`,
-`REMEMBER_INJECT_ENTRIES_NESTED`. Newly rendered snapshots have different bytes
-than the older 20/80 middle-truncated block. The CLI remains read-only: it
-never writes the notice, snapshot or sidecar files.
+`REMEMBER_INJECT_ENTRIES_NESTED`. Budgets must be positive integers: fractions
+are floored, and invalid, nonpositive or sub-one values fall back to the scope
+or core default. Newly rendered snapshots have different bytes than the older
+20/80 middle-truncated block. When memory exists but no entry fits the
+configured budget, `snapshot` prints the bounded overflow cue naming
+`memory_read` and `memory_status` and exits `0`; an actually empty snapshot
+still exits `1`. The CLI remains read-only: it never writes the notice, snapshot
+or sidecar files.
 
 Environment: `REMEMBER_DIR_NAME`, `REMEMBER_GLOBAL_DIR`,
 `REMEMBER_PROJECT_ROOT_POLICY`, `REMEMBER_NESTED`, `REMEMBER_NESTED_DEPTH`,
@@ -157,8 +162,15 @@ remember search "proxy" --json | jq -r '.hits[] | "\(.score) \(.file)"'
 entry per discovered global store with `chars`, `globalChars`, `localChars`,
 `nestedChars`, the configured scope budgets, `budgets` (the mapped per-section
 core budgets) and `usage` (per-section `chars`, `shown`, `total`, `omitted`,
-`omittedPinned`, `truncated`, `totalChars`, plus totals). `snapshot --json`
-keeps its existing keys and adds `budgets` and `usage`. `ls --json` includes
+`omittedPinned`, `truncated`, `totalChars`, plus totals). `globalChars` and
+`localChars` are the sums of that scope's facts and notes section characters,
+so compare them with the matching per-section caps in `budgets` and the
+per-section `usage` records rather than the legacy `globalBudget`/`localBudget`
+scope caps. Human summary output shows per-section caps directly. Summary and
+snapshot usage mark `truncated` whenever entries were omitted or a nested scan
+was incomplete, even when the omitted count is zero, and the summary line shows
+that truncation. `snapshot --json` keeps its existing keys and adds `budgets`
+and `usage`. `ls --json` includes
 each store's `revision`; `show --json` includes the shown store's `revision`.
 
 ## Relationship to `/memory`

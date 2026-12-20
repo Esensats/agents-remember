@@ -296,6 +296,64 @@ test("a tight section character budget drops whole entries without touching othe
   assert.equal(snapshot.usage.truncated, true);
 });
 
+test("snapshot budget config rejects invalid, zero and sub-one values consistently", async () => {
+  const fixture = await makeFixture();
+  const env = {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_GLOBAL: "0",
+    REMEMBER_INJECT_CHARS_LOCAL: "-5",
+    REMEMBER_INJECT_CHARS_NESTED: "0.5",
+    REMEMBER_INJECT_FACTS_CHARS_LOCAL: "0",
+    REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "0.5",
+    REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "0",
+    REMEMBER_INJECT_ENTRIES_NESTED: "0",
+  };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  assert.equal(ctx.snapshotBudgets.global.facts.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.global.notes.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.facts.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxChars, 3000);
+  assert.equal(ctx.snapshotBudgets.local.facts.maxEntries, 8);
+  assert.equal(ctx.snapshotBudgets.local.notes.maxEntries, 8);
+  assert.equal(ctx.snapshotBudgets.nested.maxChars, 600);
+  assert.equal(ctx.snapshotBudgets.nested.maxEntries, 6);
+
+  const floored = await createContext(fixture.root, { dirName: ".agents" }, {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_LOCAL: "1.9",
+    REMEMBER_INJECT_FACTS_CHARS_LOCAL: "1.9",
+    REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "1.9",
+    REMEMBER_INJECT_NOTES_ENTRIES_LOCAL: "0.5",
+  }, fixture.home);
+  assert.equal(floored.snapshotBudgets.local.facts.maxChars, 1);
+  assert.equal(floored.snapshotBudgets.local.notes.maxChars, 1);
+  assert.equal(floored.snapshotBudgets.local.facts.maxEntries, 1);
+  assert.equal(floored.snapshotBudgets.local.notes.maxEntries, 8);
+});
+
+test("tiny positive budgets show a bounded overflow cue for existing content", async () => {
+  const fixture = await makeFixture();
+  const env = {
+    ...fixture.env,
+    REMEMBER_INJECT_CHARS_GLOBAL: "1",
+    REMEMBER_INJECT_CHARS_LOCAL: "1",
+    REMEMBER_INJECT_NOTES_CHARS_LOCAL: "1",
+    REMEMBER_INJECT_CHARS_NESTED: "1",
+  };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  const snapshot = await snapshotFor(ctx, ctx.global, "pi", false);
+  assert.match(snapshot.text, /Memory exists, but none of it fits the configured snapshot budget/);
+  assert.match(snapshot.text, /memory_read or memory_status/);
+  assert.equal(snapshot.chars, snapshot.text.length);
+  assert.equal(snapshot.usage.shown, 0);
+  assert.ok(snapshot.usage.total > 0);
+  assert.equal(snapshot.usage.truncated, true);
+  const json = snapshotJson(snapshot) as { text: string; chars: number; usage: { truncated: boolean } };
+  assert.equal(json.text, snapshot.text);
+  assert.equal(json.chars, snapshot.text.length);
+  assert.equal(json.usage.truncated, true);
+});
+
 test("summary reports counts and per-candidate snapshots", async () => {
   const fixture = await makeFixture();
   const ctx = await createContext(fixture.root, { dirName: ".agents" }, fixture.env, fixture.home);

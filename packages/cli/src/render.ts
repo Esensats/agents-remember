@@ -98,14 +98,21 @@ export function renderSummary(summary: StoreSummary, style: Style): string {
 }
 
 function snapshotLine(snapshot: SnapshotInfo, style: Style): string {
-  const sizes = `global ${withCommas(snapshot.globalChars)}/${withCommas(snapshot.globalBudget)}, ` +
-    `local ${withCommas(snapshot.localChars)}/${withCommas(snapshot.localBudget)}, ` +
-    `nested ${withCommas(snapshot.nestedChars)}/${withCommas(snapshot.nestedBudget)}`;
+  const usage = snapshot.usage;
+  const budgets = snapshot.budgets;
+  const sizes = `global facts ${withCommas(usage.global.facts.chars)}/${withCommas(budgets.global.facts.maxChars)}, ` +
+    `notes ${withCommas(usage.global.notes.chars)}/${withCommas(budgets.global.notes.maxChars)}; ` +
+    `local facts ${withCommas(usage.local.facts.chars)}/${withCommas(budgets.local.facts.maxChars)}, ` +
+    `notes ${withCommas(usage.local.notes.chars)}/${withCommas(budgets.local.notes.maxChars)}; ` +
+    `nested ${withCommas(usage.nested.chars)}/${withCommas(budgets.nested.maxChars)}`;
   const total = snapshot.chars === 0 ? style.dim("empty") : `${withCommas(snapshot.chars)} chars`;
-  const omitted = snapshot.usage.total - snapshot.usage.shown;
-  const usage = `${snapshot.usage.shown}/${snapshot.usage.total} entries` +
-    (omitted > 0 ? `, ${omitted} omitted` : "");
-  return `${style.heading("snapshot")} (${snapshot.globalLabel} + local)  ${total} — ${style.dim(`${sizes} · ${usage}`)}`;
+  const omitted = usage.total - usage.shown;
+  const flags: string[] = [];
+  if (omitted > 0) flags.push(`${omitted} omitted`);
+  if (usage.truncated) flags.push("truncated");
+  const usageLabel = `${usage.shown}/${usage.total} entries` +
+    (flags.length > 0 ? ` (${flags.join(", ")})` : "");
+  return `${style.heading("snapshot")} (${snapshot.globalLabel} + local)  ${total} — ${style.dim(`${sizes} · ${usageLabel}`)}`;
 }
 
 export function renderListing(listing: Listing, style: Style): string {

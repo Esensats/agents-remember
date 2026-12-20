@@ -119,35 +119,40 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RememberConfig
 }
 
 function positive(value: number | undefined, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  return Number.isFinite(floored) && floored > 0 ? floored : fallback;
 }
 
 /** Map adapter config onto core's independent per-section snapshot budgets. */
 export function snapshotBudgets(config: RememberConfig): SnapshotBudgets {
   const defaults = DEFAULT_SNAPSHOT_BUDGETS;
+  const globalCap = positive(config.injectCharsGlobal, 3000);
+  const localCap = positive(config.injectCharsLocal, 3000);
+  const nestedCap = positive(config.injectCharsNested, 600);
   return {
     global: {
       facts: {
-        maxChars: positive(config.injectCharsFactsGlobal, config.injectCharsGlobal),
+        maxChars: positive(config.injectCharsFactsGlobal, globalCap),
         maxEntries: positive(config.injectFactsEntriesGlobal, defaults.global.facts.maxEntries),
       },
       notes: {
-        maxChars: positive(config.injectCharsNotesGlobal, config.injectCharsGlobal),
+        maxChars: positive(config.injectCharsNotesGlobal, globalCap),
         maxEntries: positive(config.injectNotesEntriesGlobal, defaults.global.notes.maxEntries),
       },
     },
     local: {
       facts: {
-        maxChars: positive(config.injectCharsFactsLocal, config.injectCharsLocal),
+        maxChars: positive(config.injectCharsFactsLocal, localCap),
         maxEntries: positive(config.injectFactsEntriesLocal, defaults.local.facts.maxEntries),
       },
       notes: {
-        maxChars: positive(config.injectCharsNotesLocal, config.injectCharsLocal),
+        maxChars: positive(config.injectCharsNotesLocal, localCap),
         maxEntries: positive(config.injectNotesEntriesLocal, defaults.local.notes.maxEntries),
       },
     },
     nested: {
-      maxChars: positive(config.injectCharsNested, defaults.nested.maxChars),
+      maxChars: nestedCap,
       maxEntries: positive(config.injectEntriesNested, defaults.nested.maxEntries),
     },
   };

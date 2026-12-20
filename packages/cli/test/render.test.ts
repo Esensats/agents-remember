@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { createContext, loadListing, readItem, readRecovery, runSearch, snapshotFor, summarize } from "../src/model.ts";
 import {
   createStyle, listingJson, recoveryJson, renderListing, renderRecovery, renderSearch, renderShow,
   renderSnapshot, renderSummary, searchJson, showJson, snapshotJson, summaryJson, withCommas,
 } from "../src/render.ts";
-import { FACT_ONE, NOTE_DESCRIPTION, NOTE_ID, makeFixture } from "./fixtures.ts";
+import { FACT_ONE, NOTE_DESCRIPTION, NOTE_ID, makeFixture, writeStore } from "./fixtures.ts";
 
 const plain = createStyle(false);
 
@@ -27,7 +29,9 @@ test("summary renders stores, versions and snapshot sizes", async () => {
   assert.match(text, /global/);
   assert.match(text, /\bpi\b/);
   assert.match(text, /snapshot \(pi \+ local\)/);
-  assert.match(text, /global \d+\/3,000/);
+  assert.match(text, /global facts \d+\/3,000, notes \d+\/3,000/);
+  assert.match(text, /local facts \d+\/3,000, notes \d+\/3,000/);
+  assert.match(text, /nested \d+\/600/);
   assert.match(text, /\d+\/\d+ entries/);
   assert.doesNotMatch(text, /\x1b\[/);
 });
@@ -81,6 +85,31 @@ test("snapshot prints the block verbatim, recovery lists records", async () => {
   const recovery = renderRecovery(await readRecovery(ctx, "local"), plain);
   assert.match(recovery, /recovery \(1\)/);
   assert.match(recovery, /1a2b3c4d\s+forget/);
+});
+
+test("summary surfaces truncation when a nested scan is incomplete without omissions", async () => {
+  const fixture = await makeFixture();
+  await writeStore(join(fixture.root, "aaa", "petri", ".agents", "memory"), {
+    index: "<!-- 2026-11-01T10:00Z [abcdabcd] -->\nNested fact.\n",
+    notes: [],
+  });
+  const bulk = join(fixture.root, "bulk");
+  await mkdir(bulk);
+  for (let index = 0; index < 258; index++) {
+    await mkdir(join(bulk, `z${String(index).padStart(3, "0")}`));
+  }
+  const env = { ...fixture.env, REMEMBER_INJECT_CHARS_NESTED: "10000" };
+  const ctx = await createContext(fixture.root, { dirName: ".agents" }, env, fixture.home);
+  const summary = await summarize(ctx, false);
+  const snapshot = summary.snapshots[0];
+  assert.equal(snapshot.usage.nested.shown, 1);
+  assert.equal(snapshot.usage.nested.total, 1);
+  assert.equal(snapshot.usage.total - snapshot.usage.shown, 0, "no entries are omitted");
+  assert.equal(snapshot.usage.truncated, true, "the incomplete nested scan still marks the snapshot truncated");
+  const text = renderSummary(summary, plain);
+  assert.match(text, /\d+\/\d+ entries \(truncated\)/);
+  const data = summaryJson(summary) as { snapshots: { usage: { truncated: boolean } }[] };
+  assert.equal(data.snapshots[0].usage.truncated, true);
 });
 
 test("JSON projections are stable and serializable", async () => {

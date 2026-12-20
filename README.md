@@ -282,10 +282,14 @@ catalogue lines are never cut in half. Excluded entries produce one omission
 line per section with accurate counts, including pinned overflow. Known
 `#note` references are deduplicated from facts because the note-titles section
 lists every note; note bodies are never loaded for snapshot rendering. Each host
-keeps its own wrapper, headings and budget configuration. Output bytes for a
-freshly rendered snapshot changed when the adapters moved from 20/80 middle
-truncation to whole-entry rendering, while an existing frozen session snapshot
-stays byte-identical.
+keeps its own wrapper, headings and budget configuration. When memory exists
+but even one entry cannot fit the configured budget, hosts inject a bounded
+cue naming `memory_read` and `memory_status` instead of a false empty store.
+Adapter `memory_status` reports per-section snapshot usage and effective
+per-section budgets, and CLI output shows per-section caps and truncation.
+Output bytes for a freshly rendered snapshot changed when the adapters moved
+from 20/80 middle truncation to whole-entry rendering, while an existing frozen
+session snapshot stays byte-identical.
 
 Because the system prompt is the first bytes of every request, re-rendering the
 snapshot after each memory write would discard the provider's prompt cache for

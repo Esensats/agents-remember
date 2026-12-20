@@ -91,7 +91,10 @@ sections by default (3,000 characters each; facts and notes default to 8 entries
 each). Optional per-section options set independent caps and entry counts (see
 Configuration). Newly rendered snapshots have different bytes than the older
 20/80 middle-truncated block; an existing frozen session snapshot keeps its
-bytes. `memory_status` reports per-section snapshot usage. Child workspaces with a bank of their own are discovered below the
+bytes. `memory_status` reports per-section snapshot usage and effective
+per-section budgets/overrides. When memory exists but no entry fits the
+configured budget, the snapshot is a bounded cue naming `memory_read` and
+`memory_status` instead of an empty block or no-memory cue. Child workspaces with a bank of their own are discovered below the
 resolved project root and listed under `## Nested workspace memory` with their
 relative label and advertised absolute canonical root (counts only, never their
 facts); read one with `memory_read({root: "<advertised absolute path>"})`.
@@ -195,9 +198,10 @@ Plugin options in `opencode.json(c)`:
 | `autoInject` | `true` |
 | `autoInit` | `true` — the first write creates the project store |
 
-Budgets must be positive numbers; invalid values fall back to the scope or core
-default. Each section keeps whole entries; a character budget also counts its own
-omission line. Set
+Budgets must be positive integers; fractions are floored, and invalid,
+nonpositive or sub-one values fall back to the scope or core default. Each
+section keeps whole entries; a character budget also counts its own omission
+line. Set
 `autoInject: false` to disable injection, not the tools. Set `autoInit: false`
 to require `memory_init` before the first write. Configuration is read
 when the plugin loads; OpenCode reloads plugins after a config save.

@@ -278,7 +278,10 @@ export async function statusInfo(resolved: ResolvedStores, config: RememberConfi
     `${section("local facts", usage.local.facts)}, ${section("local notes", usage.local.notes)}, ${section("nested", usage.nested)}; ` +
     `${usage.shown}/${usage.total} entries shown, ${omitted} omitted${usage.truncated ? ", truncated" : ""}`);
   lines.push(`the session keeps its first snapshot and receives later changes as <system_reminder> blocks, ${config.deltaChars} chars each at most`);
-  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${config.projectRootPolicy}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}`);
+  const budgets = snapshotBudgets(config);
+  lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${config.projectRootPolicy}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}; ` +
+    `effective facts/notes chars global ${budgets.global.facts.maxChars}/${budgets.global.notes.maxChars}, local ${budgets.local.facts.maxChars}/${budgets.local.notes.maxChars}, nested ${budgets.nested.maxChars}; ` +
+    `entries global ${budgets.global.facts.maxEntries}/${budgets.global.notes.maxEntries}, local ${budgets.local.facts.maxEntries}/${budgets.local.notes.maxEntries}, nested ${budgets.nested.maxEntries}`);
   const scan = config.nested ? await nestedFor(root, config) : undefined;
   if (config.nested) {
     const nested = await readNestedConsistent(scan);

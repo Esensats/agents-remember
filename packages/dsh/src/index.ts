@@ -7,6 +7,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import {
   acknowledgeHintLines,
   EMPTY_SNAPSHOT_TEXT,
+  SNAPSHOT_OVERFLOW_TEXT,
   packStaleHintLines,
   planReminder,
   SnapshotLedger,
@@ -35,6 +36,14 @@ import {
   type ToolExec,
 } from "./tools.ts";
 
+/** Positive integer config with a lower bound and step constraints. */
+function integerSchema(minimum: number, fallback: number) {
+  let schema = z.number();
+  if (typeof schema.min === "function") schema = schema.min(minimum);
+  if (typeof schema.step === "function") schema = schema.step(1);
+  return schema.default(fallback);
+}
+
 /** Plugin name registered with the Loader. */
 export const name = "remember";
 
@@ -48,18 +57,18 @@ export const inject = ["tools", "workingDirectory", "commands"];
 export const Config = z.object({
   dirName: z.string().default(".agents"),
   globalDir: z.string().default(""),
-  injectCharsGlobal: z.number().default(3000),
-  injectCharsLocal: z.number().default(3000),
-  // Character overrides use 0 to mean "use the scope cap"; non-positive values fall back.
-  injectCharsFactsGlobal: z.number().default(0),
-  injectCharsNotesGlobal: z.number().default(0),
-  injectCharsFactsLocal: z.number().default(0),
-  injectCharsNotesLocal: z.number().default(0),
-  injectFactsEntriesGlobal: z.number().default(8),
-  injectNotesEntriesGlobal: z.number().default(8),
-  injectFactsEntriesLocal: z.number().default(8),
-  injectNotesEntriesLocal: z.number().default(8),
-  injectEntriesNested: z.number().default(6),
+  injectCharsGlobal: integerSchema(1, 3000),
+  injectCharsLocal: integerSchema(1, 3000),
+  // Character overrides use 0 to mean "use the scope cap"; integers only.
+  injectCharsFactsGlobal: integerSchema(0, 0),
+  injectCharsNotesGlobal: integerSchema(0, 0),
+  injectCharsFactsLocal: integerSchema(0, 0),
+  injectCharsNotesLocal: integerSchema(0, 0),
+  injectFactsEntriesGlobal: integerSchema(1, 8),
+  injectNotesEntriesGlobal: integerSchema(1, 8),
+  injectFactsEntriesLocal: integerSchema(1, 8),
+  injectNotesEntriesLocal: integerSchema(1, 8),
+  injectEntriesNested: integerSchema(1, 6),
   autoInject: z.boolean().default(true),
   projectRootPolicy: z.union([
     z.const("repo-shared"),
@@ -68,8 +77,8 @@ export const Config = z.object({
   ]).default("repo-shared"),
   nested: z.boolean().default(true),
   nestedDepth: z.number().default(2),
-  injectCharsNested: z.number().default(600),
-  deltaChars: z.number().default(900),
+  injectCharsNested: integerSchema(1, 600),
+  deltaChars: integerSchema(1, 900),
   autoInit: z.boolean().default(true),
 });
 
@@ -341,7 +350,12 @@ export function apply(ctx: any, config: RememberConfig) {
     // is a tool schema, and a fresh workspace is exactly where a first fact would
     // be worth writing. An unreadable store is not empty, so it never gets it.
     const storeAbsent = !existsSync(stores.local.memoryFile);
-    const head = live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : live;
+    const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
+      inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
+      (inputs.nested?.stores.length ?? 0) > 0;
+    const head = live !== ""
+      ? live
+      : hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
     if (head === "") return decision;
 
     // Offer a migration once per session when a legacy store exists and the

@@ -13,7 +13,12 @@
   and the nested section to 6 entries; unset character overrides fall back to
   the scope cap.
 - `memory_status` reports per-section snapshot usage (`shown/total`, omitted and
-  pinned-omitted counts, truncation) plus totals straight from core's renderer.
+  pinned-omitted counts, truncation), totals straight from core's renderer, and
+  effective per-section character/entry budgets including overrides.
+- When existing memory cannot fit the configured snapshot budget, the section
+  carries a bounded cue naming `memory_read` and `memory_status` instead of an
+  empty block or the no-memory cue. Invalid, zero, negative and sub-one budget
+  values fall back to the scope/default budget; positive fractions are floored.
 
 ### Changed
 

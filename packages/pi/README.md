@@ -77,8 +77,10 @@ note titles render most recently modified first with deterministic tie-breaks.
 Excluded entries produce one omission line per section with accurate counts
 (including pinned overflow). Known `#note` references are deduplicated from
 facts because the note-titles section lists every note. Note bodies remain on
-disk until read or searched. `memory_status` reports per-section snapshot usage
-and totals.
+disk until read or searched. `memory_status` reports per-section snapshot usage, totals and effective
+per-section budgets/overrides. When memory exists but no entry fits the
+configured budget, the section carries a bounded cue naming `memory_read` and
+`memory_status` instead of staying empty or showing the no-memory cue.
 
 Existing `REMEMBER_INJECT_CHARS_GLOBAL` / `_LOCAL` each cap both the facts and
 the notes section of that scope by default (3,000 characters each), and
@@ -307,9 +309,10 @@ with the new engine. Do not use the old extension against this store afterward.
 | `REMEMBER_INJECT_ENTRIES_NESTED` | `6` |
 | `REMEMBER_DELTA_CHARS` | `900` (one `<system_reminder>` block) |
 
-Budgets must be positive integers; invalid/nonpositive values fall back to the
-scope/default value. Each section keeps whole entries; a character budget also
-counts its own omission line. Set `REMEMBER_AUTO_INJECT=0` to disable injection, not the tools.
+Budgets must be positive integers; fractions are floored, and invalid,
+nonpositive or sub-one values fall back to the scope/default value. Each
+section keeps whole entries; a character budget also counts its own omission
+line. Set `REMEMBER_AUTO_INJECT=0` to disable injection, not the tools.
 `REMEMBER_NESTED=0` leaves child banks out of the section; the `root` parameter
 still reaches any workspace.
 Configuration loads when the extension loads; restart or `/reload` after changes.

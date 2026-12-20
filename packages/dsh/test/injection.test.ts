@@ -11,7 +11,7 @@ const migratorsSource = new URL("../../migrators/src/index.ts", import.meta.url)
 const stub = (source: string) => `data:text/javascript,${encodeURIComponent(source)}`;
 const modules = new Map([
   ["@deepseek-ai/schemastery", stub(`
-    const schema = () => { const item = {}; item.default = () => item; return item; };
+    const schema = () => { const item = {}; item.default = () => item; item.min = () => item; item.step = () => item; return item; };
     const z = { string: schema, number: schema, boolean: schema, union: schema, const: schema, object: schema };
     export default z;
   `)],
@@ -218,6 +218,36 @@ test("DSH structured snapshot keeps whole entries, prioritizes pinned facts, and
   const status = (await h.call("memory_status", {})).text;
   assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
   assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+});
+
+test("DSH invalid budgets fall back without throwing and status shows effective budgets", async () => {
+  const root = await workspace();
+  const h = mounted(root, {
+    injectCharsGlobal: 0,
+    injectCharsLocal: -5,
+    injectCharsNested: 0.5,
+    injectCharsFactsLocal: -2,
+    injectFactsEntriesLocal: 0.5,
+    injectNotesEntriesLocal: -1,
+    injectEntriesNested: 0,
+  });
+  await h.call("memory_write", { content: "Invalid budget fallback fact." });
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 1);
+  assert.match(messageText(decision.messages[0]), /Invalid budget fallback fact\./);
+  const status = (await h.call("memory_status", {})).text;
+  assert.match(status, /effective facts\/notes chars global 3000\/3000, local 3000\/3000, nested 600; entries global 8\/8, local 8\/8, nested 6/);
+});
+
+test("DSH tiny positive budget shows a bounded overflow cue for existing memory", async () => {
+  const root = await workspace();
+  const h = mounted(root, { injectCharsGlobal: 1, injectCharsLocal: 1, injectCharsNested: 1 });
+  await h.call("memory_write", { content: "Existing memory hidden by tiny budget." });
+  const decision = await h.step();
+  assert.equal(decision.messages.length, 1);
+  const text = messageText(decision.messages[0]);
+  assert.match(text, /Memory exists, but none of it fits the configured snapshot budget/);
+  assert.match(text, /memory_read or memory_status/);
 });
 
 test("DSH retries an uncommitted change reminder and acknowledges only after the digest is committed", async () => {

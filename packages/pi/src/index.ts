@@ -7,6 +7,7 @@ import {
   advertiseRoot,
   describeCounts,
   EMPTY_SNAPSHOT_TEXT,
+  SNAPSHOT_OVERFLOW_TEXT,
   nestedBankReminder,
   packStaleHintLines,
   planReminder,
@@ -551,7 +552,11 @@ export default function (pi: ExtensionAPI) {
     // where a first fact would be worth writing. An unreadable store is not
     // empty, so it never gets this line.
     const storeAbsent = !existsSync(resolved.stores.local.memoryFile);
-    const text = frozen ?? (live === "" && storeAbsent ? EMPTY_SNAPSHOT_TEXT : "");
+    const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
+      inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
+      (inputs.nested?.stores.length ?? 0) > 0;
+    const cue = hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
+    const text = frozen ?? (live === "" ? cue : "");
     if (text) event.systemPromptOptions.sections[SNAPSHOT_SECTION] = text;
     else delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
   });

@@ -106,7 +106,10 @@ and `injectCharsLocal` each cap that scope's facts and notes sections by default
 per-section config sets independent caps and entry counts (see Configuration).
 Newly rendered snapshots have different bytes than the older 20/80
 middle-truncated block; a committed frozen snapshot stays byte-identical.
-`memory_status` reports per-section snapshot usage. A workspace whose project
+`memory_status` reports per-section snapshot usage and effective per-section
+budgets/overrides. When memory exists but no entry fits the configured budget,
+injection carries a bounded cue naming `memory_read` and `memory_status` instead
+of an empty block or no-memory cue. A workspace whose project
 `MEMORY.md` does not exist yet receives a short
 cue instead, so a fresh workspace learns that memory is worth writing; a store
 that exists but cannot be read is not empty and never gets that cue.
@@ -176,9 +179,11 @@ index are involved. Tool output is bounded and truncation is reported.
 | `autoInject` | `true` |
 | `autoInit` | `true` — the first local write creates the project store |
 
-Budgets must be positive numbers; invalid values fall back to the scope or core
-default (the DSH schema uses `0` for an unset per-section override). Each section
-keeps whole entries; a character budget also counts its own omission line. Set
+Budgets must be positive integers; fractions are floored, and invalid,
+nonpositive or sub-one values fall back to the scope or core default. The DSH
+schema enforces integer steps and minimums (`0` means an unset per-section
+character override). Each section keeps whole entries; a character budget also
+counts its own omission line. Set
 `autoInject: false` to disable injection, not the tools. Set `autoInit: false` to
 require `memory_init` before the first write; reads stay available either way.
 

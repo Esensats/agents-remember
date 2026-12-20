@@ -77,9 +77,10 @@ framing and section headings stay outside content budgets; the nested heading
 and explanation count inside the nested budget. Usage returns per-section
 `chars`, `shown`, `total`, `omitted`, `omittedPinned`, `truncated` and
 `totalChars`, plus totals. `fitWholeEntries()` exposes the same atomic fitting
-primitive, and `sectionUsage()` sums section usage records. `buildSnapshot()`
-and `middleTruncate()` remain in `inject.ts` for compatibility; adapters and the
-CLI use `renderSnapshot()`.
+primitive, and `sectionUsage()` sums section usage records. `SNAPSHOT_OVERFLOW_TEXT`
+is the bounded cue hosts inject when memory exists but no entry fits the
+configured budget. `buildSnapshot()` and `middleTruncate()` remain in `inject.ts`
+for compatibility; adapters and the CLI use `renderSnapshot()`.
 
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later

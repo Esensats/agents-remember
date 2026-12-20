@@ -440,6 +440,37 @@ describe("adapter registration", () => {
     assert.equal(mapped.nested.maxChars, 600);
     assert.equal(mapped.nested.maxEntries, 3);
 
+    const invalid = loadConfig({
+      REMEMBER_INJECT_CHARS_GLOBAL: "0",
+      REMEMBER_INJECT_CHARS_LOCAL: "-5",
+      REMEMBER_INJECT_CHARS_NESTED: "0.5",
+      REMEMBER_INJECT_FACTS_CHARS_LOCAL: "0",
+      REMEMBER_INJECT_FACTS_ENTRIES_LOCAL: "0.5",
+      REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL: "-2",
+      REMEMBER_INJECT_ENTRIES_NESTED: "0",
+    });
+    const invalidMapped = snapshotBudgets(invalid);
+    assert.equal(invalidMapped.global.facts.maxChars, 3000);
+    assert.equal(invalidMapped.local.facts.maxChars, 3000);
+    assert.equal(invalidMapped.local.notes.maxChars, 3000);
+    assert.equal(invalidMapped.local.facts.maxEntries, 8);
+    assert.equal(invalidMapped.global.notes.maxEntries, 8);
+    assert.equal(invalidMapped.nested.maxChars, 600);
+    assert.equal(invalidMapped.nested.maxEntries, 6);
+
+    const floored = snapshotBudgets({
+      ...defaults,
+      injectCharsLocal: 1.9,
+      injectCharsFactsLocal: -1,
+      injectFactsEntriesLocal: 2.9,
+      injectNotesEntriesLocal: 0.5,
+      injectCharsNested: 0.5,
+    });
+    assert.equal(floored.local.facts.maxChars, 1, "invalid override falls back to the floored scope cap");
+    assert.equal(floored.local.facts.maxEntries, 2);
+    assert.equal(floored.local.notes.maxEntries, 8, "a fraction below one falls back");
+    assert.equal(floored.nested.maxChars, 600);
+
     const overridden = loadConfig({
       REMEMBER_DIR_NAME: ".shared",
       REMEMBER_GLOBAL_DIR: "~/custom/memory",
@@ -833,6 +864,23 @@ describe("prompt injection", () => {
     const status = success(await f.call("memory_status", {}));
     assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
     assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+    assert.match(status, /effective facts\/notes chars global 20000\/20000, local 20000\/20000, nested 600; entries global 1\/8, local 2\/1, nested 6/);
+  });
+
+  test("tiny positive budget shows a bounded overflow cue for existing memory", async (t) => {
+    const f = await fixture(t, {
+      env: {
+        REMEMBER_INJECT_CHARS_GLOBAL: "1",
+        REMEMBER_INJECT_CHARS_LOCAL: "1",
+        REMEMBER_INJECT_CHARS_NESTED: "1",
+      },
+    });
+    await f.call("memory_init", {});
+    await f.call("memory_write", { content: "Existing fact hidden by a tiny budget." });
+    const section = (await f.prompt()).remember ?? "";
+    assert.match(section, /Memory exists, but none of it fits the configured snapshot budget/);
+    assert.match(section, /memory_read or memory_status/);
+    assert.doesNotMatch(section, /This project has no memory yet/);
   });
 
   test("nested banks of child workspaces are listed, never merged", async (t) => {

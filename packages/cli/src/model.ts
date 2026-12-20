@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   advertisedNestedScan, assertCurrentStoreVersion, CURRENT_VERSION, DEFAULT_SNAPSHOT_BUDGETS, describeCounts, discoverNestedStores, entryId, noteReference, parseEntries, parseMemoId,
-  parseNote, parseProjectRootPolicy, readCatalogueWithEntries, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreSnapshot, readStoreVersion, renderSnapshot as renderCoreSnapshot, resolveNotePath, storeHasPendingMutation,
+  parseNote, parseProjectRootPolicy, readCatalogueWithEntries, readMemo, readMemoryText, readNotes, readStoreRevision, readStoreSnapshot, readStoreVersion, renderSnapshot as renderCoreSnapshot, resolveNotePath, SNAPSHOT_OVERFLOW_TEXT, storeHasPendingMutation,
   resolveProjectStores, searchStores, shadowWarnings, statMemory, storeHasContent, supersededBy, supersedesIds,
   type Catalogue, type MemoryEntry, type NestedScan, type NoteMetadata, type ProjectRootPolicy, type RenderUsage, type Scope, type SearchHit, type ShadowedBank, type SnapshotBudgets, type StorePaths,
 } from "@seangle/remember-core";
@@ -45,7 +45,9 @@ function optionalIntFromEnv(env: NodeJS.ProcessEnv, name: string): number | unde
 }
 
 function positive(value: number | undefined, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  return Number.isFinite(floored) && floored > 0 ? floored : fallback;
 }
 
 /** Build path layout exactly like the adapters, without creating anything. */
@@ -161,29 +163,32 @@ export async function createContext(
     nested: intFromEnv(env, "REMEMBER_INJECT_CHARS_NESTED", 600),
   };
   const defaults = DEFAULT_SNAPSHOT_BUDGETS;
+  const globalCap = positive(budgets.global, 3000);
+  const localCap = positive(budgets.local, 3000);
+  const nestedCap = positive(budgets.nested, 600);
   const snapshotBudgets: SnapshotBudgets = {
     global: {
       facts: {
-        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_GLOBAL"), budgets.global),
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_GLOBAL"), globalCap),
         maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL"), defaults.global.facts.maxEntries),
       },
       notes: {
-        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_GLOBAL"), budgets.global),
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_GLOBAL"), globalCap),
         maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL"), defaults.global.notes.maxEntries),
       },
     },
     local: {
       facts: {
-        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_LOCAL"), budgets.local),
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_CHARS_LOCAL"), localCap),
         maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_FACTS_ENTRIES_LOCAL"), defaults.local.facts.maxEntries),
       },
       notes: {
-        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_LOCAL"), budgets.local),
+        maxChars: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_CHARS_LOCAL"), localCap),
         maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_NOTES_ENTRIES_LOCAL"), defaults.local.notes.maxEntries),
       },
     },
     nested: {
-      maxChars: budgets.nested,
+      maxChars: nestedCap,
       maxEntries: positive(optionalIntFromEnv(env, "REMEMBER_INJECT_ENTRIES_NESTED"), defaults.nested.maxEntries),
     },
   };
@@ -395,10 +400,14 @@ export async function snapshotFor(
       wrap,
     },
   );
+  const hasContent = local.catalogue.facts.length > 0 || local.catalogue.notes.length > 0 ||
+    global.catalogue.facts.length > 0 || global.catalogue.notes.length > 0 ||
+    (nested?.stores.length ?? 0) > 0;
+  const text = rendered.text === "" && hasContent ? SNAPSHOT_OVERFLOW_TEXT : rendered.text;
   return {
     globalLabel,
-    text: rendered.text,
-    chars: rendered.usage.chars,
+    text,
+    chars: text.length,
     globalChars: rendered.usage.global.facts.chars + rendered.usage.global.notes.chars,
     localChars: rendered.usage.local.facts.chars + rendered.usage.local.notes.chars,
     nestedChars: rendered.usage.nested.chars,

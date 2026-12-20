@@ -31,7 +31,7 @@ const adapterUrl = packageRoot
   ? pathToFileURL(join(packageRoot, "node_modules/@seangle/opencode-remember/dist/index.js")).href
   : new URL("../src/index.ts", import.meta.url).href;
 const adapter = (await import(adapterUrl)).default;
-const { EMPTY_SNAPSHOT_TEXT } = await import(packageRoot ? "@seangle/remember-core" : coreSource);
+const { EMPTY_SNAPSHOT_TEXT, SNAPSHOT_OVERFLOW_TEXT } = await import(packageRoot ? "@seangle/remember-core" : coreSource);
 
 interface JsonSchema {
   type?: string;
@@ -581,6 +581,17 @@ describe("injection", () => {
     const status = success(await host.call("memory_status"));
     assert.match(status, /snapshot usage: global facts 1\/2 \(omitted 1\), global notes 0\/0, local facts 2\/4 \(omitted 2\), local notes 1\/2 \(omitted 1\)/);
     assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
+    assert.match(status, /effective facts\/notes chars global 3000\/3000, local 3000\/3000, nested 600; entries global 1\/8, local 2\/1, nested 6/);
+  });
+
+  test("tiny positive budget shows a bounded overflow cue for existing memory", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory"), injectCharsGlobal: 1, injectCharsLocal: 1 });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Existing fact hidden by a tiny budget." });
+    const [system] = await host.inject();
+    assert.equal(system.text, SNAPSHOT_OVERFLOW_TEXT);
+    assert.match(system.text, /configured snapshot budget/);
   });
 
   test("nested banks are listed in the snapshot, not merged into it", async () => {
@@ -873,6 +884,36 @@ describe("project root policy", () => {
     assert.equal(mapped.local.notes.maxEntries, 1);
     assert.equal(mapped.nested.maxEntries, 3);
     assert.equal(snapshotBudgets(loadConfig({})).nested.maxChars, 600);
+
+    const invalid = snapshotBudgets(loadConfig({
+      injectCharsGlobal: 0,
+      injectCharsLocal: -5,
+      injectCharsNested: 0.5,
+      injectCharsFactsLocal: -1,
+      injectFactsEntriesLocal: 0.5,
+      injectNotesEntriesLocal: 0,
+      injectEntriesNested: 0,
+    }));
+    assert.equal(invalid.global.facts.maxChars, 3000);
+    assert.equal(invalid.local.facts.maxChars, 3000);
+    assert.equal(invalid.local.notes.maxChars, 3000);
+    assert.equal(invalid.local.facts.maxEntries, 8);
+    assert.equal(invalid.local.notes.maxEntries, 8);
+    assert.equal(invalid.nested.maxChars, 600);
+    assert.equal(invalid.nested.maxEntries, 6);
+
+    const floored = snapshotBudgets(loadConfig({
+      injectCharsLocal: 1.9,
+      injectCharsFactsLocal: 2.9,
+      injectFactsEntriesLocal: 2.9,
+      injectNotesEntriesLocal: 0.5,
+      injectCharsNested: 0.5,
+    }));
+    assert.equal(floored.local.facts.maxChars, 2);
+    assert.equal(floored.local.notes.maxChars, 1, "notes keep the floored scope cap");
+    assert.equal(floored.local.facts.maxEntries, 2);
+    assert.equal(floored.local.notes.maxEntries, 8);
+    assert.equal(floored.nested.maxChars, 600);
   });
 
   test("explicit worktree and existing subdirectory roots keep their own nested scan", async (t) => {
