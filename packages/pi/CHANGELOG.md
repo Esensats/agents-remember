@@ -1,43 +1,59 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 ### Added
 
-- Optional per-section snapshot budget overrides:
-  `REMEMBER_INJECT_FACTS_CHARS_GLOBAL` / `_LOCAL`,
+- Optional per-section snapshot budget overrides in Pi and the CLI
+  (`REMEMBER_INJECT_FACTS_CHARS_GLOBAL` / `_LOCAL`,
   `REMEMBER_INJECT_NOTES_CHARS_GLOBAL` / `_LOCAL`,
   `REMEMBER_INJECT_FACTS_ENTRIES_GLOBAL` / `_LOCAL`,
   `REMEMBER_INJECT_NOTES_ENTRIES_GLOBAL` / `_LOCAL` and
-  `REMEMBER_INJECT_ENTRIES_NESTED`. Facts and notes default to 8 entries each
-  and the nested section to 6 entries; unset character overrides fall back to
-  the scope cap.
+  `REMEMBER_INJECT_ENTRIES_NESTED`), with matching `injectCharsFacts*`,
+  `injectCharsNotes*`, `inject*Entries*` and `injectEntriesNested` options in
+  OpenCode and DSH. Facts and notes default to 8 entries each and the nested
+  section to 6 entries; unset character overrides fall back to the scope cap.
+  Budgets must be positive integers: positive fractions are floored, and
+  invalid, zero, negative or sub-one values fall back to the scope or core
+  default.
 - `memory_status` reports per-section snapshot usage (`shown/total`, omitted and
   pinned-omitted counts, truncation), totals straight from core's renderer, and
   effective per-section character/entry budgets including overrides.
 - When existing memory cannot fit the configured snapshot budget, the section
-  carries a bounded cue naming `memory_read` and `memory_status` instead of an
-  empty block or the no-memory cue. Invalid, zero, negative and sub-one budget
-  values fall back to the scope/default budget; positive fractions are floored.
+  or snapshot carries core's bounded `SNAPSHOT_OVERFLOW_TEXT` cue naming
+  `memory_read` and `memory_status` instead of an empty block or the no-memory
+  cue. CLI `snapshot` prints this cue and exits `0`; an actually empty snapshot
+  still exits `1`.
+- Core exports `SNAPSHOT_OVERFLOW_TEXT` for that cue. CLI `summary` and
+  `snapshot` JSON output add `budgets` (mapped per-section core budgets) and
+  `usage`; human summary output shows per-section caps, shown/total entries,
+  omitted counts and truncation, and `snapshot --stats` reports shown/total,
+  omitted and truncated entries.
 
 ### Changed
 
-- Pi renders snapshots with core's structured whole-entry `renderSnapshot()`
-  from structured catalogues and the nested scan instead of the pre-rendered
-  string `buildSnapshot` / 20/80 `middleTruncate` path. Facts, metadata comments
-  and note catalogue lines stay whole; facts and note titles have independent
-  character and entry-count budgets per scope; facts render pinned first then
-  newest-first; note titles sort by modified date; known `#note` references are
-  deduplicated from facts because the note-titles section lists every note.
-  Excluded entries produce one omission line per section with accurate omitted
-  and pinned-overflow counts, and the trust framing and headings stay outside
-  content budgets.
-- `REMEMBER_INJECT_CHARS_GLOBAL` and `REMEMBER_INJECT_CHARS_LOCAL` now cap the
-  facts and notes sections of that scope separately instead of one combined
-  truncated string. Existing stores need no migration. Newly rendered snapshots
-  have different bytes (section subheadings, pinned-first order, note-title
-  lines and omission lines); an existing frozen session entry is restored
-  unchanged and keeps its bytes, and delta/stale-hint lifecycle is unchanged.
+- Pi, OpenCode and DSH adapters and the CLI render snapshots with core's
+  structured whole-entry `renderSnapshot()` from structured catalogues and the
+  nested scan instead of the pre-rendered string `buildSnapshot` / 20/80
+  `middleTruncate` path. Facts, metadata comments and note catalogue lines stay
+  whole; facts and note titles have independent character and entry-count
+  budgets per scope; facts render pinned first then newest-first; note titles
+  sort by modified date; known `#note` references are deduplicated from facts
+  because the note-titles section lists every note. Excluded entries produce
+  one omission line per section with accurate omitted and pinned-overflow
+  counts, and the trust framing and headings stay outside content budgets.
+- `REMEMBER_INJECT_CHARS_GLOBAL` and `REMEMBER_INJECT_CHARS_LOCAL` (and
+  OpenCode/DSH `injectCharsGlobal` / `injectCharsLocal`) now cap the facts and
+  notes sections of that scope separately instead of one combined truncated
+  string. Existing stores need no migration. Newly rendered snapshots have
+  different bytes (section subheadings, pinned-first order, note-title lines
+  and omission lines); an existing frozen session entry is restored unchanged
+  and keeps its bytes, and delta/stale-hint lifecycle is unchanged. CLI summary
+  and snapshot usage mark `truncated` whenever entries were omitted or a nested
+  scan was incomplete, even when the omitted count is zero.
+- Requires `@seangle/remember-core@^0.4.1` for the new overflow cue API and
+  structured renderer behavior; `@seangle/remember-migrators@^0.2.3` is
+  unchanged.
 
 ## 0.6.0
 
