@@ -132,6 +132,26 @@ describe("DSH workspace resolution", () => {
   });
 });
 
+describe("DSH physical store deduplication", () => {
+  test("a global directory pointing at the local bank is reported once", async () => {
+    const cwd = await workspace();
+    const h = host(cwd, { globalDir: memoryDir(cwd) });
+    await h.call("memory_write", { content: "Shared physical baseline." });
+    const read = await h.call("memory_read", {});
+    assert.equal((read.text.match(/Shared physical baseline\./g) ?? []).length, 1, read.text);
+
+    const resolved = await storesFor(cwd, h.config as never);
+    assert.equal(resolved.status, "resolved");
+    if (resolved.status !== "resolved") return;
+    const inputs = await readSnapshotInputs(resolved.stores, h.config as never, resolved.root);
+    assert.equal(inputs.global.facts.length, 0, "the duplicate global scope is not read twice");
+    assert.equal(inputs.state.facts.length, 1);
+    assert.deepEqual(inputs.suppressedHintKeys, ["global"]);
+    const snapshot = renderSnapshot(inputs, h.config as never, "repo").text;
+    assert.equal((snapshot.match(/Shared physical baseline\./g) ?? []).length, 1, snapshot);
+  });
+});
+
 describe("DSH fact overflow", () => {
   test("counts graphemes and returns the shared trimmed draft", async () => {
     const cwd = await workspace();

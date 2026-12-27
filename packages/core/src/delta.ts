@@ -399,10 +399,11 @@ export function staleHintLines(
   const add = (key: string, label: string, now: number, at: number, ack: number | undefined) => {
     if (now === at) return;
     if (ack !== undefined && now === ack) return;
-    const prefix = `${label}: `;
+    const safeLabel = escapeReminderMarkup(label);
+    const prefix = `${safeLabel}: `;
     if (maxLineChars <= prefix.length) return;
     const hint = formatStaleHint(now, at, maxLineChars - prefix.length);
-    if (hint !== "") lines.push({ key, label, current: now, snapshotAt: at, text: `${prefix}${hint}` });
+    if (hint !== "") lines.push({ key, label: safeLabel, current: now, snapshotAt: at, text: `${prefix}${hint}` });
   };
   if (typeof current.local === "number" && typeof snapshotAt.local === "number") {
     add("local", "local", current.local, snapshotAt.local, acknowledged?.local);
@@ -561,8 +562,12 @@ export function planReminder(
   }
 
   if (hints.length === 0) {
-    return fullDelta.length <= budget
-      ? { text: fullDelta, deltaDelivered: true, deliveredHints: [] }
+    if (fullDelta.length <= budget) {
+      return { text: fullDelta, deltaDelivered: true, deliveredHints: [] };
+    }
+    const rendered = renderDeltaAtBudget(budget);
+    return rendered !== "" && rendered.length <= budget
+      ? { text: rendered, deltaDelivered: true, deliveredHints: [] }
       : { text: "", deltaDelivered: false, deliveredHints: [] };
   }
 

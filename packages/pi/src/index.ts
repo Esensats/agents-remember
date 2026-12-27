@@ -266,7 +266,6 @@ export default function (pi: ExtensionAPI) {
     globalText: string;
     /** Every pending hint line, so the plan can be re-rendered around nested notices. */
     allHints: StaleHintLine[];
-    deltaDelivered: boolean;
   } | null = null;
   /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
   let acknowledged: SnapshotRevisions | null = null;
@@ -680,7 +679,6 @@ export default function (pi: ExtensionAPI) {
     text: string;
     hints: StaleHintLine[];
     allHints: StaleHintLine[];
-    deltaDelivered: boolean;
   }
 
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
@@ -702,7 +700,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
-    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], allHints: [], deltaDelivered: false };
+    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], allHints: [] };
     const deltaAt = (maxChars?: number): string =>
       deltaForState(sessionKey, inputs.state, inputs.global.text, maxChars);
     const fullDelta = deltaAt();
@@ -717,7 +715,7 @@ export default function (pi: ExtensionAPI) {
       hints,
       config.deltaChars,
     );
-    return { text: plan.text, hints: plan.deliveredHints, allHints: hints, deltaDelivered: plan.deltaDelivered };
+    return { text: plan.text, hints: plan.deliveredHints, allHints: hints };
   };
 
   /** Remember what plan the live state produced, so delivery advances to it. */
@@ -729,7 +727,6 @@ export default function (pi: ExtensionAPI) {
         state: inputs.state,
         globalText: inputs.global.text,
         allHints: plan.allHints,
-        deltaDelivered: plan.deltaDelivered,
       };
   };
 
@@ -969,7 +966,6 @@ export default function (pi: ExtensionAPI) {
     if (!config.autoInject) return;
     let planText = reminder;
     let planAllHints = pending?.allHints ?? [];
-    let planDeltaDelivered = pending?.deltaDelivered ?? false;
     let deliveryState: SnapshotState | null = pending?.state ?? null;
     let deliveryGlobalText: string | null = pending?.globalText ?? null;
     let reconciled = false;
@@ -977,7 +973,6 @@ export default function (pi: ExtensionAPI) {
     const dropPreparedPlan = (): void => {
       planText = "";
       planAllHints = [];
-      planDeltaDelivered = false;
       deliveryState = null;
       deliveryGlobalText = null;
       superseded = true;
@@ -1001,7 +996,6 @@ export default function (pi: ExtensionAPI) {
             if (entered.changed && config.autoInject) restoreSuppression(ctx);
             planText = "";
             planAllHints = [];
-            planDeltaDelivered = false;
             deliveryState = null;
             deliveryGlobalText = null;
             pending = null;
@@ -1015,7 +1009,6 @@ export default function (pi: ExtensionAPI) {
               const plan = composeReminder(inputs);
               planText = plan.text;
               planAllHints = plan.allHints;
-              planDeltaDelivered = plan.deltaDelivered;
               deliveryState = planText === "" ? null : inputs.state;
               deliveryGlobalText = planText === "" ? null : inputs.global.text;
               reconciled = true;
@@ -1121,7 +1114,7 @@ export default function (pi: ExtensionAPI) {
     ];
     if (!superseded) {
       if (planText !== "" && sessionKey !== "") {
-        if ((deltaDelivered || planDeltaDelivered) && deliveryState !== null) {
+        if (deltaDelivered && deliveryState !== null) {
           ledger.advance(
             sessionKey,
             deliveryState,

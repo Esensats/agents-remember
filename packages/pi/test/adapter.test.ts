@@ -894,14 +894,12 @@ describe("prompt injection", () => {
     assert.match(base, /very-long-bank-one/);
     await f.reminder();
 
-    const toolCall = f.events.get("tool_call")!;
     for (const [index, bank] of ["very-long-bank-one", "very-long-bank-two"].entries()) {
-      await toolCall({
-        type: "tool_call",
+      await f.toolResult({
         toolCallId: `touch-${index}`,
         toolName: "read",
         input: { path: join(f.cwd, "repos", bank, "src", "index.ts") },
-      }, f.ctx);
+      });
     }
     await f.call("memory_write", { content: `Long change one ${"a".repeat(230)}.` });
     await f.call("memory_write", { content: `Long change two ${"b".repeat(230)}.` });
@@ -912,6 +910,37 @@ describe("prompt injection", () => {
     assert.match(reminder, /very-long-bank-two is a nested workspace/);
     assert.match(reminder, /call memory_read|Long change one/);
     assert.equal((await f.prompt()).remember, base, "the frozen head never moves");
+  });
+
+  test("nested notices stay in the change block after stale hints are acknowledged", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeConformanceBank(join(cwd, "repos", "very-long-bank-one"), ["One baseline fact."]);
+        await writeConformanceBank(join(cwd, "repos", "very-long-bank-two"), ["Two baseline fact."]);
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Parent baseline fact." });
+    await f.prompt();
+    await f.reminder();
+
+    for (const [index, bank] of ["very-long-bank-one", "very-long-bank-two"].entries()) {
+      await f.toolResult({
+        toolCallId: `ack-touch-${index}`,
+        toolName: "read",
+        input: { path: join(f.cwd, "repos", bank, "src", "index.ts") },
+      });
+    }
+    await f.call("memory_write", { content: `Acknowledged change one ${"a".repeat(230)}.` });
+    await f.call("memory_write", { content: `Acknowledged change two ${"b".repeat(230)}.` });
+    await f.call("memory_write", { content: `Acknowledged change three ${"c".repeat(230)}.` });
+    // Reading acknowledges every stale-hint bank, so the reminder has no hints left.
+    success(await f.call("memory_read", {}));
+    const reminder = await f.reminder();
+    assert.ok(reminder.length <= 900, `${reminder.length} chars`);
+    assert.match(reminder, /very-long-bank-one is a nested workspace/);
+    assert.match(reminder, /very-long-bank-two is a nested workspace/);
+    assert.match(reminder, /call memory_read|Acknowledged change one/);
   });
 
   test("fact text cannot forge reminder markup or capture the global line", async (t) => {
