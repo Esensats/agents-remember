@@ -373,8 +373,8 @@ test("discover: a capped MEMORY.md scan is marked truncated", async (t) => {
 
 test("discover: skip options are part of the cache key and cancelled scans are not shared", async (t) => {
   const at = await root(t);
-  await bank(join(at, "api"));
-  await bank(join(at, "beta"));
+  await bank(join(at, "api"), ["api fact"]);
+  await bank(join(at, "beta"), ["beta fact"]);
   const skipped = await discoverNestedStores(at, {
     dirName: ".agents", skip: ["api"], cacheTtlMs: 30_000,
   });
@@ -401,4 +401,44 @@ test("discover: partial scans are never cached", async (t) => {
   assert.equal(first.truncated, true);
   const second = await discoverNestedStores(at, options);
   assert.notEqual(second, first, "a truncated scan is recomputed instead of shared from cache");
+});
+
+
+test("discover: an invalid note header makes the scan incomplete instead of a definitive zero", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "indexed"), ["fact"]);
+  const memory = join(at, "indexed", ".agents", "memory");
+  await mkdir(join(memory, "notes"), { recursive: true });
+  const validNote = [
+    "---",
+    "description: \"Valid note\"",
+    "memory-id: abcdef01",
+    "created-date: 2026-11-01T10:00Z",
+    "last-modified-date: 2026-11-01T10:00Z",
+    "---",
+    "Body.",
+    "",
+  ].join("\n");
+  const notePath = join(memory, "notes", "valid.md");
+  await writeFile(notePath, validNote);
+  const complete = await scan(at);
+  assert.deepEqual([complete.stores[0].notes, complete.truncated], [1, false]);
+
+  await writeFile(notePath, "---\nbroken\n---\n");
+  const invalid = await scan(at);
+  assert.deepEqual([invalid.stores[0].notes, invalid.truncated], [0, true]);
+
+  const only = await root(t);
+  const notesOnly = join(only, "only", ".agents", "memory");
+  await mkdir(join(notesOnly, "notes"), { recursive: true });
+  await writeFile(join(notesOnly, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+  const onlyNote = join(notesOnly, "notes", "note.md");
+  await writeFile(onlyNote, "not frontmatter\n");
+  const missing = await scan(only);
+  assert.deepEqual(missing.stores, []);
+  assert.equal(missing.truncated, true);
+  await writeFile(onlyNote, validNote);
+  const restored = await scan(only);
+  assert.deepEqual(restored.stores.map((store) => [store.rel, store.facts, store.notes]), [["only", 0, 1]]);
+  assert.equal(restored.truncated, false);
 });

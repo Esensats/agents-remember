@@ -898,60 +898,64 @@ export default function (pi: ExtensionAPI) {
     try {
       inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
     } catch {
-      // A malformed revision sidecar never injects a false empty snapshot.
+      // A malformed revision, unreadable marker or store I/O error never
+      // injects a false empty snapshot or moves the baseline.
       clearInjection();
-      return;
     }
     if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
-    reconcileNestedStores(inputs.nested?.stores ?? []);
+    let live = "";
+    let frozen: string | null = null;
+    if (inputs !== undefined) {
+      reconcileNestedStores(inputs.nested?.stores ?? []);
 
-    const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
-    let frozen = ledger.text(key);
-    if (frozen === null) {
-      // Freeze only real content: an empty store leaves nothing at the head to
-      // protect, and its first real snapshot may then appear without waste.
-      if (live !== "") {
-        // If the store advanced between the read and this freeze, tell the
-        // model in the fresh block's header once; the head is not cached yet.
-        let after = inputs.revisions;
-        let header = "";
-        let freshAck: SnapshotRevisions | null = inputs.revisions;
-        try {
-          after = await readCurrentRevisions(resolved.stores, inputs.nested);
-          const suppressed = new Set(inputs.suppressedHintKeys ?? []);
-          const packed = packStaleHintLines(
-            staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) })
-              .filter((line) => !suppressed.has(line.key)),
-            Math.min(240, config.deltaChars),
-          );
-          header = packed.text;
-          freshAck = acknowledgeHintLines(inputs.revisions, inputs.revisions, packed.delivered);
-        } catch {
-          clearInjection();
-          return;
+      live = renderSnapshot(inputs, config, basename(resolved.root)).text;
+      frozen = ledger.text(key);
+      if (frozen === null) {
+        // Freeze only real content: an empty store leaves nothing at the head to
+        // protect, and its first real snapshot may then appear without waste.
+        if (live !== "") {
+          // If the store advanced between the read and this freeze, tell the
+          // model in the fresh block's header once; the head is not cached yet.
+          let after = inputs.revisions;
+          let header = "";
+          let freshAck: SnapshotRevisions | null = inputs.revisions;
+          try {
+            after = await readCurrentRevisions(resolved.stores, inputs.nested);
+            const suppressed = new Set(inputs.suppressedHintKeys ?? []);
+            const packed = packStaleHintLines(
+              staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) })
+                .filter((line) => !suppressed.has(line.key)),
+              Math.min(240, config.deltaChars),
+            );
+            header = packed.text;
+            freshAck = acknowledgeHintLines(inputs.revisions, inputs.revisions, packed.delivered);
+          } catch {
+            clearInjection();
+            return;
+          }
+          if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+          const fresh = header === "" ? live : `${header}\n\n${live}`;
+          ledger.freeze(key, inputs.state, fresh, inputs.global.text);
+          acknowledged = freshAck;
+          acknowledgedGlobalText = null;
+          persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
+          frozen = fresh;
+        } else {
+          acknowledged = null;
+          acknowledgedGlobalText = null;
         }
-        if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
-        const fresh = header === "" ? live : `${header}\n\n${live}`;
-        ledger.freeze(key, inputs.state, fresh, inputs.global.text);
-        acknowledged = freshAck;
-        acknowledgedGlobalText = null;
-        persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
-        frozen = fresh;
+        reminder = "";
+        pending = null;
       } else {
-        acknowledged = null;
-        acknowledgedGlobalText = null;
+        // A legacy persisted frozen entry has no captured revisions; adopt the
+        // current revisions as its baseline on first use, then hint on later moves.
+        if (ledger.snapshotAt(key) === null) {
+          ledger.adoptSnapshotRevisions(key, inputs.revisions);
+          acknowledged = inputs.revisions;
+          acknowledgedGlobalText = null;
+        }
+        setPendingPlan(inputs, composeReminder(inputs));
       }
-      reminder = "";
-      pending = null;
-    } else {
-      // A legacy persisted frozen entry has no captured revisions; adopt the
-      // current revisions as its baseline on first use, then hint on later moves.
-      if (ledger.snapshotAt(key) === null) {
-        ledger.adoptSnapshotRevisions(key, inputs.revisions);
-        acknowledged = inputs.revisions;
-        acknowledgedGlobalText = null;
-      }
-      setPendingPlan(inputs, composeReminder(inputs));
     }
 
     const workspaceId = activeWorkspace ?? ctx.cwd;

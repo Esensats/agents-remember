@@ -185,12 +185,20 @@ export default {
       deltaDelivered: boolean;
     }
 
+    /** Global text for delta comparison; undefined when that read is indeterminate. */
+    const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
+      inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
+        ? undefined
+        : inputs.global.text;
+
     const composeReminder = (
       sessionID: string,
       inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     ): ReminderPlanResult => {
       if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
-      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text });
+      const globalText = deltaGlobalText(inputs);
+      const fullDelta = ledger.delta(sessionID, inputs.state,
+        globalText === undefined ? {} : { globalText });
       const suppressed = new Set(inputs.suppressedHintKeys ?? []);
       const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
         acknowledged: acknowledged.get(sessionID) ?? null,
@@ -198,7 +206,8 @@ export default {
       }).filter((line) => !suppressed.has(line.key));
       const plan = planReminder(
         fullDelta,
-        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text, maxChars }),
+        (maxChars) => ledger.delta(sessionID, inputs.state,
+          globalText === undefined ? { maxChars } : { globalText, maxChars }),
         hints,
         config.deltaChars,
       );
@@ -265,7 +274,9 @@ export default {
             await ctx.session.synthetic({ sessionID: event.sessionID, text: plan.text });
             delivered.set(event.sessionID, plan.text);
             if (plan.deltaDelivered) {
-              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.global.text });
+              const globalText = deltaGlobalText(inputs);
+              ledger.advance(event.sessionID, inputs.state,
+                globalText === undefined ? {} : { globalText });
             }
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               acknowledged.get(event.sessionID), ledger.snapshotAt(event.sessionID), plan.hints,

@@ -267,8 +267,9 @@ async function summarise(child: string, rel: string, dirName: string, maxMemoryB
     notesDir: join(canonicalStoreDir, "notes"),
   };
   // Count only notes the catalogue can actually read, matching memory_read.
+  // A note that exists but is invalid/unreadable is indeterminate, not gone.
   const notesScan = await readNotesWithStatus(paths);
-  const truncated = capped || notesScan.incomplete;
+  const truncated = capped || notesScan.incomplete || notesScan.invalid.length > 0;
   const facts = info === null ? 0 : parseEntries(text).length;
   const notes = notesScan.notes.length;
   // A notes-only store is a real bank; a marker with neither an index file nor

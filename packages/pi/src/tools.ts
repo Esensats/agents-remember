@@ -198,6 +198,7 @@ export async function readNestedConsistent(scan: NestedScan | undefined): Promis
   if (scan === undefined) return { scan: undefined, revisions: {}, observed: {} };
   const revisions: Record<string, number> = {};
   const observed: ObservedBanks = {};
+  let indeterminate = false;
   const results = await Promise.all(scan.stores.map(async (store) => {
     const dir = dirname(store.memoryFile);
     // A cached walk entry can outlive the bank. Recheck its marker before
@@ -237,12 +238,19 @@ export async function readNestedConsistent(scan: NestedScan | undefined): Promis
         (snapshot.invalidNotes?.length ?? 0) === 0 && snapshot.notesIncomplete !== true) {
       return null;
     }
+    if ((snapshot.invalidNotes?.length ?? 0) > 0 || snapshot.notesIncomplete === true) {
+      indeterminate = true;
+    }
     revisions[store.rel] = snapshot.revision;
     observed[dir] = snapshot.revision;
     return { ...store, facts: snapshot.facts.length, notes: snapshot.notes.length };
   }));
   const stores = results.filter((store): store is NonNullable<typeof store> => store !== null);
-  return { scan: { ...scan, stores }, revisions, observed };
+  return {
+    scan: { ...scan, stores, ...(indeterminate ? { truncated: true } : {}) },
+    revisions,
+    observed,
+  };
 }
 
 

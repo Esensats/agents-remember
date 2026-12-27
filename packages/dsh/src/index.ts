@@ -140,7 +140,7 @@ export function apply(ctx: any, config: RememberConfig) {
   const pendingChanges = new Map<string, {
     digest: string;
     state: SnapshotState;
-    globalText: string;
+    globalText?: string;
     hints: StaleHintLine[];
     deltaDelivered: boolean;
   }>();
@@ -182,15 +182,22 @@ export function apply(ctx: any, config: RememberConfig) {
     deltaDelivered: boolean;
   }
 
+  /** Global text for delta comparison; undefined when that read is indeterminate. */
+  const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
+    inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
+      ? undefined
+      : inputs.global.text;
+
   const composeReminder = (
     key: string,
     inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     live: string,
   ): ReminderPlanResult => {
     if (!ledger.has(key)) return { text: "", hints: [], deltaDelivered: false };
+    const globalText = deltaGlobalText(inputs);
     const fullDelta = live === ""
       ? ""
-      : ledger.delta(key, inputs.state, { globalText: inputs.global.text });
+      : ledger.delta(key, inputs.state, globalText === undefined ? {} : { globalText });
     const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(key), {
       acknowledged: acknowledged.get(key) ?? null,
@@ -200,7 +207,8 @@ export function apply(ctx: any, config: RememberConfig) {
       fullDelta,
       (maxChars) => live === ""
         ? ""
-        : ledger.delta(key, inputs.state, { globalText: inputs.global.text, maxChars }),
+        : ledger.delta(key, inputs.state,
+          globalText === undefined ? { maxChars } : { globalText, maxChars }),
       hints,
       config.deltaChars,
     );
@@ -308,7 +316,8 @@ export function apply(ctx: any, config: RememberConfig) {
     const committedChange = pendingChanges.get(key);
     if (committedChange !== undefined && seen.has(committedChange.digest)) {
       if (committedChange.deltaDelivered) {
-        ledger.advance(key, committedChange.state, { globalText: committedChange.globalText });
+        ledger.advance(key, committedChange.state,
+          committedChange.globalText === undefined ? {} : { globalText: committedChange.globalText });
       }
       acknowledged.set(key, acknowledgeHintLines(
         acknowledged.get(key), ledger.snapshotAt(key), committedChange.hints,
@@ -345,7 +354,7 @@ export function apply(ctx: any, config: RememberConfig) {
       pendingChanges.set(key, {
         digest,
         state: inputs.state,
-        globalText: inputs.global.text,
+        globalText: deltaGlobalText(inputs),
         hints: plan.hints,
         deltaDelivered: plan.deltaDelivered,
       });

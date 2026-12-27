@@ -2924,12 +2924,66 @@ describe("reminder discovery safety", () => {
     assert.equal(await f.reminder(), "");
 
     await rm(join(f.cwd, "repos", "petri"), { recursive: true, force: true });
-    const toolCall = f.events.get("tool_call")!;
-    await toolCall(
-      { type: "tool_call", toolCallId: "call-deleted", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "index.ts") } },
-      f.ctx,
-    );
+    await f.toolResult({
+      toolCallId: "call-deleted",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "index.ts") },
+    });
     assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "a deleted cached bank never triggers a read notice");
+  });
+
+  test("nested invalid note headers are indeterminate for indexed and notes-only banks", async (t) => {
+    const noteBody = (description: string, id: string) => validNoteFrontmatter(description, id) + "Body.\n";
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const indexed = join(cwd, "with-index", ".agents", "memory");
+        await mkdir(join(indexed, "notes"), { recursive: true });
+        await writeFile(join(indexed, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+        await writeFile(join(indexed, "MEMORY.md"), "Indexed bank fact.\n");
+        await writeFile(join(indexed, "notes", "valid.md"), noteBody("Indexed note", "bbbb0001"));
+        const notesOnly = join(cwd, "notes-only", ".agents", "memory");
+        await mkdir(join(notesOnly, "notes"), { recursive: true });
+        await writeFile(join(notesOnly, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+        await writeFile(join(notesOnly, "notes", "valid.md"), noteBody("Notes only", "bbbb0002"));
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /- notes-only .* — 0 facts, 1 note/);
+    assert.match(base, /- with-index .* — 1 fact, 1 note/);
+    assert.equal(await f.reminder(), "");
+    const core = await import("@seangle/remember-core");
+    const paths = [
+      join(f.cwd, "with-index", ".agents", "memory", "notes", "valid.md"),
+      join(f.cwd, "notes-only", ".agents", "memory", "notes", "valid.md"),
+    ];
+    const originals = await Promise.all(paths.map((path) => readFile(path, "utf8")));
+    const corrupt = async () => {
+      for (const path of paths) await writeFile(path, "---\nbroken\n---\n");
+    };
+    const restore = async () => {
+      for (let index = 0; index < paths.length; index++) await writeFile(paths[index], originals[index]!);
+    };
+
+    // Cached discovery scan first, so readNestedConsistent must propagate the
+    // indeterminate note read into scan.truncated itself.
+    await corrupt();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "cached nested invalid notes must not report removals or count changes");
+    await restore();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "restoring nested notes must not report additions");
+
+    // A fresh discovery walk must make the same indeterminate assessment.
+    await corrupt();
+    core.invalidateNestedScan();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "fresh nested discovery marks invalid notes incomplete");
+    await restore();
+    core.invalidateNestedScan();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "complete nested scan matches the frozen baseline");
   });
 
   test("an intermediate invalid global note header does not emit global-changed lines", async (t) => {

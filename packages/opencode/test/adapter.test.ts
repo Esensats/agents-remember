@@ -629,6 +629,38 @@ describe("injection", () => {
     assert.match(success(await host.call("memory_status", {})), /nested: 1 bank\(s\) below/);
   });
 
+  test("an intermediate invalid global note header emits no global-changed line", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const noteHeader = (description: string, id: string) => [
+      "---",
+      `description: "${description}"`,
+      `memory-id: "${id}"`,
+      "created-date: 2026-11-01T10:00Z",
+      "last-modified-date: 2026-11-01T10:00Z",
+      "---",
+      "",
+      "",
+    ].join("\n");
+    await mkdir(join(globalDir, "notes"), { recursive: true });
+    await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+    const notePath = join(globalDir, "notes", "global-note.md");
+    await writeFile(notePath, `${noteHeader("Global note title", "cccc0001")}Body.\n`);
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const [first] = await host.inject();
+    assert.match(first.text, /Global note title/);
+    const original = await readFile(notePath, "utf8");
+
+    await writeFile(notePath, "---\nbroken\n---\n");
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "an invalid global note is not a global memory change");
+    await writeFile(notePath, original);
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "restoring the global note does not emit a second change");
+  });
+
   test("injects an empty-store cue before local memory is initialized", async () => {
     const root = await workspace();
     const host = fakeHost(root);
