@@ -201,7 +201,14 @@ test("ledger delta never exceeds maxChars when a global change is included", () 
   for (const maxChars of [900, 320, 220, 150, 80, 20]) {
     const block = ledger.delta("budget", current, { globalText: "after", maxChars });
     assert.ok(block.length <= maxChars, `${maxChars}: got ${block.length}`);
-    if (block !== "") assert.match(block, /global memory changed/);
+    if (block !== "") {
+      assert.ok(
+        /global memory changed|call memory_read/.test(block),
+        `${maxChars}: ${block}`,
+      );
+      // A read fallback or omission footer already covers both scopes.
+      if (/call memory_read/.test(block)) assert.doesNotMatch(block, /global memory changed/);
+    }
   }
 });
 

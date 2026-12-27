@@ -184,10 +184,11 @@ export default {
     ): ReminderPlanResult => {
       if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
       const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text });
+      const suppressed = new Set(inputs.suppressedHintKeys ?? []);
       const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
         acknowledged: acknowledged.get(sessionID) ?? null,
         maxLineChars: Math.min(240, config.deltaChars),
-      });
+      }).filter((line) => !suppressed.has(line.key));
       const plan = planReminder(
         fullDelta,
         (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text, maxChars }),
@@ -233,8 +234,10 @@ export default {
             // If the store moved between the read and this freeze, the fresh
             // block carries one header hint; its head is not cached yet.
             const after = await readCurrentRevisions(stores, inputs.nested);
+            const suppressed = new Set(inputs.suppressedHintKeys ?? []);
             const packed = packStaleHintLines(
-              staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) }),
+              staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) })
+                .filter((line) => !suppressed.has(line.key)),
               Math.min(240, config.deltaChars),
             );
             const header = packed.text;

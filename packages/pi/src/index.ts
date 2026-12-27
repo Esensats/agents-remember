@@ -264,7 +264,8 @@ export default function (pi: ExtensionAPI) {
   let pending: {
     state: SnapshotState;
     globalText: string;
-    hints: StaleHintLine[];
+    /** Every pending hint line, so the plan can be re-rendered around nested notices. */
+    allHints: StaleHintLine[];
     deltaDelivered: boolean;
   } | null = null;
   /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
@@ -307,9 +308,6 @@ export default function (pi: ExtensionAPI) {
     nestedAnnounced.clear();
     nestedReadDirs.clear();
   };
-
-  /** The notices, oldest first, as one block; `""` when there are none. */
-  const nestedBlock = (): string => [...nestedNotices.values()].join("\n\n");
 
   /** Persist per-workspace session suppression; best effort like frozen entries. */
   const persistSuppression = (): void => {
@@ -681,35 +679,45 @@ export default function (pi: ExtensionAPI) {
   interface ReminderPlanResult {
     text: string;
     hints: StaleHintLine[];
+    allHints: StaleHintLine[];
     deltaDelivered: boolean;
   }
 
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
-  const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
-    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], deltaDelivered: false };
-    const globalSeen = acknowledgedGlobalText !== null && acknowledgedGlobalText === inputs.global.text;
-    const deltaAt = (maxChars?: number): string => {
-      if (globalSeen) {
-        return maxChars === undefined
-          ? ledger.delta(sessionKey, inputs.state)
-          : ledger.delta(sessionKey, inputs.state, { maxChars });
-      }
+  const deltaForState = (
+    session: string,
+    state: SnapshotState,
+    globalText: string,
+    maxChars?: number,
+  ): string => {
+    const globalSeen = acknowledgedGlobalText !== null && acknowledgedGlobalText === globalText;
+    if (globalSeen) {
       return maxChars === undefined
-        ? ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text })
-        : ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text, maxChars });
-    };
+        ? ledger.delta(session, state)
+        : ledger.delta(session, state, { maxChars });
+    }
+    return maxChars === undefined
+      ? ledger.delta(session, state, { globalText })
+      : ledger.delta(session, state, { globalText, maxChars });
+  };
+
+  const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
+    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], allHints: [], deltaDelivered: false };
+    const deltaAt = (maxChars?: number): string =>
+      deltaForState(sessionKey, inputs.state, inputs.global.text, maxChars);
     const fullDelta = deltaAt();
+    const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
       acknowledged,
       maxLineChars: Math.min(240, config.deltaChars),
-    });
+    }).filter((line) => !suppressed.has(line.key));
     const plan = planReminder(
       fullDelta,
       (maxChars) => deltaAt(maxChars),
       hints,
       config.deltaChars,
     );
-    return { text: plan.text, hints: plan.deliveredHints, deltaDelivered: plan.deltaDelivered };
+    return { text: plan.text, hints: plan.deliveredHints, allHints: hints, deltaDelivered: plan.deltaDelivered };
   };
 
   /** Remember what plan the live state produced, so delivery advances to it. */
@@ -717,7 +725,12 @@ export default function (pi: ExtensionAPI) {
     reminder = plan.text;
     pending = reminder === ""
       ? null
-      : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+      : {
+        state: inputs.state,
+        globalText: inputs.global.text,
+        allHints: plan.allHints,
+        deltaDelivered: plan.deltaDelivered,
+      };
   };
 
   /** Recompute the change block after a memory write, so the next request is current. */
@@ -871,8 +884,10 @@ export default function (pi: ExtensionAPI) {
         let freshAck: SnapshotRevisions | null = inputs.revisions;
         try {
           after = await readCurrentRevisions(resolved.stores, inputs.nested);
+          const suppressed = new Set(inputs.suppressedHintKeys ?? []);
           const packed = packStaleHintLines(
-            staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) }),
+            staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) })
+              .filter((line) => !suppressed.has(line.key)),
             Math.min(240, config.deltaChars),
           );
           header = packed.text;
@@ -953,7 +968,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("context_with_system", async (event, ctx) => {
     if (!config.autoInject) return;
     let planText = reminder;
-    let planHints = pending?.hints ?? [];
+    let planAllHints = pending?.allHints ?? [];
     let planDeltaDelivered = pending?.deltaDelivered ?? false;
     let deliveryState: SnapshotState | null = pending?.state ?? null;
     let deliveryGlobalText: string | null = pending?.globalText ?? null;
@@ -961,7 +976,7 @@ export default function (pi: ExtensionAPI) {
     let superseded = false;
     const dropPreparedPlan = (): void => {
       planText = "";
-      planHints = [];
+      planAllHints = [];
       planDeltaDelivered = false;
       deliveryState = null;
       deliveryGlobalText = null;
@@ -985,7 +1000,7 @@ export default function (pi: ExtensionAPI) {
             const entered = enterContext(base, resolved.root);
             if (entered.changed && config.autoInject) restoreSuppression(ctx);
             planText = "";
-            planHints = [];
+            planAllHints = [];
             planDeltaDelivered = false;
             deliveryState = null;
             deliveryGlobalText = null;
@@ -999,7 +1014,7 @@ export default function (pi: ExtensionAPI) {
             if (token === operationSeq && life === lifecycle && key === sessionKey) {
               const plan = composeReminder(inputs);
               planText = plan.text;
-              planHints = plan.hints;
+              planAllHints = plan.allHints;
               planDeltaDelivered = plan.deltaDelivered;
               deliveryState = planText === "" ? null : inputs.state;
               deliveryGlobalText = planText === "" ? null : inputs.global.text;
@@ -1015,10 +1030,58 @@ export default function (pi: ExtensionAPI) {
         if (token !== operationSeq || base !== baseSessionKey) dropPreparedPlan();
       }
     }
-    const notices = nestedBlock();
-    const block = [notices, pendingNotice, planText].filter((part) => part.trim().length > 0).join("\n\n");
+    const budget = config.deltaChars;
+    const joinBlocks = (parts: readonly string[]): string =>
+      parts.filter((part) => part.trim().length > 0).join("\n\n");
+    const notices = [...nestedNotices.entries()];
+    let block = "";
+    let deliveredHints: StaleHintLine[] = [];
+    let deltaDelivered = false;
+    let deliveredNoticeCount = 0;
+    let pendingNoticeDelivered = false;
+    if (planText !== "" && deliveryState !== null) {
+      const planAt = (limit: number) => planReminder(
+        deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? ""),
+        (maxChars) => deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? "", maxChars),
+        planAllHints,
+        limit,
+      );
+      // Prefer keeping all whole nested notices and re-rendering the delta in
+      // the space left. Drop trailing notices only when the delta needs the room.
+      for (let count = notices.length; count >= 0; count--) {
+        const fixed = joinBlocks([...notices.slice(0, count).map(([, text]) => text), pendingNotice]);
+        const remaining = budget - fixed.length - (fixed === "" ? 0 : 2);
+        if (remaining <= 0) continue;
+        const plan = planAt(remaining);
+        if (plan.text === "") continue;
+        const candidate = joinBlocks([fixed, plan.text]);
+        if (candidate.length <= budget) {
+          block = candidate;
+          deliveredHints = plan.deliveredHints;
+          deltaDelivered = plan.deltaDelivered;
+          deliveredNoticeCount = count;
+          pendingNoticeDelivered = pendingNotice.trim().length > 0;
+          break;
+        }
+      }
+    } else {
+      // Notices and a non-delta prefix (for example a migration notice) still
+      // share the message budget; whole notice blocks only.
+      for (let count = notices.length; count >= 0; count--) {
+        const candidate = joinBlocks([
+          ...notices.slice(0, count).map(([, text]) => text), pendingNotice, planText,
+        ]);
+        if (candidate === "") continue;
+        if (candidate.length <= budget) {
+          block = candidate;
+          deliveredNoticeCount = count;
+          pendingNoticeDelivered = pendingNotice.trim().length > 0;
+          break;
+        }
+      }
+    }
     if (!block) {
-      if (!superseded && (reconciled || pending !== null || reminder !== "")) {
+      if (!superseded && planText === "" && (reconciled || pending !== null || reminder !== "")) {
         pending = null;
         reminder = "";
       }
@@ -1026,17 +1089,17 @@ export default function (pi: ExtensionAPI) {
     }
     // Every notice in this delivered block is now covered for the session.
     let persistNeeded = false;
-    for (const rel of nestedNotices.keys()) {
+    for (const [rel] of notices.slice(0, deliveredNoticeCount)) {
       nestedSettled.add(rel);
       if (!nestedCovered.has(rel)) {
         nestedCovered.add(rel);
         persistNeeded = true;
       }
+      // Nested-bank notices are one-shot: the bytes just delivered belong to the
+      // conversation, so later requests carry only newer notices or changes.
+      nestedNotices.delete(rel);
     }
-    // Nested-bank notices are one-shot: the bytes just delivered belong to the
-    // conversation, so later requests carry only newer notices or changes.
-    if (notices !== "") nestedNotices.clear();
-    if (pendingNotice.trim().length > 0) {
+    if (pendingNoticeDelivered) {
       migrationOfferSuppressed = true;
       pendingNotice = "";
       persistNeeded = true;
@@ -1058,14 +1121,14 @@ export default function (pi: ExtensionAPI) {
     ];
     if (!superseded) {
       if (planText !== "" && sessionKey !== "") {
-        if (planDeltaDelivered && deliveryState !== null) {
+        if ((deltaDelivered || planDeltaDelivered) && deliveryState !== null) {
           ledger.advance(
             sessionKey,
             deliveryState,
             deliveryGlobalText === null ? {} : { globalText: deliveryGlobalText },
           );
         }
-        acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), planHints);
+        acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), deliveredHints);
       }
       pending = null;
       // The block, whether a delta or a one-shot migration offer, goes out once.

@@ -278,3 +278,17 @@ test("format: maxStores limits the listed lines", () => {
   const text = formatNestedStores({ stores, visited: 3, truncated: false, ms: 1 }, { maxChars: 600, maxStores: 2 });
   assert.equal(text.split("\n").filter((line) => line.startsWith("- ")).length, 2);
 });
+
+test("discover: a linked .agents directory shares one physical bank with its target", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "a"), ["linked fact"], ["2026-11-01-note.md"]);
+  await bank(join(at, "b"), ["target fact"], ["2026-11-01-note.md"]);
+  await rm(join(at, "a", ".agents"), { recursive: true, force: true });
+  await symlink(join(at, "b", ".agents"), join(at, "a", ".agents"), "dir");
+  const found = await scan(at);
+  assert.equal(found.stores.length, 1, JSON.stringify(found.stores));
+  assert.equal(found.stores[0].rel, "a");
+  assert.equal(found.stores[0].memoryFile, join(at, "b", ".agents", "memory", "MEMORY.md"));
+  assert.equal(found.stores[0].facts, 1);
+  assert.equal(found.stores[0].notes, 1);
+});
