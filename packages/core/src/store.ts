@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { chmod, link, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, isAbsolute, relative, resolve, sep } from "node:path";
-import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
+import { minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
 import { factTooLong, normalizeFact, rawFactTooLong, tokenize } from "./text.ts";
 import {
   readStoreRevision, storeHasPendingMutation, withStoreMutation,
@@ -560,36 +560,91 @@ export function noteEntry(rel: string, metadata: NoteMetadata): MemoryEntry {
   return { meta: `<!-- ${metadata.created} [${metadata.id}] -->`, line: `#note [[${rel}]] ${metadata.description}` };
 }
 
-/** Discover only note metadata. Bodies are read only by explicit reads, updates and search. */
-export async function readNotes(store: StorePaths): Promise<NoteRecord[]> {
-  if (!existsSync(store.notesDir)) return [];
-  const notes: NoteRecord[] = [];
+export interface NotesScan {
+  /** Every valid note, once each. */
+  notes: NoteRecord[];
+  /** Existing note paths whose header is invalid or could not be read. */
+  invalid: string[];
+  /** True when part of the notes tree could not be enumerated. */
+  incomplete: boolean;
+}
+
+/**
+ * Discover only note metadata, reporting note paths that exist but cannot be
+ * used in this read. A malformed or temporarily unreadable note is not an
+ * absent note: callers that compare snapshots must not turn it into a deletion,
+ * while other facts and notes stay readable.
+ */
+export async function readNotesWithStatus(store: StorePaths): Promise<NotesScan> {
+  const result: NotesScan = { notes: [], invalid: [], incomplete: false };
+  if (!existsSync(store.notesDir)) return result;
+  // An externally linked notes directory is not part of this store.
+  let notesInfo;
+  try {
+    notesInfo = lstatSync(store.notesDir);
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return result;
+    result.incomplete = true;
+    return result;
+  }
+  if (notesInfo.isSymbolicLink() || !notesInfo.isDirectory()) return result;
+  let realNotesDir: string;
+  let realStoreDir: string;
+  try {
+    realNotesDir = realpathSync(store.notesDir);
+    realStoreDir = realpathSync(store.dir);
+  } catch {
+    result.incomplete = true;
+    return result;
+  }
+  if (!realNotesDir.startsWith(realStoreDir + sep)) return result;
   const stores = { local: store, global: store };
   async function walk(directory: string): Promise<void> {
-    for (const child of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      result.incomplete = true;
+      return;
+    }
+    for (const child of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       const path = join(directory, child.name);
       // Do not traverse symlink directories. resolveNotePath also excludes escaped files.
-      if (child.isDirectory()) await walk(path);
-      else if (child.isFile() && child.name.endsWith(".md")) {
-        const rel = relative(store.dir, path).split(sep).join("/");
-        const resolved = resolveNotePath(stores, rel, [store.scope]);
-        if (resolved.status === "error" || !resolved.absPath.startsWith(realpathSync(store.notesDir) + sep)) continue;
-        let metadata;
-        try {
-          metadata = await readNoteHeader(resolved.absPath);
-        } catch (error) {
-          // One malformed note must not hide valid facts or block unrelated writes.
-          if (error instanceof InvalidNoteError) continue;
-          throw error;
-        }
-        if (metadata) notes.push({ entry: noteEntry(rel, metadata), rel, path: resolved.absPath, metadata });
+      if (child.isDirectory()) {
+        await walk(path);
+        continue;
       }
+      if (!child.isFile() || !child.name.endsWith(".md")) continue;
+      const rel = relative(store.dir, path).split(sep).join("/");
+      let resolved;
+      try {
+        resolved = resolveNotePath(stores, rel, [store.scope]);
+      } catch {
+        result.incomplete = true;
+        continue;
+      }
+      if (resolved.status === "error" || !resolved.absPath.startsWith(realNotesDir + sep)) continue;
+      let metadata;
+      try {
+        metadata = await readNoteHeader(resolved.absPath);
+      } catch {
+        // One malformed or unreadable note must not hide valid facts or block
+        // unrelated writes. Record the path as indeterminate instead.
+        result.invalid.push(rel);
+        continue;
+      }
+      if (metadata) result.notes.push({ entry: noteEntry(rel, metadata), rel, path: resolved.absPath, metadata });
+      else result.invalid.push(rel);
     }
   }
-  // An externally linked notes directory is not part of this store.
-  if (lstatSync(store.notesDir).isSymbolicLink() || !realpathSync(store.notesDir).startsWith(realpathSync(store.dir) + sep)) return [];
   await walk(store.notesDir);
-  return notes;
+  result.invalid.sort();
+  return result;
+}
+
+/** Discover only note metadata. Bodies are read only by explicit reads, updates and search. */
+export async function readNotes(store: StorePaths): Promise<NoteRecord[]> {
+  return (await readNotesWithStatus(store)).notes;
 }
 
 /** A derived catalogue, never persisted back into MEMORY.md. */
@@ -604,12 +659,17 @@ export interface Catalogue {
   facts: MemoryEntry[];
   /** Every valid note, once each. */
   notes: NoteRecord[];
+  /** Existing note paths that could not be validated in this read. */
+  invalidNotes?: string[];
+  /** True when part of the notes tree could not be enumerated. */
+  notesIncomplete?: boolean;
 }
 
 export async function readCatalogueWithEntries(store: StorePaths): Promise<Catalogue> {
   const factsText = await readMemoryText(store);
   const facts = parseEntries(factsText);
-  const notes = await readNotes(store);
+  const scan = await readNotesWithStatus(store);
+  const notes = scan.notes;
   const refs = new Set(facts.map(noteReference).filter((rel) => rel !== null));
   const derived = notes.filter((note) => !refs.has(note.rel));
   const catalogue = serializeEntries(derived.map((note) => ({ ...note.entry,
@@ -618,6 +678,8 @@ export async function readCatalogueWithEntries(store: StorePaths): Promise<Catal
     text: factsText + (factsText && catalogue && !factsText.endsWith("\n") ? "\n" : "") + catalogue,
     facts,
     notes,
+    ...(scan.invalid.length > 0 ? { invalidNotes: scan.invalid } : {}),
+    ...(scan.incomplete ? { notesIncomplete: true } : {}),
   };
 }
 
@@ -627,6 +689,8 @@ export interface StoreSnapshot {
   text: string;
   facts: MemoryEntry[];
   notes: NoteRecord[];
+  invalidNotes?: string[];
+  notesIncomplete?: boolean;
 }
 
 /**
@@ -651,7 +715,14 @@ export async function readStoreSnapshot(
     const pending = pendingBefore || pendingAfter;
     if (pending) pendingSeen = true;
     if (!pending && before === after && after === final) {
-      return { revision: final, text: catalogue.text, facts: catalogue.facts, notes: catalogue.notes };
+      return {
+        revision: final,
+        text: catalogue.text,
+        facts: catalogue.facts,
+        notes: catalogue.notes,
+        ...(catalogue.invalidNotes === undefined ? {} : { invalidNotes: catalogue.invalidNotes }),
+        ...(catalogue.notesIncomplete === true ? { notesIncomplete: true } : {}),
+      };
     }
     if (attempt >= maxAttempts) {
       if (pendingSeen) {

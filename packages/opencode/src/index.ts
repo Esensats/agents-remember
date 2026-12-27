@@ -6,6 +6,7 @@ import {
   EMPTY_SNAPSHOT_TEXT,
   SNAPSHOT_OVERFLOW_TEXT,
   packStaleHintLines,
+  invalidateNestedScan,
   planReminder,
   SnapshotLedger,
   staleHintLines,
@@ -72,6 +73,10 @@ export default {
     const config = loadConfig(ctx.options);
     const migrationNotice = createMigrationNotice();
     const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
+    const mutating = new Set([
+      "memory_init", "memory_write", "memory_store", "memory_update",
+      "memory_forget", "memory_restore", "memory_migrate",
+    ]);
     const ledger = new SnapshotLedger({ maxChars: config.deltaChars, maxSessions: 16 });
     /** Reminders already handed to a session, so a change is delivered once. */
     const delivered = new Map<string, string>();
@@ -114,6 +119,7 @@ export default {
           execute: async (args, toolCtx) => {
             try {
               const result = await spec.execute(args as never, { sessionID: toolCtx.sessionID, signal: toolCtx.signal });
+              if (result.isError !== true && mutating.has(spec.name)) invalidateNestedScan();
               if (result.isError !== true && readClearing.has(spec.name)) {
                 try {
                   const cwd = await cwdOf(toolCtx.sessionID);
@@ -156,6 +162,7 @@ export default {
               const detection = await detectForWorkspace(resolved.root, config);
               if (!detection) return reply(`No legacy memory store found for ${resolved.root}.`);
               const report = await migrate({ source: detection.source, target: detection.target });
+              invalidateNestedScan();
               return reply(formatReport(report));
             } catch (error) {
               return reply(`Migration refused: ${(error as Error).message}`);

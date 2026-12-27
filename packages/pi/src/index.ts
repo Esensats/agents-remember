@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   acknowledgeHintLines,
   advertiseRoot,
+  CURRENT_VERSION,
   describeCounts,
   EMPTY_SNAPSHOT_TEXT,
   SNAPSHOT_OVERFLOW_TEXT,
@@ -28,6 +29,7 @@ import {
   acknowledgeObserved,
   detectForWorkspace,
   formatReport,
+  nestedFor,
   readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
@@ -263,7 +265,7 @@ export default function (pi: ExtensionAPI) {
   /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
   let pending: {
     state: SnapshotState;
-    globalText: string;
+    globalText?: string;
     /** Every pending hint line, so the plan can be re-rendered around nested notices. */
     allHints: StaleHintLine[];
   } | null = null;
@@ -585,6 +587,28 @@ export default function (pi: ExtensionAPI) {
    * notice was already delivered. A nested bank is invisible otherwise: the
    * snapshot only lists its path and counts.
    */
+  /** Re-read the nested scan (cached until TTL or invalidation) and keep only live banks. */
+  const liveNestedStores = async (cwd: string): Promise<NestedStore[]> => {
+    if (!config.nested) return [];
+    try {
+      const resolved = await storesFor(cwd, config);
+      if (resolved.status !== "resolved") return [];
+      const scan = await nestedFor(resolved.root, config);
+      if (scan === undefined) return [];
+      const alive: NestedStore[] = [];
+      for (const store of scan.stores) {
+        try {
+          if (await readStoreVersion({ dir: dirname(store.memoryFile) }) === CURRENT_VERSION) alive.push(store);
+        } catch {
+          // An unreadable or replaced bank is not a notice target.
+        }
+      }
+      return alive;
+    } catch {
+      return [];
+    }
+  };
+
   const noteTouchedBanks = async (
     toolName: string,
     input: Record<string, unknown>,
@@ -626,6 +650,13 @@ export default function (pi: ExtensionAPI) {
       const cwd = typeof context?.cwd === "string" ? context.cwd
         : typeof record.cwd === "string" ? record.cwd
         : process.cwd();
+      // A long tool loop can outlive the discovery TTL or the old bank list.
+      if (config.nested) {
+        nestedStores = await liveNestedStores(cwd);
+        for (const rel of [...nestedNotices.keys()]) {
+          if (!nestedStores.some((store) => store.rel === rel)) nestedNotices.delete(rel);
+        }
+      }
       await noteTouchedBanks(record.toolName ?? "", record.input ?? {}, cwd);
     } catch {
       // Advisory only: never affect a tool result.
@@ -681,13 +712,20 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
+  /** Global text for delta comparison; undefined when that read is indeterminate. */
+  const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
+    inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
+      ? undefined
+      : inputs.global.text;
+
   const deltaForState = (
     session: string,
     state: SnapshotState,
-    globalText: string,
+    globalText: string | undefined,
     maxChars?: number,
   ): string => {
-    const globalSeen = acknowledgedGlobalText !== null && acknowledgedGlobalText === globalText;
+    const globalSeen = globalText === undefined ||
+      (acknowledgedGlobalText !== null && acknowledgedGlobalText === globalText);
     if (globalSeen) {
       return maxChars === undefined
         ? ledger.delta(session, state)
@@ -701,7 +739,7 @@ export default function (pi: ExtensionAPI) {
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
     if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", allHints: [] };
     const deltaAt = (maxChars?: number): string =>
-      deltaForState(sessionKey, inputs.state, inputs.global.text, maxChars);
+      deltaForState(sessionKey, inputs.state, deltaGlobalText(inputs), maxChars);
     const fullDelta = deltaAt();
     const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
@@ -724,7 +762,7 @@ export default function (pi: ExtensionAPI) {
       ? null
       : {
         state: inputs.state,
-        globalText: inputs.global.text,
+        globalText: deltaGlobalText(inputs),
         allHints: plan.allHints,
       };
   };
@@ -856,7 +894,7 @@ export default function (pi: ExtensionAPI) {
       clearInjection();
       return;
     }
-    let inputs: Awaited<ReturnType<typeof readSnapshotInputs>>;
+    let inputs: Awaited<ReturnType<typeof readSnapshotInputs>> | undefined;
     try {
       inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
     } catch {
@@ -928,18 +966,20 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // A workspace with no store at all still needs a cue: otherwise the only
-    // sign that memory exists is a tool schema, and a fresh workspace is exactly
-    // where a first fact would be worth writing. An unreadable store is not
-    // empty, so it never gets this line.
-    const storeAbsent = !existsSync(resolved.stores.local.memoryFile);
-    const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
-      inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
-      (inputs.nested?.stores.length ?? 0) > 0;
-    const cue = hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
-    const text = frozen ?? (live === "" ? cue : "");
-    if (text) event.systemPromptOptions.sections[SNAPSHOT_SECTION] = text;
-    else delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
+    if (inputs !== undefined) {
+      // A workspace with no store at all still needs a cue: otherwise the only
+      // sign that memory exists is a tool schema, and a fresh workspace is exactly
+      // where a first fact would be worth writing. An unreadable store is not
+      // empty, so it never gets this line.
+      const storeAbsent = !existsSync(resolved.stores.local.memoryFile);
+      const hasContent = inputs.local.facts.length > 0 || inputs.local.notes.length > 0 ||
+        inputs.global.facts.length > 0 || inputs.global.notes.length > 0 ||
+        (inputs.nested?.stores.length ?? 0) > 0;
+      const cue = hasContent ? SNAPSHOT_OVERFLOW_TEXT : storeAbsent ? EMPTY_SNAPSHOT_TEXT : "";
+      const text = frozen ?? (live === "" ? cue : "");
+      if (text) event.systemPromptOptions.sections[SNAPSHOT_SECTION] = text;
+      else delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
+    }
   });
 
   /**
@@ -966,7 +1006,7 @@ export default function (pi: ExtensionAPI) {
     let planText = reminder;
     let planAllHints = pending?.allHints ?? [];
     let deliveryState: SnapshotState | null = pending?.state ?? null;
-    let deliveryGlobalText: string | null = pending?.globalText ?? null;
+    let deliveryGlobalText: string | null | undefined = pending?.globalText ?? null;
     let reconciled = false;
     let superseded = false;
     const dropPreparedPlan = (): void => {
@@ -1009,7 +1049,7 @@ export default function (pi: ExtensionAPI) {
               planText = plan.text;
               planAllHints = plan.allHints;
               deliveryState = planText === "" ? null : inputs.state;
-              deliveryGlobalText = planText === "" ? null : inputs.global.text;
+              deliveryGlobalText = planText === "" ? null : deltaGlobalText(inputs);
               reconciled = true;
             } else {
               dropPreparedPlan();
@@ -1033,8 +1073,8 @@ export default function (pi: ExtensionAPI) {
     let pendingNoticeDelivered = false;
     if (planText !== "" && deliveryState !== null) {
       const planAt = (limit: number) => planReminder(
-        deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? ""),
-        (maxChars) => deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? "", maxChars),
+        deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? undefined),
+        (maxChars) => deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? undefined, maxChars),
         planAllHints,
         limit,
       );
@@ -1117,7 +1157,7 @@ export default function (pi: ExtensionAPI) {
           ledger.advance(
             sessionKey,
             deliveryState,
-            deliveryGlobalText === null ? {} : { globalText: deliveryGlobalText },
+            deliveryGlobalText == null ? {} : { globalText: deliveryGlobalText },
           );
         }
         acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), deliveredHints);

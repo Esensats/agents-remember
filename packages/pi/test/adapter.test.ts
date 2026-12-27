@@ -1065,7 +1065,8 @@ describe("prompt injection", () => {
           join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"),
           "<!-- 2026-11-01T10:00:00Z [abcdabcd] -->\nThe petri dish uses a fixed seed.\n",
         );
-        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "notes", "2026-11-01-run.md"), "body\n");
+        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "notes", "2026-11-01-run.md"),
+          validNoteFrontmatter("Petri run note", "bbbb0001") + "body\n");
       },
     });
     await f.start();
@@ -2803,5 +2804,156 @@ describe("session workspace and reminder robustness", () => {
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
     assert.equal(await f.reminder(), "", "the read acknowledgement persists across resume");
+  });
+});
+
+
+describe("reminder discovery safety", () => {
+  test("transient unreadable markers keep the frozen baseline and never report removals or additions", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    success(await f.call("memory_write", { content: "Local baseline fact." }));
+    success(await f.call("memory_write", { scope: "global", content: "Global baseline fact." }));
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Local baseline fact\./);
+    assert.match(base, /Global baseline fact\./);
+    assert.equal(await f.reminder(), "");
+
+    const localMarker = join(memoryDir(f.cwd), "remember.json");
+    await writeFile(localMarker, "not json\n");
+    assert.equal((await f.prompt()).remember, undefined);
+    assert.equal(await f.reminder(), "");
+    await writeFile(localMarker, JSON.stringify({ version: 1 }) + "\n");
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "a transient local read error is not a removal followed by an addition");
+
+    const globalMarker = join(f.globalDir, "remember.json");
+    await writeFile(globalMarker, "not json\n");
+    assert.equal((await f.prompt()).remember, undefined);
+    assert.equal(await f.reminder(), "");
+    await writeFile(globalMarker, JSON.stringify({ version: 1 }) + "\n");
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "a transient global read error does not repeat the global-changed line");
+  });
+
+  test("a failed initial read does not freeze another scope's content as an empty baseline", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd, globalDir }) => {
+        await mkdir(memoryDir(cwd), { recursive: true });
+        await writeFile(memoryFile(cwd), "Local fact in an unmarked store.\n");
+        await mkdir(globalDir, { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+        await writeFile(join(globalDir, "MEMORY.md"), "Global fact visible.\n");
+      },
+    });
+    await f.start();
+    assert.equal((await f.prompt()).remember, undefined);
+    await writeFile(join(memoryDir(f.cwd), "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+    const live = await f.prompt();
+    assert.match(live.remember ?? "", /Global fact visible\./);
+    assert.match(live.remember ?? "", /Local fact in an unmarked store\./);
+    assert.equal(await f.reminder(), "", "the fresh freeze starts from a complete read");
+  });
+
+  test("an intermediate invalid note header is neither a removal nor a later addition", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    success(await f.call("memory_write", { content: "Fact with a note." }));
+    const stored = await f.call("memory_store", { title: "Stable note", content: "Body.", slug: "stable-note" });
+    const rel = notePath(stored);
+    const abs = join(memoryDir(f.cwd), rel);
+    const original = await readFile(abs, "utf8");
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Stable note/);
+    assert.equal(await f.reminder(), "");
+
+    await writeFile(abs, "---\ndescription: broken\n---\nbody\n");
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "an invalid header is indeterminate, not note deletion");
+    await writeFile(abs, original);
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "restoring the note is not reported as an addition");
+  });
+
+  test("a truncated nested scan is not a definitive removal and recovers without additions", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await mkdir(join(cwd, "api", ".agents", "memory"), { recursive: true });
+        await writeFile(join(cwd, "api", ".agents", "memory", "remember.json"), '{"version":1}\n');
+        await writeFile(join(cwd, "api", ".agents", "memory", "MEMORY.md"), "Api fact.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /- api \(.+\) — 1 fact, 0 notes/);
+    assert.equal(await f.reminder(), "");
+    const core = await import("@seangle/remember-core");
+
+    for (let index = 0; index < 256; index++) {
+      await mkdir(join(f.cwd, `z${String(index).padStart(3, "0")}`));
+    }
+    core.invalidateNestedScan();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "a truncated scan must not report the unchanged api bank as removed");
+
+    await rm(join(f.cwd, "z000"), { recursive: true, force: true });
+    core.invalidateNestedScan();
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "a complete scan matches the frozen inventory without reopening api");
+  });
+
+  test("a nested child mutation invalidates discovery immediately, and a deleted bank is not noticed", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const dir = join(cwd, "repos", "petri", ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(dir, "MEMORY.md"), "Petri fact one.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    await f.prompt();
+    assert.equal(await f.reminder(), "");
+
+    success(await f.call("memory_write", { root: "repos/petri", content: "Petri fact two." }));
+    const reminder = await f.reminder();
+    assert.match(reminder, /nested repos\/petri/);
+    assert.match(reminder, /2 facts/);
+    assert.equal(await f.reminder(), "");
+
+    await rm(join(f.cwd, "repos", "petri"), { recursive: true, force: true });
+    const toolCall = f.events.get("tool_call")!;
+    await toolCall(
+      { type: "tool_call", toolCallId: "call-deleted", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "index.ts") } },
+      f.ctx,
+    );
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "a deleted cached bank never triggers a read notice");
+  });
+
+  test("an intermediate invalid global note header does not emit global-changed lines", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ globalDir }) => {
+        await mkdir(join(globalDir, "notes"), { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+        await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+        await writeFile(join(globalDir, "notes", "global-note.md"),
+          validNoteFrontmatter("Global note title", "cccc0001") + "Body.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Global note title/);
+    assert.equal(await f.reminder(), "");
+    const abs = join(f.globalDir, "notes", "global-note.md");
+    const original = await readFile(abs, "utf8");
+    await writeFile(abs, "---\nbroken\n---\n");
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "an invalid global note is not a global memory change");
+    await writeFile(abs, original);
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "restoring the global note does not repeat the global-changed line");
   });
 });

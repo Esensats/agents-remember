@@ -19,7 +19,18 @@ async function bank(workspace: string, facts: string[] = [], notes: string[] = [
   await writeFile(join(memory, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
   if (notes.length > 0) {
     await mkdir(join(memory, "notes"), { recursive: true });
-    for (const note of notes) await writeFile(join(memory, "notes", note), "# note\n");
+    for (const [index, note] of notes.entries()) {
+      await writeFile(join(memory, "notes", note), [
+        "---",
+        "description: \"Test note\"",
+        `memory-id: "bbbb${String(index + 1).padStart(4, "0")}"`,
+        "created-date: 2026-11-01T10:00Z",
+        "last-modified-date: 2026-11-01T10:00Z",
+        "---",
+        "# note",
+        "",
+      ].join("\n"));
+    }
   }
 }
 
@@ -291,4 +302,103 @@ test("discover: a linked .agents directory shares one physical bank with its tar
   assert.equal(found.stores[0].memoryFile, join(at, "b", ".agents", "memory", "MEMORY.md"));
   assert.equal(found.stores[0].facts, 1);
   assert.equal(found.stores[0].notes, 1);
+});
+
+
+test("discover: notes match the catalogue: invalid markdown, directories and links are not counted", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "child"), ["one fact"]);
+  const memory = join(at, "child", ".agents", "memory");
+  await mkdir(join(memory, "notes", "looks-like.md"), { recursive: true });
+  await writeFile(join(memory, "notes", "oops.md"), "not frontmatter\n");
+  await symlink(join(at, "outside.md"), join(memory, "notes", "linked.md"));
+
+  const before = await scan(at);
+  assert.equal(before.stores.length, 1);
+  assert.deepEqual([before.stores[0].facts, before.stores[0].notes], [1, 0]);
+
+  await writeFile(join(memory, "notes", "real.md"), [
+    "---",
+    "description: \"Real note\"",
+    "memory-id: abcd1234",
+    "created-date: 2026-11-01T10:00Z",
+    "last-modified-date: 2026-11-01T10:00Z",
+    "---",
+    "Body.",
+    "",
+  ].join("\n"));
+  const after = await scan(at);
+  assert.deepEqual([after.stores[0].facts, after.stores[0].notes], [1, 1]);
+});
+
+test("discover: a notes-only bank without MEMORY.md is found and readable", async (t) => {
+  const at = await root(t);
+  const memory = join(at, "notes-only", ".agents", "memory");
+  await mkdir(join(memory, "notes"), { recursive: true });
+  await writeFile(join(memory, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
+  await writeFile(join(memory, "notes", "migrated.md"), [
+    "---",
+    "description: \"Migrated note\"",
+    "memory-id: feedbeef",
+    "created-date: 2026-11-01T10:00Z",
+    "last-modified-date: 2026-11-01T10:00Z",
+    "---",
+    "Notes-only migration.",
+    "",
+  ].join("\n"));
+
+  const found = await scan(at);
+  assert.deepEqual(found.stores.map((store) => [store.rel, store.facts, store.notes, store.bytes]), [
+    ["notes-only", 0, 1, 0],
+  ]);
+});
+
+test("discover: marker whitespace padding does not hide a valid bank", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "padded"), ["padded fact"]);
+  const marker = join(at, "padded", ".agents", "memory", "remember.json");
+  await writeFile(marker, `${" \n\t".repeat(4096)}${JSON.stringify({ version: 1 })}\n${" ".repeat(8192)}`);
+  const found = await scan(at);
+  assert.deepEqual(found.stores.map((store) => [store.rel, store.facts]), [["padded", 1]]);
+});
+
+test("discover: a capped MEMORY.md scan is marked truncated", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "large"), Array.from({ length: 20 }, (_, index) => `fact ${index}`));
+  const found = await discoverNestedStores(at, { dirName: ".agents", maxMemoryBytes: 20, cacheTtlMs: 0 });
+  assert.equal(found.truncated, true);
+  assert.equal(found.stores.length, 1);
+  assert.ok(found.stores[0].facts < 20);
+});
+
+test("discover: skip options are part of the cache key and cancelled scans are not shared", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "api"));
+  await bank(join(at, "beta"));
+  const skipped = await discoverNestedStores(at, {
+    dirName: ".agents", skip: ["api"], cacheTtlMs: 30_000,
+  });
+  assert.deepEqual(skipped.stores.map((store) => store.rel), ["beta"]);
+  const full = await discoverNestedStores(at, { dirName: ".agents", cacheTtlMs: 30_000 });
+  assert.deepEqual(full.stores.map((store) => store.rel), ["api", "beta"]);
+
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = await discoverNestedStores(at, {
+    dirName: ".agents", signal: controller.signal, cacheTtlMs: 30_000,
+  });
+  assert.deepEqual(aborted.stores, []);
+  const recovered = await discoverNestedStores(at, { dirName: ".agents", cacheTtlMs: 30_000 });
+  assert.deepEqual(recovered.stores.map((store) => store.rel), ["api", "beta"]);
+});
+
+test("discover: partial scans are never cached", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "a"));
+  await bank(join(at, "b"));
+  const options = { dirName: ".agents", maxDirectories: 1, cacheTtlMs: 30_000 };
+  const first = await discoverNestedStores(at, options);
+  assert.equal(first.truncated, true);
+  const second = await discoverNestedStores(at, options);
+  assert.notEqual(second, first, "a truncated scan is recomputed instead of shared from cache");
 });

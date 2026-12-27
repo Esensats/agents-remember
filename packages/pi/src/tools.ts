@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
@@ -7,6 +7,7 @@ import {
   advertisedNestedScan,
   appendEntry,
   assertCurrentStoreVersion,
+  CURRENT_VERSION,
   describeCounts,
   discoverNestedStores,
   entryId,
@@ -27,6 +28,7 @@ import {
   readMemo,
   readStoreRevision,
   readStoreSnapshot,
+  readStoreVersion,
   renderSnapshot as renderCoreSnapshot,
   resolveNotePath,
   stateFromCatalogue,
@@ -196,8 +198,12 @@ export async function readNestedConsistent(scan: NestedScan | undefined): Promis
   if (scan === undefined) return { scan: undefined, revisions: {}, observed: {} };
   const revisions: Record<string, number> = {};
   const observed: ObservedBanks = {};
-  const stores = await Promise.all(scan.stores.map(async (store) => {
+  const results = await Promise.all(scan.stores.map(async (store) => {
     const dir = dirname(store.memoryFile);
+    // A cached walk entry can outlive the bank. Recheck its marker before
+    // reading so a deleted bank is dropped instead of advertised.
+    const version = await readStoreVersion({ dir });
+    if (version !== CURRENT_VERSION) return null;
     const paths: StorePaths = {
       scope: "local",
       dir,
@@ -206,16 +212,8 @@ export async function readNestedConsistent(scan: NestedScan | undefined): Promis
       notesDir: join(dir, "notes"),
     };
     let snapshot: Awaited<ReturnType<typeof readStoreSnapshot>> | null = null;
-    let noteFiles = 0;
     for (let attempt = 1; attempt <= 100; attempt++) {
       const candidate = await readStoreSnapshot(paths);
-      let count = 0;
-      try {
-        const entries = await readdir(paths.notesDir, { recursive: true });
-        count = entries.filter((entry) => String(entry).endsWith(".md")).length;
-      } catch {
-        count = 0;
-      }
       if (await storeHasPendingMutation(paths)) {
         await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
         continue;
@@ -228,16 +226,22 @@ export async function readNestedConsistent(scan: NestedScan | undefined): Promis
       }
       if (await readStoreRevision({ dir }) !== candidate.revision) continue;
       snapshot = candidate;
-      noteFiles = count;
       break;
     }
     if (snapshot === null) {
       throw new StoreRevisionError(`Nested store revision kept changing while reading ${JSON.stringify(dir)}.`);
     }
+    // A notes-only bank is valid without MEMORY.md; an empty directory with
+    // only a leftover marker is no longer a bank.
+    if (!existsSync(paths.memoryFile) && snapshot.notes.length === 0 &&
+        (snapshot.invalidNotes?.length ?? 0) === 0 && snapshot.notesIncomplete !== true) {
+      return null;
+    }
     revisions[store.rel] = snapshot.revision;
     observed[dir] = snapshot.revision;
-    return { ...store, facts: snapshot.facts.length, notes: noteFiles };
+    return { ...store, facts: snapshot.facts.length, notes: snapshot.notes.length };
   }));
+  const stores = results.filter((store): store is NonNullable<typeof store> => store !== null);
   return { scan: { ...scan, stores }, revisions, observed };
 }
 
@@ -286,15 +290,19 @@ export async function statusInfo(resolved: ResolvedStores, config: RememberConfi
   for (const warning of shadowWarnings(resolved.shadows, stores.local.dir)) {
     lines.push(`warning: ${warning}`);
   }
-  const snapshot = await snapshotFor(stores, config, basename(root), root);
-  lines.push(`injected snapshot (current session: ${resolved.target}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
-  const usage = snapshot.usage;
-  const section = (label: string, use: RenderUsage["nested"]) =>
-    `${label} ${use.shown}/${use.total}${use.omitted > 0 ? ` (omitted ${use.omitted}${use.omittedPinned > 0 ? `, ${use.omittedPinned} pinned` : ""})` : ""}`;
-  const omitted = usage.total - usage.shown;
-  lines.push(`snapshot usage: ${section("global facts", usage.global.facts)}, ${section("global notes", usage.global.notes)}, ` +
-    `${section("local facts", usage.local.facts)}, ${section("local notes", usage.local.notes)}, ${section("nested", usage.nested)}; ` +
-    `${usage.shown}/${usage.total} entries shown, ${omitted} omitted${usage.truncated ? ", truncated" : ""}`);
+  try {
+    const snapshot = await snapshotFor(stores, config, basename(root), root);
+    lines.push(`injected snapshot (current session: ${resolved.target}): ${snapshot.text.length} chars (global ${snapshot.globalChars}, local ${snapshot.localChars}, nested ${snapshot.nestedChars})`);
+    const usage = snapshot.usage;
+    const section = (label: string, use: RenderUsage["nested"]) =>
+      `${label} ${use.shown}/${use.total}${use.omitted > 0 ? ` (omitted ${use.omitted}${use.omittedPinned > 0 ? `, ${use.omittedPinned} pinned` : ""})` : ""}`;
+    const omitted = usage.total - usage.shown;
+    lines.push(`snapshot usage: ${section("global facts", usage.global.facts)}, ${section("global notes", usage.global.notes)}, ` +
+      `${section("local facts", usage.local.facts)}, ${section("local notes", usage.local.notes)}, ${section("nested", usage.nested)}; ` +
+      `${usage.shown}/${usage.total} entries shown, ${omitted} omitted${usage.truncated ? ", truncated" : ""}`);
+  } catch (error) {
+    lines.push(`injected snapshot unavailable: ${(error as Error).message}`);
+  }
   lines.push(`the session keeps its first snapshot and receives later changes as <system_reminder> blocks, ${config.deltaChars} chars each at most`);
   const budgets = snapshotBudgets(config);
   lines.push(`config: dirName=${config.dirName}, projectRootPolicy=${config.projectRootPolicy}, autoInject=${config.autoInject ? "on" : "off"}, snapshot budgets global/local ${config.injectCharsGlobal}/${config.injectCharsLocal}; ` +
@@ -304,9 +312,10 @@ export async function statusInfo(resolved: ResolvedStores, config: RememberConfi
   if (config.nested) {
     const nested = await readNestedConsistent(scan);
     Object.assign(observed, nested.observed);
-    lines.push(`nested: ${scan?.stores.length ?? 0} bank(s) below ${root}, ${scan?.visited ?? 0} directory/ies scanned in ${scan?.ms ?? 0} ms` +
-      `${scan?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
-    for (const store of nested.scan?.stores ?? []) {
+    const shown = nested.scan;
+    lines.push(`nested: ${shown?.stores.length ?? 0} bank(s) below ${root}, ${shown?.visited ?? 0} directory/ies scanned in ${shown?.ms ?? 0} ms` +
+      `${shown?.truncated === true ? " (scan incomplete: a limit was reached)" : ""}`);
+    for (const store of shown?.stores ?? []) {
       const revision = nested.revisions[store.rel];
       lines.push(`  ${store.rel} — ${describeCounts(store.facts, store.notes)}, ${store.bytes} bytes (${store.memoryFile}), revision ${revision}`);
     }
@@ -382,13 +391,10 @@ export async function readSnapshotInputs(
   _cwd: string,
 ): Promise<SnapshotInputs> {
   const read = async (store: StorePaths) => {
-    try {
-      await assertCurrentStoreVersion(store);
-      return await readStoreSnapshot(store);
-    } catch (cause) {
-      if (cause instanceof StoreRevisionError) throw cause;
-      return null;
-    }
+    // A validation or I/O failure is not an empty store: propagate it so the
+    // caller keeps its baseline instead of reporting every entry as removed.
+    await assertCurrentStoreVersion(store);
+    return await readStoreSnapshot(store);
   };
   const root = workspaceRootOf(stores.local);
   const [globalSnapshot, localSnapshot, rawNested, localKey, globalKey] = await Promise.all([

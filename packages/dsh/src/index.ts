@@ -13,6 +13,7 @@ import {
   SnapshotLedger,
   staleHintLines,
   ensureStoreVersion,
+  invalidateNestedScan,
   parseProjectRootPolicy,
   readStoreVersion,
   type SnapshotRevisions,
@@ -152,6 +153,10 @@ export function apply(ctx: any, config: RememberConfig) {
     ack: SnapshotRevisions;
   }>();
   const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
+  const mutating = new Set([
+    "memory_init", "memory_write", "memory_store", "memory_update",
+    "memory_forget", "memory_restore", "memory_migrate",
+  ]);
 
   const acknowledgeResult = async (
     agent: object,
@@ -211,6 +216,7 @@ export function apply(ctx: any, config: RememberConfig) {
       async execute(args: unknown, exec: ToolExec) {
         try {
           const result = await spec.execute(args as never, exec);
+          if (mutating.has(spec.name)) invalidateNestedScan();
           // Only a successful read/status result carries `observed`; failures
           // leave pending hints untouched.
           if (readClearing.has(spec.name) && exec.agent !== undefined && result.observed !== undefined) {
@@ -242,6 +248,7 @@ export function apply(ctx: any, config: RememberConfig) {
           const detection = await detectForWorkspace(resolved.root, config);
           if (!detection) return { kind: "error", text: "No legacy memory store found to migrate." };
           const report = await migrate({ source: detection.source, target: detection.target });
+          invalidateNestedScan();
           return { kind: "success", text: formatReport(report) };
         } catch (error) {
           return { kind: "error", text: `Migration refused: ${(error as Error).message}` };

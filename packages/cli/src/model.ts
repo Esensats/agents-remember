@@ -330,16 +330,8 @@ async function nestedConsistent(scan: NestedScan | undefined): Promise<{
       notesDir: join(dir, "notes"),
     };
     let snapshot: Awaited<ReturnType<typeof readStoreSnapshot>> | null = null;
-    let noteFiles = 0;
     for (let attempt = 1; attempt <= 100; attempt++) {
       const candidate = await readStoreSnapshot(paths);
-      let count = 0;
-      try {
-        const entries = await readdir(paths.notesDir, { recursive: true });
-        count = entries.filter((entry) => String(entry).endsWith(".md")).length;
-      } catch {
-        count = 0;
-      }
       if (await storeHasPendingMutation(paths)) {
         await new Promise((resolveDelay) => setTimeout(resolveDelay, 2));
         continue;
@@ -352,12 +344,11 @@ async function nestedConsistent(scan: NestedScan | undefined): Promise<{
       }
       if (await readStoreRevision({ dir }) !== candidate.revision) continue;
       snapshot = candidate;
-      noteFiles = count;
       break;
     }
     if (snapshot === null) throw new Error(`Nested store revision kept changing while reading ${JSON.stringify(dir)}.`);
     revisions[store.rel] = snapshot.revision;
-    return { ...store, facts: snapshot.facts.length, notes: noteFiles };
+    return { ...store, facts: snapshot.facts.length, notes: snapshot.notes.length };
   }));
   return { scan: { ...scan, stores }, revisions };
 }

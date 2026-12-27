@@ -41,6 +41,15 @@ export interface SnapshotState {
   facts: MemoryEntry[];
   notes: StateNote[];
   nested: { rel: string; facts: number; notes: number }[];
+  /**
+   * Note paths present on disk but not readable/valid in this read. Their
+   * absence from `notes` is indeterminate, not a deletion.
+   */
+  invalidNotes?: string[];
+  /** True when the notes tree could not be fully enumerated. */
+  notesIncomplete?: boolean;
+  /** True when the nested scan hit a limit and is not a complete inventory. */
+  nestedTruncated?: boolean;
   /** Store revisions captured with the same read, when available. */
   revisions?: SnapshotRevisions;
 }
@@ -96,6 +105,10 @@ function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["
   return stores.map((store) => ({ rel: store.rel, facts: store.facts, notes: store.notes }));
 }
 
+function nestedTruncatedOf(scan: NestedScan | NestedStore[] | undefined): boolean {
+  return Array.isArray(scan) ? false : scan?.truncated === true;
+}
+
 /** Read one store into the state the snapshot and its diff are built from. */
 export async function captureState(
   store: StorePaths,
@@ -135,6 +148,11 @@ export function stateFromCatalogue(
     notes,
     nested: nestedOf(nested),
   };
+  if (catalogue.invalidNotes !== undefined && catalogue.invalidNotes.length > 0) {
+    state.invalidNotes = [...catalogue.invalidNotes];
+  }
+  if (catalogue.notesIncomplete === true) state.notesIncomplete = true;
+  if (nestedTruncatedOf(nested)) state.nestedTruncated = true;
   if (revisions !== undefined) {
     state.revisions = {
       local: revisions.local,
@@ -205,26 +223,42 @@ export function diffStates(before: SnapshotState, after: SnapshotState): Snapsho
 
   const beforeNotes = byKey(before.notes, (note) => note.rel);
   const afterNotes = byKey(after.notes, (note) => note.rel);
+  const invalidAfter = new Set(after.invalidNotes ?? []);
   for (const [rel, note] of afterNotes) {
     const old = beforeNotes.get(rel);
     if (old === undefined) delta.notesAdded.push(note);
     else if (old.description !== note.description || old.id !== note.id) delta.notesChanged.push(note);
   }
   for (const [rel, note] of beforeNotes) {
-    if (!afterNotes.has(rel)) delta.notesRemoved.push(note);
+    if (afterNotes.has(rel)) continue;
+    // An unreadable/invalid note or an incomplete notes listing is not proof
+    // that the note was deleted; leave it in the baseline for a later read.
+    if (after.notesIncomplete === true || invalidAfter.has(rel)) continue;
+    delta.notesRemoved.push(note);
   }
 
-  const beforeNested = byKey(before.nested, (store) => store.rel);
-  const afterNested = byKey(after.nested, (store) => store.rel);
-  for (const [rel, store] of afterNested) {
-    const old = beforeNested.get(rel);
-    if (old === undefined) delta.nestedAdded.push(store);
-    else if (old.facts !== store.facts || old.notes !== store.notes) {
-      delta.nestedChanged.push({ before: old, after: store });
+  // A truncated nested scan is only a subset of the inventory: reporting its
+  // absent stores as removals (or partial counts as changes) would reverse on
+  // the next complete scan. Additions from a complete scan still compare to
+  // the frozen state normally.
+  if (after.nestedTruncated !== true) {
+    const beforeNested = byKey(before.nested, (store) => store.rel);
+    const afterNested = byKey(after.nested, (store) => store.rel);
+    for (const [rel, store] of afterNested) {
+      const old = beforeNested.get(rel);
+      if (old === undefined) delta.nestedAdded.push(store);
+      else if (old.facts !== store.facts || old.notes !== store.notes) {
+        delta.nestedChanged.push({ before: old, after: store });
+      }
     }
-  }
-  for (const [rel, store] of beforeNested) {
-    if (!afterNested.has(rel)) delta.nestedRemoved.push(store);
+    // A newly recognized ancestor bank is a leaf: its previously listed
+    // descendants still exist but are now covered by that bank.
+    const addedRels = delta.nestedAdded.map((store) => store.rel);
+    for (const [rel, store] of beforeNested) {
+      if (afterNested.has(rel)) continue;
+      if (addedRels.some((added) => rel.startsWith(`${added}/`))) continue;
+      delta.nestedRemoved.push(store);
+    }
   }
 
   const pinOnly = (delta.pins ?? []).filter((pin) => !pin.textChanged).length;
@@ -629,6 +663,22 @@ export function globalMemorySignature(text: string): string {
   return JSON.stringify({ facts, notes });
 }
 
+/** Keep previous state for parts whose current read was indeterminate or partial. */
+function preserveIndeterminateNotes(previous: SnapshotState, next: SnapshotState): SnapshotState {
+  let result = next;
+  const invalid = new Set(next.invalidNotes ?? []);
+  if (next.notesIncomplete === true || invalid.size > 0) {
+    const known = new Set(next.notes.map((note) => note.rel));
+    const preserved = previous.notes.filter((note) => !known.has(note.rel) &&
+      (next.notesIncomplete === true || invalid.has(note.rel)));
+    if (preserved.length > 0) result = { ...result, notes: [...result.notes, ...preserved] };
+  }
+  if (next.nestedTruncated === true) {
+    result = { ...result, nested: previous.nested };
+  }
+  return result;
+}
+
 export interface LedgerOptions {
   /** Sessions kept at once; the oldest is dropped first. */
   maxSessions?: number;
@@ -727,7 +777,7 @@ export class SnapshotLedger {
   advance(session: string, state: SnapshotState, options: DeltaRenderOptions = {}): void {
     const frozen = this.#frozen.get(session);
     if (frozen === undefined) return;
-    frozen.state = state;
+    frozen.state = preserveIndeterminateNotes(frozen.state, state);
     if (options.globalText !== undefined) {
       frozen.globalText = options.globalText;
       frozen.globalKey = globalMemorySignature(options.globalText);
