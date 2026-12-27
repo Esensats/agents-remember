@@ -33,7 +33,14 @@
   already read are not announced again, the migration offer is not repeated, and
   read acknowledgements for changed banks survive resume. Compaction still
   refreshes the snapshot head as before.
-
+- Nested-bank notices are delivered once per request and capped per session,
+  retire banks read via canonical path resolution, and no longer announce older
+  or deleted banks after counts change or the branch switches.
+- Nested-bank touch detection runs only for successful non-memory tool results
+  and structured path fields, ignoring patterns, URLs, unrelated paths, and
+  store-relative note paths.
+- Empty nested banks are no longer advertised, and failed updates or invalid
+  facts no longer auto-initialize an empty bank on the way to the error.
 ## 0.6.1
 
 ### Added

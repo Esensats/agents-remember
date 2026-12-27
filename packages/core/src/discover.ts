@@ -187,14 +187,19 @@ async function summarise(child: string, rel: string, dirName: string, maxMemoryB
   }
   if (!info.isFile()) return null;
   const text = await readCapped(memoryFile, info.size, maxMemoryBytes);
+  const facts = parseEntries(text).length;
   const canonical = await canonicalPath(child);
   const canonicalStoreDir = join(canonical, dirName, "memory");
+  const notes = await countNotes(join(canonicalStoreDir, "notes"));
+  // An initialized bank with nothing to read is not advertised: there is no
+  // content to retrieve or warn about.
+  if (facts === 0 && notes === 0) return null;
   return {
     root: canonical,
     rel,
     memoryFile: join(canonicalStoreDir, "MEMORY.md"),
-    facts: parseEntries(text).length,
-    notes: await countNotes(join(canonicalStoreDir, "notes")),
+    facts,
+    notes,
     bytes: info.size,
   };
 }

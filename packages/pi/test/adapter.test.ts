@@ -381,11 +381,20 @@ async function fixture(t: TestContext, options: {
   }
 
   const command = (args: string) => commands.get("memory")!.handler(args, ctx);
+  const toolResult = (event: Record<string, unknown>) =>
+    events.get("tool_result")!({
+      type: "tool_result",
+      toolCallId: "tool-call",
+      content: [],
+      details: undefined,
+      isError: false,
+      ...event,
+    }, ctx);
 
   return {
     base, cwd, other, globalDir, tools, events, commands, sent, notifications, ctx, transcript,
     appends, session, addSystemMessage, setAppendFailure, call, start, shutdown, compact, prompt,
-    messages, reminder, command,
+    messages, reminder, command, toolResult,
   };
 }
 
@@ -424,6 +433,23 @@ function gateSnapshotRevisionRead(t: TestContext, revisionFile: string, blockAt:
   syncBuiltinESMExports();
   t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   return { paused, release };
+}
+
+async function writeNestedBank(
+  cwd: string,
+  rel: string,
+  facts: string[],
+  notes: string[] = [],
+): Promise<string> {
+  const dir = join(cwd, rel, ".agents", "memory");
+  await mkdir(join(dir, "notes"), { recursive: true });
+  await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+  await writeFile(
+    join(dir, "MEMORY.md"),
+    facts.map((fact, index) => `<!-- 2026-11-01T10:00:00Z [abcd${String(index).padStart(4, "0")}] -->\n${fact}\n`).join(""),
+  );
+  for (const note of notes) await writeFile(join(dir, "notes", note), "# note\n");
+  return dir;
 }
 
 describe("adapter registration", () => {
@@ -956,12 +982,7 @@ describe("prompt injection", () => {
   test("touching a nested workspace announces its bank once, until it is read", async (t) => {
     const f = await fixture(t, {
       before: async ({ cwd }) => {
-        await mkdir(join(cwd, "repos", "petri", ".agents", "memory"), { recursive: true });
-        await writeFile(join(cwd, "repos", "petri", ".agents", "memory", "remember.json"), '{\n  "version": 1\n}\n');
-        await writeFile(
-          join(cwd, "repos", "petri", ".agents", "memory", "MEMORY.md"),
-          "<!-- 2026-11-01T10:00Z [abcdabcd] -->\nThe petri dish uses a fixed seed.\n",
-        );
+        await writeNestedBank(cwd, "repos/petri", ["The petri dish uses a fixed seed."]);
       },
     });
     await f.start();
@@ -969,25 +990,257 @@ describe("prompt injection", () => {
     await f.prompt();
     assert.doesNotMatch(await f.reminder(), /nested workspace/, "a listing is not a reason to interrupt");
 
-    const toolCall = f.events.get("tool_call")!;
-    await toolCall(
-      { type: "tool_call", toolCallId: "call-1", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "index.ts") } },
-      f.ctx,
-    );
+    await f.toolResult({
+      toolCallId: "call-1",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "index.ts") },
+    });
     const notice = await f.reminder();
     assert.match(notice, /repos\/petri is a nested workspace/);
     assert.match(notice, /1 fact, 0 notes/);
     assert.ok(notice.includes(`memory_read({root: ${JSON.stringify(join(f.cwd, "repos", "petri"))}})`), notice);
-    assert.equal(await f.reminder(), notice, "the notice is stable while it applies");
+    assert.equal(await f.reminder(), "", "the nested-bank notice is delivered once, not repeated");
 
-    // The host fires `tool_call` before every model-issued call; the fake one
-    // does not, so dispatch it the way Pi does.
-    await toolCall(
-      { type: "tool_call", toolCallId: "call-2", toolName: "memory_read", input: { root: "repos/petri" } },
-      f.ctx,
-    );
+    // Another touch never resends the one-off notice.
+    await f.toolResult({
+      toolCallId: "call-2",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "other.ts") },
+    });
+    assert.equal(await f.reminder(), "");
+
     await f.call("memory_read", { root: "repos/petri" });
-    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "reading the bank retires the notice");
+    await f.toolResult({
+      toolCallId: "call-3",
+      toolName: "write",
+      input: { path: join(f.cwd, "repos", "petri", "src", "third.ts") },
+    });
+    assert.equal(await f.reminder(), "", "reading the bank retires it for the session");
+  });
+
+  test("nested notices are one-shot in the same request as a delta and capped per session", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        for (const name of ["a", "b", "c", "d"]) await writeNestedBank(cwd, name, [`${name} fact.`]);
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Parent baseline." });
+    const base = (await f.prompt()).remember ?? "";
+    await f.reminder();
+
+    await f.toolResult({ toolName: "read", input: { path: "a/file.ts" } });
+    await f.call("memory_write", { content: "Parent change after touch." });
+    const combined = await f.reminder();
+    assert.match(combined, /a is a nested workspace/);
+    assert.match(combined, /Parent change after touch\./);
+    assert.equal(await f.reminder(), "", "notice and delta are both consumed by one request");
+    assert.equal((await f.prompt()).remember, base);
+
+    for (const name of ["b", "c"]) {
+      await f.toolResult({ toolName: "read", input: { path: `${name}/file.ts` } });
+      assert.match(await f.reminder(), new RegExp(`${name} is a nested workspace`));
+    }
+    await f.toolResult({ toolName: "read", input: { path: "d/file.ts" } });
+    assert.equal(await f.reminder(), "", "at most three bank notices per session");
+  });
+
+  test("reading a nested bank retires it before and after touches; failed or unrelated calls do not", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeNestedBank(cwd, "repos/petri", ["Petri fact."]);
+      },
+    });
+    await f.start();
+    await f.prompt();
+
+    // A successful read before any touch suppresses the notice.
+    success(await f.call("memory_read", { root: "repos/petri" }));
+    await f.toolResult({ toolName: "read", input: { path: "repos/petri/src/index.ts" } });
+    assert.equal(await f.reminder(), "");
+
+    // A sibling touch before the read result still retires when the read succeeds.
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "repos/petri/src/index.ts" } });
+    await f.call("memory_read", { root: "repos/petri" });
+    assert.equal(await f.reminder(), "");
+    await f.toolResult({ toolName: "read", input: { path: "repos/petri/src/other.ts" } });
+    assert.equal(await f.reminder(), "", "a later touch does not re-arm a read bank");
+  });
+
+  test("failed, global-only, write, and status calls do not retire a pending nested notice", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeNestedBank(cwd, "repos/petri", ["Original petri fact."]);
+      },
+    });
+    await f.start();
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "repos/petri/src/index.ts" } });
+
+    const failed = await f.call("memory_read", { root: "repos/petri", path: "notes/missing.md", scope: "local" });
+    assert.equal(failed.isError, true);
+    success(await f.call("memory_read", { scope: "global" }));
+    success(await f.call("memory_status", {}));
+    success(await f.call("memory_write", { root: "repos/petri", content: "Additional petri note." }));
+
+    const notice = await f.reminder();
+    assert.match(notice, /repos\/petri is a nested workspace/);
+    assert.match(notice, /2 facts, 0 notes/, "pending notice reflects the latest bank counts");
+  });
+
+  test("nested read retirement matches canonical roots, not suffix or unrelated aliases", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeNestedBank(cwd, "api", ["Api fact."]);
+        await writeNestedBank(cwd, "myapi", ["Myapi fact."]);
+      },
+    });
+    await f.start();
+    await f.prompt();
+
+    // Trailing slash and dot spelling still retire the canonical bank.
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_read", { root: "api/" }));
+    assert.equal(await f.reminder(), "", "api/ retires api");
+
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_read", { root: "api/." }));
+    assert.equal(await f.reminder(), "", "api/. retires api");
+
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_read", { root: "myapi" }));
+    const stillPending = await f.reminder();
+    assert.match(stillPending, /\bapi is a nested workspace/, "reading myapi must not retire api");
+
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_read", { root: join(f.cwd, "api") }));
+    assert.equal(await f.reminder(), "", "an absolute root retires api");
+  });
+
+  test("nested notices reconcile counts, deletions, branch switches, and newly refreshed banks", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeNestedBank(cwd, "api", ["First api fact."]);
+      },
+    });
+    await f.start();
+    await f.prompt();
+
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_write", { root: "api", content: "Second api fact." }));
+    const grown = await f.reminder();
+    assert.match(grown, /api is a nested workspace/);
+    assert.match(grown, /api is a nested workspace with its own memory bank \(2 facts, 0 notes\)/);
+    assert.doesNotMatch(grown, /is a nested workspace with its own memory bank \(1 fact/);
+    assert.equal((grown.match(/is a nested workspace/g) ?? []).length, 1);
+
+    // Deletion removes the pending notice instead of leaving a stale read hint.
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    success(await f.call("memory_forget", { root: "api", text: "Second api fact." }));
+    success(await f.call("memory_forget", { root: "api", text: "First api fact." }));
+    const afterDelete = await f.reminder();
+    assert.doesNotMatch(afterDelete, /is a nested workspace/);
+    assert.doesNotMatch((await f.prompt()).remember ?? "", /api.*0 facts, 0 notes/);
+
+    // Branch switches drop notices from the discarded conversation.
+    await writeNestedBank(f.cwd, "api", ["Restored api fact."]);
+    await f.prompt();
+    await f.toolResult({ toolName: "read", input: { path: "api/src/index.ts" } });
+    await f.events.get("session_tree")!({ type: "session_tree" }, f.ctx);
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "a branch switch drops pending notices");
+
+    // Mutation refresh replaces the store list, so a newly created bank is known.
+    const fresh = await fixture(t, { before: async ({ cwd }) => { await mkdir(join(cwd, "newbank"), { recursive: true }); } });
+    await fresh.start();
+    await fresh.prompt();
+    success(await fresh.call("memory_write", { root: "newbank", content: "Created bank fact." }));
+    await fresh.toolResult({ toolName: "read", input: { path: "newbank/src/index.ts" } });
+    assert.match(await fresh.reminder(), /newbank is a nested workspace/);
+  });
+
+  test("incidental strings, unrelated paths, and store-relative note paths do not trigger nested notices", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd, globalDir }) => {
+        await writeNestedBank(cwd, "api", ["Api fact."]);
+        await mkdir(join(cwd, "docs"), { recursive: true });
+        await mkdir(join(cwd, "other"), { recursive: true });
+        const noteDir = join(globalDir, "notes", "api");
+        await mkdir(noteDir, { recursive: true });
+        await writeFile(
+          join(noteDir, "test.md"),
+          "---\ndescription: Global api note\nmemory-id: abcdabcd\ncreated-date: 2026-10-20T10:00Z\nlast-modified-date: 2026-10-20T10:00Z\n---\n\nGlobal note body.\n",
+        );
+        await writeFile(join(globalDir, "MEMORY.md"), "");
+        await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+      },
+    });
+    await f.start();
+    await f.prompt();
+
+    await f.toolResult({ toolName: "grep", input: { pattern: "api", path: "docs" } });
+    await f.toolResult({ toolName: "bash", input: { command: "echo https://api/v1" } });
+    await f.toolResult({ toolName: "read", input: { path: "myapi/file.ts" } });
+    await f.toolResult({ toolName: "read", input: { path: join(f.cwd, "api-old", "file.ts") } });
+    await f.toolResult({ toolName: "read", input: { path: "api/../other/file.ts" } });
+    success(await f.call("memory_read", { scope: "global", path: "notes/api/test.md" }));
+    assert.equal(await f.reminder(), "", "none of these operate inside api");
+
+    // A command that really names a file inside the bank still announces it.
+    await f.toolResult({ toolName: "bash", input: { command: "cat api/src/index.ts" } });
+    assert.match(await f.reminder(), /\bapi is a nested workspace/);
+  });
+
+  test("attempted and failed tool calls do not trigger nested notices", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeNestedBank(cwd, "api", ["Api fact."]);
+      },
+    });
+    await f.start();
+    await f.prompt();
+
+    const toolCall = f.events.get("tool_call");
+    if (toolCall !== undefined) {
+      await toolCall({ type: "tool_call", toolCallId: "blocked", toolName: "read", input: { path: "api/file.ts" } }, f.ctx);
+    }
+    assert.equal(await f.reminder(), "", "a blocked call with no result never announces");
+    await f.toolResult({ toolCallId: "failed", toolName: "read", input: { path: "api/file.ts" }, isError: true });
+    assert.equal(await f.reminder(), "", "a failed call does not announce");
+    await f.toolResult({ toolCallId: "ok", toolName: "read", input: { path: "api/file.ts" } });
+    assert.match(await f.reminder(), /\bapi is a nested workspace/);
+  });
+
+  test("empty nested banks are not advertised and failed writes do not create them", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await mkdir(join(cwd, "api"), { recursive: true });
+        await mkdir(join(cwd, "ghost"), { recursive: true });
+      },
+    });
+    await f.start();
+
+    failure(await f.call("memory_update", { root: "api", id: "deadbeef", content: "No memo." }), /Memo not found/);
+    assert.equal(existsSync(join(f.cwd, "api", ".agents", "memory")), false, "a failed update creates no bank");
+    failure(await f.call("memory_write", { root: "ghost", content: "#note [[notes/x.md]] Reference." }), /note reference/i);
+    assert.equal(existsSync(join(f.cwd, "ghost", ".agents", "memory")), false, "an invalid fact creates no bank");
+
+    // A deliberately initialized empty bank has nothing to read.
+    success(await f.call("memory_init", { root: "api" }));
+    const section = (await f.prompt()).remember ?? "";
+    assert.doesNotMatch(section, /0 facts, 0 notes/);
+    assert.doesNotMatch(section, /Nested workspace memory/);
+    await f.toolResult({ toolName: "read", input: { path: "api/file.ts" } });
+    assert.equal(await f.reminder(), "", "an empty bank gets no read instruction");
   });
 
   test("the first write creates the project store", async (t) => {
@@ -1770,19 +2023,21 @@ describe("project root policy", () => {
     const { f, paths } = setup;
     f.ctx.cwd = join(paths.repo!, "repos");
     await f.prompt();
-    const toolCall = f.events.get("tool_call")!;
-    await toolCall(
-      { type: "tool_call", toolCallId: "call-sub-1", toolName: "read", input: { path: "nested/src/index.ts" } },
-      f.ctx,
-    );
+    await f.toolResult({
+      toolCallId: "call-sub-1",
+      toolName: "read",
+      input: { path: "nested/src/index.ts" },
+    });
     const notice = await f.reminder();
     assert.match(notice, /repos\/nested is a nested workspace/);
     assert.ok(notice.includes(`memory_read({root: ${JSON.stringify(paths.nestedRepo)}})`), notice);
 
-    await toolCall(
-      { type: "tool_call", toolCallId: "call-sub-2", toolName: "memory_read", input: { root: "nested" } },
-      f.ctx,
-    );
+    // A pending notice is retired when the relative root read succeeds.
+    await f.toolResult({
+      toolCallId: "call-sub-2",
+      toolName: "read",
+      input: { path: "nested/src/other.ts" },
+    });
     assert.match(success(await f.call("memory_read", { root: "nested", scope: "local" })), /Nested repository fact/);
     assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "relative root read retires the notice");
   });
@@ -2216,10 +2471,11 @@ describe("session workspace and reminder robustness", () => {
     await f.call("memory_write", { content: "Parent fact." });
     await f.prompt();
     await f.reminder();
-    await f.events.get("tool_call")!(
-      { type: "tool_call", toolCallId: "call-a", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
-      f.ctx,
-    );
+    await f.toolResult({
+      toolCallId: "call-a",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") },
+    });
     assert.match(await f.reminder(), /repos\/petri is a nested workspace/);
 
     f.session.getSessionId = () => "second-session";
@@ -2355,10 +2611,11 @@ describe("session workspace and reminder robustness", () => {
     const base = (await f.prompt()).remember ?? "";
     f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
     await f.reminder();
-    const touch = () => f.events.get("tool_call")!(
-      { type: "tool_call", toolCallId: "call-touch", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
-      f.ctx,
-    );
+    const touch = () => f.toolResult({
+      toolCallId: "call-touch",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") },
+    });
     await touch();
     assert.match(await f.reminder(), /repos\/petri is a nested workspace/);
 
@@ -2388,15 +2645,12 @@ describe("session workspace and reminder robustness", () => {
     const base = (await f.prompt()).remember ?? "";
     f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
     await f.reminder();
-    await f.events.get("tool_call")!(
-      { type: "tool_call", toolCallId: "call-read", toolName: "memory_read", input: { root: "repos/petri" } },
-      f.ctx,
-    );
     success(await f.call("memory_read", { root: "repos/petri", scope: "local" }));
-    const touch = () => f.events.get("tool_call")!(
-      { type: "tool_call", toolCallId: "call-touch", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
-      f.ctx,
-    );
+    const touch = () => f.toolResult({
+      toolCallId: "call-touch",
+      toolName: "read",
+      input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") },
+    });
     await touch();
     assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "a read bank is already covered");
     await f.shutdown();

@@ -16,6 +16,8 @@ import {
   findSimilar,
   forgetEntries,
   initializeMemory,
+  normalizeFact,
+  noteReference,
   parseEntries,
   readCatalogue,
   readCatalogueWithEntries,
@@ -632,9 +634,17 @@ export function toolSpecs(ctx: ToolContext) {
         const store = target.stores[scope];
         const mutation = await mutate(target.stores, scope,
           () => appendEntry(store, args.content, supersedes === undefined ? undefined : { supersedes }), true, {
-            preflight: async () => args.content.trim() && supersedes !== undefined
-              ? await supersedesTargetError(store, supersedes)
-              : null,
+            preflight: async () => {
+              if (!args.content.trim()) return null;
+              const normalized = normalizeFact(args.content);
+              if (noteReference({ line: normalized }) !== null) {
+                return "A fact cannot be a note reference; write a note with memory_store instead.";
+              }
+              if (normalized.startsWith("<!--") && normalized.endsWith("-->")) {
+                return "A fact cannot be a metadata comment.";
+              }
+              return supersedes === undefined ? null : await supersedesTargetError(store, supersedes);
+            },
             noop: () => (args.content.trim() ? undefined : { duplicate: false, line: "", similar: [], supersedes: [] }),
           });
         if (mutation.status === "error") return failure(mutation.message);
@@ -705,7 +715,14 @@ export function toolSpecs(ctx: ToolContext) {
         const target = await targetStores(args.root, [scope], exec);
         if (target.status === "error") return failure(target.message);
         const store = target.stores[scope];
-        const mutation = await mutate(target.stores, scope, () => updateMemo(store, args.id, resolved.update));
+        const mutation = await mutate(target.stores, scope, () => updateMemo(store, args.id, resolved.update), true, {
+          // Look up the memo before auto-initialization or marking can create an
+          // empty bank for an update that cannot apply.
+          preflight: async () => {
+            const memo = await readMemo(target.stores, args.id, [scope]);
+            return memo.status === "error" ? memo.message : null;
+          },
+        });
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.status === "error") return failure(result.message);
