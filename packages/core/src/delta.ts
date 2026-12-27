@@ -1,6 +1,7 @@
 import { noteReference, parseEntries, readCatalogueWithEntries, type Catalogue, type MemoryEntry, type NoteRecord, type StorePaths } from "./store.ts";
 import { describeCounts, type NestedScan, type NestedStore } from "./discover.ts";
 import { entryId, isPinned } from "./store.ts";
+import { normalizeFact } from "./text.ts";
 
 /**
  * Append-only memory injection.
@@ -104,13 +105,36 @@ export async function captureState(
   return stateFromCatalogue(await readCatalogueWithEntries(store), nested, revisions);
 }
 
+/**
+ * Drop MEMORY.md `#note` reference lines that duplicate a valid note already
+ * present in the same state. Legacy stores can keep both an index line and its
+ * frontmatter file; counting both reports one note twice. Dangling references
+ * (no matching note) stay as facts.
+ */
+function withoutIndexedNoteRefs(
+  facts: readonly MemoryEntry[],
+  notes: readonly { rel: string }[],
+): MemoryEntry[] {
+  if (notes.length === 0) return [...facts];
+  const rels = new Set(notes.map((note) => note.rel));
+  return facts.filter((entry) => {
+    const rel = noteReference(entry);
+    return rel === null || !rels.has(rel);
+  });
+}
+
 /** The same state, from a catalogue that was already read for the snapshot text. */
 export function stateFromCatalogue(
   catalogue: Catalogue,
   nested?: NestedScan | NestedStore[],
   revisions?: SnapshotRevisions,
 ): SnapshotState {
-  const state: SnapshotState = { facts: catalogue.facts, notes: notesOf(catalogue.notes), nested: nestedOf(nested) };
+  const notes = notesOf(catalogue.notes);
+  const state: SnapshotState = {
+    facts: withoutIndexedNoteRefs(catalogue.facts, notes),
+    notes,
+    nested: nestedOf(nested),
+  };
   if (revisions !== undefined) {
     state.revisions = {
       local: revisions.local,
@@ -131,12 +155,17 @@ function copyRevisions(revisions: SnapshotRevisions | undefined): SnapshotRevisi
   };
 }
 
+/** Formatting-insensitive fact text: indentation and repeated whitespace are not edits. */
+function comparableLine(line: string): string {
+  return normalizeFact(line);
+}
+
 /** A fact's identity: its memo ID, or its normalized line for entries without one. */
 function factKey(entry: MemoryEntry): string {
   const id = entryId(entry);
   if (id !== null) return `id:${id}`;
   const ref = noteReference(entry);
-  return `line:${ref ?? ""}\u0000${entry.line}`;
+  return `line:${ref ?? ""}\u0000${comparableLine(entry.line)}`;
 }
 
 function byKey<T>(items: T[], key: (item: T) => string): Map<string, T> {
@@ -154,15 +183,15 @@ export function diffStates(before: SnapshotState, after: SnapshotState): Snapsho
     count: 0,
   };
 
-  const beforeFacts = byKey(before.facts, factKey);
-  const afterFacts = byKey(after.facts, factKey);
+  const beforeFacts = byKey(withoutIndexedNoteRefs(before.facts, before.notes), factKey);
+  const afterFacts = byKey(withoutIndexedNoteRefs(after.facts, after.notes), factKey);
   for (const [key, entry] of afterFacts) {
     const old = beforeFacts.get(key);
     if (old === undefined) {
       delta.added.push(entry);
       continue;
     }
-    const textChanged = old.line !== entry.line;
+    const textChanged = comparableLine(old.line) !== comparableLine(entry.line);
     if (textChanged) delta.changed.push(entry);
     const wasPinned = isPinned(old);
     const nowPinned = isPinned(entry);
@@ -549,6 +578,32 @@ export function planReminder(
   return { text: "", deltaDelivered: false, deliveredHints: [] };
 }
 
+/**
+ * Canonical semantic signature of one global catalogue text. The global scope
+ * has no per-entry delta, so its coarse change cue must ignore byte-level and
+ * generated-metadata noise: trailing blank lines, line endings, formatting,
+ * comment timestamps and note modification dates do not change what the
+ * catalogue says. Facts and derived note entries are compared as sorted sets
+ * keyed by their stable identity (ID and normalized text/description).
+ */
+export function globalMemorySignature(text: string): string {
+  const facts: string[] = [];
+  const notes: string[] = [];
+  for (const entry of parseEntries(text)) {
+    const id = entryId(entry) ?? "";
+    const rel = noteReference(entry);
+    if (rel !== null) {
+      const description = normalizeFact(entry.line.replace(/^#note\s+\[\[[^\]]+\]\]/, ""));
+      notes.push(`${rel}\u0000${id}\u0000${description}`);
+      continue;
+    }
+    facts.push(`${id}\u0000${isPinned(entry) ? "1" : "0"}\u0000${comparableLine(entry.line)}`);
+  }
+  facts.sort();
+  notes.sort();
+  return JSON.stringify({ facts, notes });
+}
+
 export interface LedgerOptions {
   /** Sessions kept at once; the oldest is dropped first. */
   maxSessions?: number;
@@ -564,6 +619,8 @@ interface Frozen {
   text?: string;
   /** Global catalogue at freeze time; any change is reported as one line. */
   globalText?: string;
+  /** Semantic signature of `globalText`, so formatting noise is not a change. */
+  globalKey?: string;
 }
 
 /**
@@ -622,7 +679,7 @@ export class SnapshotLedger {
       state,
       ...(snapshotAt === undefined ? {} : { snapshotAt }),
       ...(text === undefined ? {} : { text }),
-      ...(globalText === undefined ? {} : { globalText }),
+      ...(globalText === undefined ? {} : { globalText, globalKey: globalMemorySignature(globalText) }),
     });
     while (this.#frozen.size > this.#maxSessions) {
       const oldest = this.#frozen.keys().next();
@@ -646,7 +703,10 @@ export class SnapshotLedger {
     const frozen = this.#frozen.get(session);
     if (frozen === undefined) return;
     frozen.state = state;
-    if (options.globalText !== undefined) frozen.globalText = options.globalText;
+    if (options.globalText !== undefined) {
+      frozen.globalText = options.globalText;
+      frozen.globalKey = globalMemorySignature(options.globalText);
+    }
   }
 
   /** Drop a baseline, for example after a compaction rebuilt the head. */
@@ -667,8 +727,8 @@ export class SnapshotLedger {
     const maxChars = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
     const delta = diffStates(frozen.state, current);
     const block = formatDelta(delta, { maxChars });
-    const globalMoved = options.globalText !== undefined && frozen.globalText !== undefined &&
-      options.globalText !== frozen.globalText;
+    const globalMoved = options.globalText !== undefined && frozen.globalKey !== undefined &&
+      globalMemorySignature(options.globalText) !== frozen.globalKey;
     if (!globalMoved) return block;
     const globalBlock = `${SYSTEM_REMINDER_OPEN}\n${GLOBAL_CHANGED_LINE}\n${SYSTEM_REMINDER_CLOSE}`;
     const addGlobal = (base: string) =>

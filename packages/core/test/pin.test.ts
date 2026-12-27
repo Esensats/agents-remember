@@ -29,6 +29,11 @@ test("isPinned: false without the token, true with it", () => {
   assert.equal(isPinned({ line: "a fact" }), false);
   // A word that only contains "pin" is not the token.
   assert.equal(isPinned({ meta: "<!-- 2026-12-11T19:32Z [037433a2] pinning -->", line: "a fact" }), false);
+  assert.equal(isPinned({ meta: "<!-- 2026-12-11T19:32Z [037433a2] no-pin -->", line: "a fact" }), false);
+  assert.equal(withPin("<!-- 2026-12-11T19:32Z [037433a2] no-pin -->", false),
+    "<!-- 2026-12-11T19:32Z [037433a2] no-pin -->");
+  assert.equal(withPin("<!-- 2026-12-11T19:32Z [037433a2] no-pin -->", true),
+    "<!-- 2026-12-11T19:32Z [037433a2] no-pin pin -->");
 });
 
 test("isPinned: true beside tokens core does not know", () => {
