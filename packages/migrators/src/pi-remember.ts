@@ -92,8 +92,23 @@ export const piRememberV1: MemoryMigrator = {
     const inPlace = sourcePath === targetPath;
     if (!inPlace) {
       try {
-        await lstat(join(targetPath, "remember.json"));
-        throw new MigrationError(`Target already initialized at ${JSON.stringify(targetPath)}.`);
+        const targetInfo = await lstat(targetPath);
+        if (!targetInfo.isDirectory()) {
+          throw new MigrationError(`Target exists and is not a directory: ${JSON.stringify(targetPath)}.`);
+        }
+        let initialized = false;
+        try {
+          await lstat(join(targetPath, "remember.json"));
+          initialized = true;
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+        if (initialized) {
+          throw new MigrationError(`Target already initialized at ${JSON.stringify(targetPath)}.`);
+        }
+        if ((await readdir(targetPath)).length > 0) {
+          throw new MigrationError(`Target directory is not empty: ${JSON.stringify(targetPath)}. Nothing was overwritten.`);
+        }
       } catch (error) {
         if (!missing(error)) throw error;
       }

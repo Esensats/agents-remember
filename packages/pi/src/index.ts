@@ -160,11 +160,9 @@ function projectedRememberMatches(sessionManager: unknown, expected: string): bo
  * and the target is not initialized. The model asks the user; nothing is
  * written without consent.
  */
-async function migrationNotice(cwd: string, config: RememberConfig): Promise<string> {
+async function migrationNotice(workspace: string, config: RememberConfig): Promise<string> {
   try {
-    const resolved = await storesFor(cwd, config);
-    if (resolved.status !== "resolved") return "";
-    const detection = await detectForWorkspace(resolved.root, config);
+    const detection = await detectForWorkspace(workspace, config);
     if (!detection) return "";
     const targetVersion = await readStoreVersion({ dir: detection.target });
     if (targetVersion !== null) return "";
@@ -192,7 +190,18 @@ async function migrationNotice(cwd: string, config: RememberConfig): Promise<str
 export default function (pi: ExtensionAPI) {
   const config = loadConfig();
   const ledger = new SnapshotLedger({ maxChars: config.deltaChars, maxSessions: 8 });
-  let noticeWorkspace: string | null = null;
+  /** Canonical workspaces already offered a migration, per session. */
+  const migrationOffers = new Map<string, Set<string>>();
+  const migrationOffered = (session: string, workspace: string): boolean =>
+    migrationOffers.get(session)?.has(workspace) === true;
+  const markMigrationOffered = (session: string, workspace: string): void => {
+    let workspaces = migrationOffers.get(session);
+    if (workspaces === undefined) {
+      workspaces = new Set();
+      migrationOffers.set(session, workspaces);
+    }
+    workspaces.add(workspace);
+  };
   /** Pi runs one session at a time; this is its key and its pending change block. */
   let sessionKey = "session";
   let reminder = "";
@@ -421,7 +430,6 @@ export default function (pi: ExtensionAPI) {
     sessionKey = keyOf(ctx);
     if (previousKey !== sessionKey) ledger.forget(previousKey);
     ledger.forget(sessionKey);
-    noticeWorkspace = null;
     reminder = "";
     pending = null;
     acknowledged = null;
@@ -539,9 +547,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     let notice = "";
-    if (noticeWorkspace !== ctx.cwd) {
-      notice = await migrationNotice(ctx.cwd, config);
-      if (notice) noticeWorkspace = ctx.cwd;
+    if (!migrationOffered(sessionKey, resolved.root)) {
+      notice = await migrationNotice(resolved.root, config);
+      if (notice) markMigrationOffered(sessionKey, resolved.root);
     }
     // The migration notice is not memory: it rides with the reminder, so the
     // section stays byte-identical for the whole session.
@@ -604,8 +612,9 @@ export default function (pi: ExtensionAPI) {
       }
       acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), pending.hints);
       pending = null;
-      reminder = "";
     }
+    // The block, whether a delta or a one-shot migration offer, goes out once.
+    reminder = "";
     return { messages };
   });
 
@@ -667,6 +676,7 @@ export default function (pi: ExtensionAPI) {
       if (!detection) return `No legacy memory store found for ${resolved.root}.`;
       try {
         const report = await migrate({ source: detection.source, target: detection.target });
+        await refreshReminder(ctx.cwd);
         return formatReport(report);
       } catch (error) {
         return `Migration refused: ${(error as Error).message}`;

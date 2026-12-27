@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -167,6 +167,12 @@ function notePath(result: ToolResult): string {
   const match = success(result).match(/Stored note: (notes\/[^\n]+)/);
   assert.ok(match, textOf(result));
   return match[1];
+}
+
+async function writeLegacyStore(dir: string, fact: string, id: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "pi-remember.json"), '{\n  "version": 1\n}\n');
+  await writeFile(join(dir, "MEMORY.md"), `\n<!-- 2026-10-20T10:00:00Z [${id}] -->\n${fact}\n`);
 }
 
 const validNoteFrontmatter = (description: string, id: string) => [
@@ -1351,6 +1357,89 @@ describe("legacy stores", () => {
     const second = await f.prompt();
     assert.doesNotMatch(second.remember ?? "", /<remember-migration>/);
     assert.match(second.remember ?? "", /Copied fact\./);
+  });
+
+  test("delivers a migration offer only once across context calls", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeLegacyStore(join(cwd, ".pi", "memory"), "Legacy fact.", "aaaaaaaa");
+      },
+    });
+    await f.start();
+    await f.prompt();
+    assert.match(await f.reminder(), /<remember-migration>/);
+    assert.equal(await f.reminder(), "", "the offer is not repeated on the next request");
+  });
+
+  test("a successful /memory migrate command clears a pending migration offer", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeLegacyStore(join(cwd, ".pi", "memory"), "Legacy fact.", "aaaaaaaa");
+      },
+    });
+    await f.start();
+    await f.prompt();
+    await f.command("migrate");
+    assert.match(f.notifications.at(-1)!.message, /Migrated/);
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "the stale offer is gone");
+  });
+
+  test("suppresses the offer per session and canonical workspace across resumes", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd, other }) => {
+        await writeLegacyStore(join(cwd, ".pi", "memory"), "First workspace fact.", "aaaaaaaa");
+        await writeLegacyStore(join(other, ".pi", "memory"), "Second workspace fact.", "bbbbbbbb");
+      },
+    });
+    await f.start();
+    await f.prompt();
+    assert.match(await f.reminder(), /<remember-migration>/);
+
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    await f.prompt();
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "resume does not re-offer");
+
+    f.ctx.cwd = f.other;
+    await f.prompt();
+    assert.match(await f.reminder(), /<remember-migration>/, "another workspace gets its own offer");
+
+    f.ctx.cwd = f.cwd;
+    await f.prompt();
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "returning to the first workspace stays quiet");
+
+    const alias = join(f.base, "workspace-alias");
+    await symlink(f.cwd, alias, "dir");
+    f.ctx.cwd = alias;
+    await f.prompt();
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "a symlinked alias shares the canonical workspace");
+
+    f.session.getSessionId = () => "second-session";
+    await f.start();
+    await f.prompt();
+    assert.match(await f.reminder(), /<remember-migration>/, "a new session gets a fresh offer");
+  });
+
+  test("offers the in-place migration when both legacy stores exist", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        await writeLegacyStore(join(cwd, ".pi", "memory"), "Source legacy fact.", "aaaaaaaa");
+        await writeLegacyStore(memoryDir(cwd), "Target legacy fact.", "bbbbbbbb");
+      },
+    });
+    await f.start();
+    await f.prompt();
+    const notice = await f.reminder();
+    assert.match(notice, /<remember-migration>/);
+    assert.match(notice, /missing only remember\.json/);
+    assert.doesNotMatch(notice, /no remember store exists/);
+
+    const report = success(await f.call("memory_migrate", {}));
+    assert.match(report, /Migrated in place/);
+    assert.match(await readFile(memoryFile(f.cwd), "utf8"), /Target legacy fact\./);
+    assert.doesNotMatch(await readFile(memoryFile(f.cwd), "utf8"), /Source legacy fact\./);
+    assert.match(await readFile(join(f.cwd, ".pi", "memory", "MEMORY.md"), "utf8"), /Source legacy fact\./);
+    assert.equal(existsSync(join(memoryDir(f.cwd), "remember.json")), true);
   });
 
   test("memory_migrate refuses an already initialized target and reports missing sources", async (t) => {

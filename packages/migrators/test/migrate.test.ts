@@ -78,6 +78,22 @@ test("an initialized target is refused", async () => {
   await assert.rejects(migrate({ source, target }), /already initialized/);
 });
 
+test("a nonempty unmarked target blocks copy detection but allows in-place detection", async () => {
+  const { source, target } = await fixture();
+  await mkdir(target, { recursive: true });
+  assert.equal((await detectMigrations(source, target)).length, 1, "an empty target accepts a copy");
+
+  await writeFile(join(target, "MEMORY.md"), "occupied\n");
+  assert.deepEqual(await detectMigrations(source, target), []);
+  await assert.rejects(migrate({ source, target }), /not empty/);
+
+  await writeFile(join(target, "pi-remember.json"), '{"version": 1}\n');
+  const inPlace = await detectMigrations(target, target);
+  assert.equal(inPlace.length, 1);
+  assert.equal(inPlace[0].source, target);
+  assert.equal(inPlace[0].target, target);
+});
+
 test("duplicate memo IDs keep the first note and report the rest", async () => {
   const { source, target } = await fixture();
   await writeFile(join(source, "notes", "2026-10-18-second.md"), NOTE("Second note", "c3d4e5f6"));
