@@ -677,7 +677,6 @@ export default function (pi: ExtensionAPI) {
 
   interface ReminderPlanResult {
     text: string;
-    hints: StaleHintLine[];
     allHints: StaleHintLine[];
   }
 
@@ -700,7 +699,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
-    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], allHints: [] };
+    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", allHints: [] };
     const deltaAt = (maxChars?: number): string =>
       deltaForState(sessionKey, inputs.state, inputs.global.text, maxChars);
     const fullDelta = deltaAt();
@@ -715,7 +714,7 @@ export default function (pi: ExtensionAPI) {
       hints,
       config.deltaChars,
     );
-    return { text: plan.text, hints: plan.deliveredHints, allHints: hints };
+    return { text: plan.text, allHints: hints };
   };
 
   /** Remember what plan the live state produced, so delivery advances to it. */
