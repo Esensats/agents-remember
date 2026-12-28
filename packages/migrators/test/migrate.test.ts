@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { detectMigrations, migrate, piRememberV1 } from "../src/index.ts";
+import { detectMigrations, migrate, MigrationError, piRememberV1 } from "../src/index.ts";
 
 const NOTE = (description: string, id: string) =>
   `---\ndescription: "${description}"\nmemory-id: "${id}"\ncreated-date: "2026-10-18T16:10:33.000Z"\nlast-modified-date: "2026-10-18T16:10:33.000Z"\n---\n## Body\n\nDetails.\n`;
@@ -92,6 +92,31 @@ test("a nonempty unmarked target blocks copy detection but allows in-place detec
   assert.equal(inPlace.length, 1);
   assert.equal(inPlace[0].source, target);
   assert.equal(inPlace[0].target, target);
+});
+
+test("a regular file target is refused without touching it", async () => {
+  const { root, source, target } = await fixture();
+  await mkdir(join(root, ".agents"), { recursive: true });
+  await writeFile(target, "occupied file\n");
+  assert.deepEqual(await detectMigrations(source, target), []);
+  await assert.rejects(
+    migrate({ source, target }),
+    (error: unknown) => error instanceof MigrationError && /not a directory/.test(error.message),
+  );
+  assert.equal(await readFile(target, "utf8"), "occupied file\n");
+});
+
+test("a target under a regular-file ancestor is refused cleanly", async () => {
+  const { root, source, target } = await fixture();
+  await writeFile(join(root, ".agents"), "not a directory\n");
+  assert.deepEqual(await detectMigrations(source, target), []);
+  await assert.rejects(
+    migrate({ source, target }),
+    (error: unknown) => error instanceof MigrationError && /not a directory/.test(error.message),
+  );
+  await assert.rejects(piRememberV1.plan(source, target), (error: unknown) =>
+    error instanceof MigrationError && /not a directory/.test(error.message));
+  assert.equal(await readFile(join(root, ".agents"), "utf8"), "not a directory\n");
 });
 
 test("duplicate memo IDs keep the first note and report the rest", async () => {

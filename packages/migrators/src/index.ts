@@ -15,8 +15,7 @@ export function defaultLocations(workspace: string): { source: string; target: s
 }
 
 function missingPath(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error &&
-    (error.code === "ENOENT" || error.code === "ENOTDIR");
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
 /**

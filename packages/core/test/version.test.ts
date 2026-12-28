@@ -91,3 +91,22 @@ test("a malformed marker is refused", async () => {
   await writeFile(join(store.dir, VERSION_FILE), "not json\n");
   await assert.rejects(readStoreVersion(store), StoreMigrationError);
 });
+
+test("a non-directory store path is refused as a migration error", async () => {
+  const root = await workspace();
+  const store = local(root);
+  await mkdir(join(root, ".agents"), { recursive: true });
+  await writeFile(store.dir, "not a directory\n");
+  await assert.rejects(readStoreVersion(store), (error: unknown) =>
+    error instanceof StoreMigrationError && /not a directory/.test(error.message));
+  assert.equal(await readFile(store.dir, "utf8"), "not a directory\n");
+});
+
+test("a store path under a regular-file ancestor is refused as a migration error", async () => {
+  const root = await workspace();
+  const store = local(root);
+  await writeFile(join(root, ".agents"), "not a directory\n");
+  await assert.rejects(readStoreVersion(store), (error: unknown) =>
+    error instanceof StoreMigrationError && /not a directory/.test(error.message));
+  assert.equal(await readFile(join(root, ".agents"), "utf8"), "not a directory\n");
+});
