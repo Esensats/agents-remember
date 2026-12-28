@@ -131,6 +131,7 @@ function isFrozenState(value: unknown): value is SnapshotState {
     typeof note.created === "string" && typeof note.modified === "string");
   const nestedOk = value.nested.every((store) =>
     isRecord(store) && typeof store.rel === "string" &&
+    (store.rawRel === undefined || typeof store.rawRel === "string") &&
     typeof store.facts === "number" && typeof store.notes === "number");
   const revisionsOk = value.revisions === undefined || isFrozenRevisions(value.revisions);
   return factsOk && notesOk && nestedOk && revisionsOk;

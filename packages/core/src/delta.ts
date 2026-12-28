@@ -125,7 +125,7 @@ function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["
  * absolute root suffix; strip it for states persisted before `rawRel` existed.
  */
 function nestedRawRel(entry: Pick<StateNested, "rel" | "rawRel">): string {
-  if (entry.rawRel !== undefined) return entry.rawRel;
+  if (typeof entry.rawRel === "string") return entry.rawRel;
   const match = /^(.*) \(([\\/][^]*|[A-Za-z]:[\\/][^]*)\)$/.exec(entry.rel);
   return match === null ? entry.rel : match[1];
 }

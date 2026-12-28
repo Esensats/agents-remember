@@ -629,6 +629,13 @@ test("delta: ancestor coverage compares raw relative labels, not advertised disp
     nested: [{ rel: "repos/a/b (/work/repos/a/b)", facts: 2, notes: 0 }],
   };
   assert.deepEqual(diffStates(legacyBefore, after).nestedRemoved, []);
+
+  // Malformed non-string rawRel falls back to the display-label prefix instead of throwing.
+  const malformedBefore = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a/b (/work/repos/a/b)", rawRel: 5 as unknown as string, facts: 2, notes: 0 }],
+  };
+  assert.deepEqual(diffStates(malformedBefore, after).nestedRemoved, []);
 });
 
 

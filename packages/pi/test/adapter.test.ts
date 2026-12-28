@@ -1604,6 +1604,18 @@ describe("session resume", () => {
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
     assert.equal(f.appends.length, 4, "head mismatch triggers a new freeze");
+
+    // A nested state entry with a non-string rawRel is malformed input.
+    const validFourth = f.appends[3].data as Record<string, unknown>;
+    const badRawRelState = structuredClone(validFourth.state) as { nested: Record<string, unknown>[] };
+    badRawRelState.nested = [{ rel: "a (/work/a)", rawRel: 5, facts: 1, notes: 0 }];
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push(frozenEntry({ ...validFourth, state: badRawRelState }, "custom-bad-rawrel"));
+    f.addSystemMessage({ remember: base });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(f.appends.length, 5, "non-string rawRel triggers a new freeze");
   });
 
   test("a tail-announced change is announced again after resume", async (t) => {
