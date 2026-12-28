@@ -364,3 +364,116 @@ test("ledger: an ordinary text change renders the same block until advance, whic
   assert.equal(ledger.delta("session-text", current), "", "a delivered text change is not repeated");
   assert.equal(ledger.text("session-text"), "frozen head bytes", "the frozen snapshot text stays byte-identical");
 });
+
+test("delta: indentation and repeated spaces are formatting, not fact changes", async (t) => {
+  const paths = await store(t);
+  const identified = await appendEntry(paths, "first fact stays stable");
+  const text = await readFile(paths.memoryFile, "utf8");
+  await writeFile(paths.memoryFile, `${text}\nLegacy fact without id\n`, "utf8");
+  const before = await captureState(paths);
+
+  const reformatted = (await readFile(paths.memoryFile, "utf8"))
+    .replace("first fact stays stable", "   first fact   stays stable")
+    .replace("Legacy fact without id", "\tLegacy  fact   without id  ");
+  await writeFile(paths.memoryFile, reformatted, "utf8");
+  const after = await captureState(paths);
+  assert.deepEqual(diffStates(before, after), EMPTY_DELTA);
+  assert.equal(formatDelta(diffStates(before, after), { maxChars: 900 }), "");
+
+  // A real text edit still reports one replacement even through formatting noise.
+  await writeFile(paths.memoryFile, reformatted.replace("stays stable", "is stable"), "utf8");
+  const changed = diffStates(before, await captureState(paths));
+  assert.equal(changed.count, 1);
+  assert.equal(changed.changed.length, 1);
+  assert.equal(entryId(changed.changed[0]), identified.id);
+});
+
+test("delta: a legacy note reference and its frontmatter note count once", async (t) => {
+  const paths = await store(t);
+  const note = await writeNote(paths, "Project rules", "Run the checks before merging.");
+  const otherMeta = "<!-- 2026-12-19T10:00Z [aaaaaaaa] -->";
+  const legacyMeta = `<!-- 2026-01-01T00:00Z [${note.id}] -->`;
+  const memory = `${legacyMeta}\n#note [[${note.noteRel}]] Project rules\n\n${otherMeta}\nAnother fact\n`;
+  await writeFile(paths.memoryFile, memory, "utf8");
+
+  const before = await captureState(paths);
+  assert.deepEqual(before.facts.map((entry) => entry.line), ["Another fact"], "indexed ref is not also a fact");
+  assert.deepEqual(before.notes.map((item) => item.rel), [note.noteRel]);
+  assert.deepEqual(diffStates(before, before), EMPTY_DELTA);
+
+  // Dropping only the legacy index line leaves the still-catalogued note unchanged.
+  await writeFile(paths.memoryFile, `${otherMeta}\nAnother fact\n`, "utf8");
+  assert.deepEqual(diffStates(before, await captureState(paths)), EMPTY_DELTA);
+
+  // Restore the legacy layout, then forget the note: one removal, not two.
+  await writeFile(paths.memoryFile, memory, "utf8");
+  const forgotten = await forgetEntries(paths, "Project rules");
+  assert.equal(forgotten.removed.length, 1);
+  const delta = diffStates(before, await captureState(paths));
+  assert.equal(delta.count, 1);
+  assert.equal(delta.removed.length, 0);
+  assert.equal(delta.notesRemoved.length, 1);
+  const reminder = formatDelta(delta, { maxChars: 900 });
+  assert.match(reminder, /- note \[\[notes\/.*\.md\]\] Project rules/);
+  assert.doesNotMatch(reminder, /#note \[\[/);
+
+  // An older frozen state that still carries the raw reference is filtered too.
+  const oldState = {
+    facts: [
+      { meta: legacyMeta, line: `#note [[${note.noteRel}]] Project rules` },
+      { meta: otherMeta, line: "Another fact" },
+    ],
+    notes: before.notes,
+    nested: [],
+  };
+  assert.deepEqual(diffStates(oldState, before), EMPTY_DELTA);
+});
+
+test("ledger: global comparison ignores formatting, comment metadata, timestamps and reordering", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const state = { facts: [], notes: [], nested: [] };
+  const base = [
+    "<!-- 2026-11-01T10:00Z [11111111] -->",
+    "Fact alpha",
+    "",
+    "<!-- 2026-11-02T10:00Z [22222222] pin -->",
+    "Fact beta",
+    "",
+    "<!-- 2026-11-03T10:00Z [33333333] modified 2026-11-03T11:00Z -->",
+    "#note [[notes/a.md]] Alpha note",
+    "",
+  ].join("\n");
+  ledger.freeze("session-global", state, "frozen head", base);
+  assert.equal(ledger.delta("session-global", state, { globalText: base }), "");
+
+  const noisy = [
+    "<!-- 2026-12-01T09:00Z [33333333] modified 2027-01-01T00:00Z -->",
+    "#note   [[notes/a.md]]   Alpha   note",
+    "",
+    "<!-- 2026-12-02T09:00Z [22222222] pin reviewed -->",
+    "Fact   beta",
+    "",
+    "<!-- 2026-12-03T09:00Z [11111111] reviewed -->",
+    "\tFact alpha",
+    "",
+    "",
+  ].join("\r\n");
+  assert.equal(ledger.delta("session-global", state, { globalText: noisy }), "",
+    "blank lines, CRLF, indentation, comment tokens, note timestamps and reordering are not changes");
+
+  ledger.advance("session-global", state, { globalText: noisy });
+  assert.equal(ledger.delta("session-global", state, { globalText: noisy }), "");
+  assert.match(ledger.delta("session-global", state, {
+    globalText: base.replace("Fact alpha", "Fact alpha changed"),
+  }), /global memory changed/);
+  assert.match(ledger.delta("session-global", state, {
+    globalText: base.replace("Alpha note", "Alpha note revised"),
+  }), /global memory changed/);
+  assert.match(ledger.delta("session-global", state, {
+    globalText: `${base}\n<!-- [44444444] -->\nNew fact\n`,
+  }), /global memory changed/);
+
+  ledger.freeze("session-empty", state, "frozen head", "");
+  assert.equal(ledger.delta("session-empty", state, { globalText: "\n\r\n" }), "",
+    "a trailing blank line alone is not a global change");
+});
