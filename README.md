@@ -246,18 +246,20 @@ A workspace can hold child workspaces with stores of their own
 project root (scanning an already-resolved root exactly, without climbing again);
 under `repo-shared` it skips linked worktrees that map back to the main
 repository and keeps separate nested repositories and non-Git banks. The
-snapshot lists each bank — relative label plus advertised absolute canonical
-root, fact count, note count — under `## Nested workspace memory`, and Pi's
-just-in-time reminder uses the same absolute root. Their facts are never merged
-into the parent block; the model reads one on purpose with
-`memory_read({root: "<advertised absolute path>"})`, which also works from a
-repository subdirectory.
+snapshot lists each non-empty bank — relative label plus advertised absolute
+canonical root, fact count, note count — under `## Nested workspace memory`,
+and Pi's just-in-time reminder uses the same absolute root. Empty banks are
+omitted. Their facts are never merged into the parent block; the model reads one
+on purpose with `memory_read({root: "<advertised absolute path>"})`, which also
+works from a repository subdirectory.
 
 The section header is an instruction, not a syntax note: it names the trigger
 ("before you change code in one") and the exact call. The Pi adapter also
-announces a bank just in time: when a tool touches a path inside one, a single
-`<system_reminder>` names that bank and its counts, once per session, and it
-disappears after the session reads the bank. A model does not read a bank it was
+announces a bank just in time: when a successful tool result touches a path
+inside a non-empty bank, a single `<system_reminder>` names that bank and its
+counts. Each notice is delivered once and retired; the session announces at
+most three banks, and a bank the session successfully read is never announced,
+nor is one that was deleted or emptied. A model does not read a bank it was
 never told it is inside.
 
 Because the tools are billed on every request, all copy lives in one place

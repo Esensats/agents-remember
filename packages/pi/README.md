@@ -178,15 +178,18 @@ bank. Compaction still takes a fresh snapshot baseline. Custom entries do not
 enter model context. Keep session files private as you would the memory stores.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
-are discovered below the resolved project root and listed under
-`## Nested workspace memory` with their relative label, advertised absolute
-canonical root, fact count, and note count, under a header that says when to
-read one. Their facts are never merged into the parent block; use
+are discovered below the resolved project root; only non-empty banks are listed
+under `## Nested workspace memory`, with their relative label, advertised
+absolute canonical root, fact count, and note count, under a header that says
+when to read one. Their facts are never merged into the parent block; use
 `memory_read({root: "<advertised absolute path>"})` to read one from any
-repository subdirectory. When a tool touches a path inside such a bank, Pi names
-that bank once in a `<system_reminder>` with the advertised absolute root, and
-the notice goes away after the session reads the bank; later touches, reloads,
-resumes, and compactions do not announce a bank already noticed or read. Under `repo-shared`,
+repository subdirectory. When a successful tool result touches a path inside a
+non-empty bank, Pi names that bank in one `<system_reminder>` with the
+advertised absolute root. The notice is delivered once and retired, capped at
+three announced banks per session; a bank the session successfully read is
+never announced (nor is one that was deleted or emptied), and later touches,
+reloads, resumes, and compactions do not announce a bank already noticed or
+read. Under `repo-shared`,
 discovery skips linked worktrees mapped to the main repository while keeping
 separate nested repositories and non-Git banks.
 
