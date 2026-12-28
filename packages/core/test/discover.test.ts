@@ -51,7 +51,7 @@ test("discover: the session's own bank is not a result", async (t) => {
 test("discover: depth 1 does not see a grandchild, depth 2 does", async (t) => {
   const at = await root(t);
   await mkdir(join(at, "repos", "deep"), { recursive: true });
-  await bank(join(at, "repos", "deep"));
+  await bank(join(at, "repos", "deep"), ["deep fact"]);
   assert.deepEqual((await discoverNestedStores(at, { dirName: ".agents", depth: 1, cacheTtlMs: 0 })).stores, []);
   assert.deepEqual((await discoverNestedStores(at, { dirName: ".agents", depth: 2, cacheTtlMs: 0 }))
     .stores.map((store) => store.rel), ["repos/deep"]);
@@ -59,8 +59,8 @@ test("discover: depth 1 does not see a grandchild, depth 2 does", async (t) => {
 
 test("discover: a bank is a leaf, so its own sub-banks are not separate results", async (t) => {
   const at = await root(t);
-  await bank(join(at, "outer"));
-  await bank(join(at, "outer", "inner"));
+  await bank(join(at, "outer"), ["outer fact"]);
+  await bank(join(at, "outer", "inner"), ["inner fact"]);
   assert.deepEqual((await scan(at)).stores.map((store) => store.rel), ["outer"]);
 });
 
@@ -99,10 +99,18 @@ test("discover: a directory with content but no MEMORY.md is not a bank", async 
   assert.deepEqual((await scan(at)).stores, []);
 });
 
+test("discover: initialized banks with no facts or notes are not advertised", async (t) => {
+  const at = await root(t);
+  await bank(join(at, "empty"));
+  await bank(join(at, "notes-only"), [], ["2026-11-01-note.md"]);
+  const found = await scan(at);
+  assert.deepEqual(found.stores.map((store) => [store.rel, store.facts, store.notes]), [["notes-only", 0, 1]]);
+});
+
 test("discover: symlinked directories are neither followed nor probed", async (t) => {
   const at = await root(t);
   const outside = await root(t);
-  await bank(outside);
+  await bank(outside, ["outside fact"]);
   await symlink(outside, join(at, "link"));
   await symlink(join(at, "loop"), join(at, "loop")).catch(() => undefined);
   const found = await scan(at);
@@ -111,7 +119,7 @@ test("discover: symlinked directories are neither followed nor probed", async (t
 
 test("discover: deterministic order and byte-stable multiset across calls", async (t) => {
   const at = await root(t);
-  for (const name of ["zulu", "alpha", "mike"]) await bank(join(at, name));
+  for (const name of ["zulu", "alpha", "mike"]) await bank(join(at, name), ["fact"]);
   const first = await scan(at);
   const second = await scan(at);
   assert.deepEqual(first.stores.map((store) => store.rel), ["alpha", "mike", "zulu"]);
@@ -122,7 +130,7 @@ test("discover: deterministic order and byte-stable multiset across calls", asyn
 
 test("discover: maxStores and maxDirectories bound the walk and report truncation", async (t) => {
   const at = await root(t);
-  for (const name of ["a", "b", "c"]) await bank(join(at, name));
+  for (const name of ["a", "b", "c"]) await bank(join(at, name), ["fact"]);
   const limited = await discoverNestedStores(at, { dirName: ".agents", maxStores: 2, cacheTtlMs: 0 });
   assert.equal(limited.stores.length, 2);
   assert.equal(limited.truncated, true);
@@ -134,7 +142,7 @@ test("discover: maxStores and maxDirectories bound the walk and report truncatio
 
 test("discover: a reached time budget returns a partial scan, not an error", async (t) => {
   const at = await root(t);
-  for (const name of ["a", "b", "c"]) await bank(join(at, name));
+  for (const name of ["a", "b", "c"]) await bank(join(at, name), ["fact"]);
   let clock = 0;
   const limited = await discoverNestedStores(at, {
     dirName: ".agents", budgetMs: 1, now: () => (clock += 10), cacheTtlMs: 0,
@@ -145,7 +153,7 @@ test("discover: a reached time budget returns a partial scan, not an error", asy
 
 test("discover: an aborted signal stops the walk without throwing", async (t) => {
   const at = await root(t);
-  for (const name of ["a", "b"]) await bank(join(at, name));
+  for (const name of ["a", "b"]) await bank(join(at, name), ["fact"]);
   const controller = new AbortController();
   controller.abort();
   const found = await discoverNestedStores(at, { dirName: ".agents", signal: controller.signal, cacheTtlMs: 0 });
@@ -171,13 +179,13 @@ test("discover: a large MEMORY.md is read up to the byte cap only", async (t) =>
 
 test("discover: the cache serves the same result inside the TTL and rescans after it", async (t) => {
   const at = await root(t);
-  await bank(join(at, "first"));
+  await bank(join(at, "first"), ["first fact"]);
   let clock = 1_000;
   const options = { dirName: ".agents", cacheTtlMs: 30_000, now: () => clock };
   const before = await discoverNestedStores(at, options);
   assert.deepEqual(before.stores.map((store) => store.rel), ["first"]);
 
-  await bank(join(at, "second"));
+  await bank(join(at, "second"), ["second fact"]);
   clock += 10_000;
   const cached = await discoverNestedStores(at, options);
   assert.equal(cached, before, "one walk is shared inside the TTL");
@@ -194,7 +202,7 @@ test("discover: the cache serves the same result inside the TTL and rescans afte
 
 test("discover: concurrent callers share one walk", async (t) => {
   const at = await root(t);
-  await bank(join(at, "one"));
+  await bank(join(at, "one"), ["one fact"]);
   const options = { dirName: ".agents", cacheTtlMs: 30_000 };
   const [a, b] = await Promise.all([
     discoverNestedStores(at, options),
@@ -205,7 +213,7 @@ test("discover: concurrent callers share one walk", async (t) => {
 
 test("discover: reading never creates a file", async (t) => {
   const at = await root(t);
-  await bank(join(at, "one"));
+  await bank(join(at, "one"), ["one fact"]);
   const before = await readdir(at, { recursive: true });
   await scan(at);
   assert.deepEqual(await readdir(at, { recursive: true }), before);

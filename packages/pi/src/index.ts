@@ -13,6 +13,7 @@ import {
   planReminder,
   SnapshotLedger,
   ensureStoreVersion,
+  invalidateNestedScan,
   readStoreVersion,
   staleHintLines,
   type NestedStore,
@@ -56,8 +57,11 @@ const MAX_SUPPRESSION_ENTRY_BYTES = 64 * 1024;
 /** Bounds for the just-in-time nested-bank notices per session. */
 const MAX_NESTED_NOTICES = 3;
 
-/** Argument fields that can name a file or directory a tool is about to touch. */
-const PATH_FIELDS = ["path", "file_path", "filePath", "command", "pattern", "notebook_path"];
+/** Argument fields that name a workspace file or directory a tool operated on. */
+const PATH_INPUT_FIELDS = ["path", "file_path", "filePath", "notebook_path"];
+
+/** Tools whose command argument is a shell command that may name workspace paths. */
+const COMMAND_TOOLS = new Set(["bash", "powershell"]);
 
 /** Tools that can change what a snapshot shows. */
 const MUTATING = new Set([
@@ -83,6 +87,7 @@ interface SuppressionEntryData {
   session: string;
   cwd: string;
   covered: string[];
+  announced?: string[];
   migrationOffered: boolean;
   acknowledged?: SnapshotRevisions;
 }
@@ -147,6 +152,8 @@ function parseSuppressionEntry(data: unknown, cwd: string): SuppressionEntryData
   if (data.v !== SUPPRESSION_ENTRY_VERSION || data.cwd !== cwd) return null;
   if (typeof data.session !== "string" || data.session.length === 0) return null;
   if (!Array.isArray(data.covered) || !data.covered.every((rel) => typeof rel === "string")) return null;
+  if (data.announced !== undefined &&
+      (!Array.isArray(data.announced) || !data.announced.every((rel) => typeof rel === "string"))) return null;
   if (typeof data.migrationOffered !== "boolean") return null;
   if (data.acknowledged !== undefined && !isFrozenRevisions(data.acknowledged)) return null;
   return {
@@ -154,6 +161,7 @@ function parseSuppressionEntry(data: unknown, cwd: string): SuppressionEntryData
     session: data.session,
     cwd,
     covered: data.covered,
+    ...(data.announced === undefined ? {} : { announced: data.announced }),
     migrationOffered: data.migrationOffered,
     ...(data.acknowledged === undefined ? {} : { acknowledged: data.acknowledged }),
   };
@@ -265,10 +273,20 @@ export default function (pi: ExtensionAPI) {
   let acknowledgedGlobalText: string | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
   let nestedStores: NestedStore[] = [];
+  /** Pending one-shot notices keyed by bank rel. */
   const nestedNotices = new Map<string, string>();
   /** Banks already announced or read this session; never announce them again. */
   const nestedCovered = new Set<string>();
+  /** Banks queued or read this session, persisted suppression loaded included. */
+  const nestedSettled = new Set<string>();
+  /** Banks queued for a notice this session; bounds total notices per session. */
+  const nestedAnnounced = new Set<string>();
+  /** Canonical store directories whose content this session successfully read. */
+  const nestedReadDirs = new Set<string>();
   let lastPersistedSuppression = "";
+
+  const nestedKey = (store: Pick<NestedStore, "rel">): string => store.rel;
+  const nestedStoreDir = (store: Pick<NestedStore, "memoryFile">): string => resolve(dirname(store.memoryFile));
 
   const compositeKey = (base: string, workspace: string): string => `${base}\u0000${workspace}`;
 
@@ -278,6 +296,16 @@ export default function (pi: ExtensionAPI) {
     } catch {
       return baseSessionKey;
     }
+  };
+
+  /** Drop the just-in-time notices: their bytes belong to the conversation so far. */
+  const clearNestedNotices = (): void => {
+    nestedStores = [];
+    nestedNotices.clear();
+    nestedCovered.clear();
+    nestedSettled.clear();
+    nestedAnnounced.clear();
+    nestedReadDirs.clear();
   };
 
   /** The notices, oldest first, as one block; `""` when there are none. */
@@ -293,6 +321,7 @@ export default function (pi: ExtensionAPI) {
       session: baseSessionKey,
       cwd: activeWorkspace,
       covered: [...nestedCovered].sort(),
+      ...(nestedAnnounced.size === 0 ? {} : { announced: [...nestedAnnounced].sort() }),
       migrationOffered: migrationOfferSuppressed,
       ...(acknowledged === null ? {} : {
         acknowledged: {
@@ -343,6 +372,9 @@ export default function (pi: ExtensionAPI) {
     pendingNotice = "";
     nestedStores = [];
     nestedNotices.clear();
+    nestedSettled.clear();
+    nestedAnnounced.clear();
+    nestedReadDirs.clear();
   };
 
   /**
@@ -422,7 +454,14 @@ export default function (pi: ExtensionAPI) {
         const data = parseSuppressionEntry(entry.data, activeWorkspace);
         if (data === null || data.session !== baseSessionKey) continue;
         nestedCovered.clear();
-        for (const rel of data.covered) nestedCovered.add(rel);
+        nestedSettled.clear();
+        nestedAnnounced.clear();
+        nestedReadDirs.clear();
+        for (const rel of data.covered) {
+          nestedCovered.add(rel);
+          nestedSettled.add(rel);
+        }
+        for (const rel of data.announced ?? []) nestedAnnounced.add(rel);
         migrationOfferSuppressed = data.migrationOffered;
         if (migrationOfferSuppressed) noticeWorkspace = activeWorkspace;
         if (data.acknowledged !== undefined && ledger.snapshotAt(sessionKey) !== null) {
@@ -461,10 +500,93 @@ export default function (pi: ExtensionAPI) {
   };
 
   /**
-   * Tell the model about the bank of a nested workspace it just started
-   * touching, once per session and never after it has read that bank. A nested
-   * bank is invisible otherwise: the snapshot only lists its path and counts,
-   * and a model does not read a bank it was never told it is inside.
+   * Reconcile pending notices with the newest scan: refresh counts in place,
+   * drop notices for vanished or emptied banks, and honor earlier reads.
+   */
+  const reconcileNestedStores = (stores: NestedStore[]): void => {
+    nestedStores = stores;
+    const byKey = new Map<string, NestedStore>();
+    let persistNeeded = false;
+    for (const store of stores) {
+      const key = nestedKey(store);
+      byKey.set(key, store);
+      if (store.facts + store.notes === 0) continue;
+      if (nestedReadDirs.has(nestedStoreDir(store)) || nestedCovered.has(key)) {
+        if (!nestedCovered.has(key)) {
+          nestedCovered.add(key);
+          persistNeeded = true;
+        }
+        nestedSettled.add(key);
+        nestedNotices.delete(key);
+      }
+    }
+    for (const [key, text] of [...nestedNotices]) {
+      const store = byKey.get(key);
+      if (store === undefined || store.facts + store.notes === 0) {
+        nestedNotices.delete(key);
+        continue;
+      }
+      const next = nestedBankReminder(store.rel, describeCounts(store.facts, store.notes), advertiseRoot(store));
+      if (next !== text) nestedNotices.set(key, next);
+    }
+    if (persistNeeded) persistSuppression();
+  };
+
+  /** Paths a successful tool result actually operated on, resolved canonically. */
+  const canonicalTouchedPaths = async (
+    toolName: string,
+    input: Record<string, unknown>,
+    cwd: string,
+  ): Promise<string[]> => {
+    // Memory tools use store-relative note paths and a separate workspace root;
+    // their reads are reconciled from the actual store directories observed.
+    if (toolName.startsWith("memory_")) return [];
+    const values: string[] = [];
+    for (const field of PATH_INPUT_FIELDS) {
+      const value = input[field];
+      if (typeof value === "string" && value.trim().length > 0) values.push(value);
+    }
+    if (COMMAND_TOOLS.has(toolName) && typeof input.command === "string") {
+      for (const token of input.command.match(/"[^"]*"|'[^']*'|\S+/g) ?? []) {
+        const cleaned = token.replace(/^["']|["']$/g, "");
+        if (!cleaned || cleaned.startsWith("-")) continue;
+        // URLs and other scheme-bearing words are strings, not workspace paths.
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned)) continue;
+        const candidate = resolve(cwd, cleaned);
+        const pathLike = /[\\/]/.test(cleaned) || cleaned.startsWith(".") ||
+          cleaned.startsWith("~") || existsSync(candidate);
+        if (pathLike) values.push(cleaned);
+      }
+    }
+    return Promise.all(values.map((value) => canonicalInputPath(cwd, value)));
+  };
+
+  /** Record the nested banks whose content a successful memory_read showed. */
+  const retireNestedRead = async (cwd: string, observed: ObservedBanks | undefined): Promise<void> => {
+    if (!config.nested || observed === undefined) return;
+    let coveredChanged = false;
+    for (const dir of Object.keys(observed)) {
+      const canonical = await canonicalInputPath(cwd, dir);
+      nestedReadDirs.add(canonical);
+      for (const store of nestedStores) {
+        if (nestedStoreDir(store) !== canonical) continue;
+        const key = nestedKey(store);
+        nestedSettled.add(key);
+        nestedNotices.delete(key);
+        if (!nestedCovered.has(key)) {
+          nestedCovered.add(key);
+          coveredChanged = true;
+        }
+      }
+    }
+    if (coveredChanged) persistSuppression();
+  };
+
+  /**
+   * Tell the model once about the bank of a nested workspace a successful tool
+   * result just touched, never after the session read that bank or when the
+   * notice was already delivered. A nested bank is invisible otherwise: the
+   * snapshot only lists its path and counts.
    */
   const noteTouchedBanks = async (
     toolName: string,
@@ -472,67 +594,44 @@ export default function (pi: ExtensionAPI) {
     cwd: string,
   ): Promise<void> => {
     if (!config.nested || nestedStores.length === 0) return;
+    const touchedPaths = await canonicalTouchedPaths(toolName, input, cwd);
+    if (touchedPaths.length === 0) return;
     const inside = (value: string, root: string): boolean =>
       value === root || value.startsWith(root + sep);
-    // A read of a bank is the goal: the notice did its work and goes away.
-    let coveredChanged = false;
-    const readRoot = toolName.startsWith("memory_") && typeof input.root === "string" ? input.root.trim() : "";
-    if (readRoot) {
-      const canonicalRead = await canonicalInputPath(cwd, readRoot);
-      for (const store of nestedStores) {
-        if (!inside(canonicalRead, store.root)) continue;
-        nestedNotices.delete(store.rel);
-        if (!nestedCovered.has(store.rel)) {
-          nestedCovered.add(store.rel);
-          coveredChanged = true;
-        }
-      }
-    }
-    const values = PATH_FIELDS.map((field) => input[field])
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-    if (values.length === 0) {
-      if (coveredChanged) persistSuppression();
-      return;
-    }
-    const touchedPaths = new Set<string>();
-    for (const field of PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value !== "string" || value.trim().length === 0) continue;
-      if (field === "command") {
-        for (const token of value.match(/"[^"]*"|'[^']*'|\S+/g) ?? []) {
-          const cleaned = token.replace(/^["']|["']$/g, "");
-          if (!cleaned || cleaned.startsWith("-")) continue;
-          touchedPaths.add(await canonicalInputPath(cwd, cleaned));
-        }
-      } else {
-        touchedPaths.add(await canonicalInputPath(cwd, value));
-      }
-    }
     for (const store of nestedStores) {
-      if (nestedCovered.has(store.rel) || nestedNotices.has(store.rel) || nestedNotices.size >= MAX_NESTED_NOTICES) continue;
-      const touched = [...touchedPaths].some((path) => inside(path, store.root));
-      if (touched) {
-        nestedNotices.set(store.rel, nestedBankReminder(store.rel, describeCounts(store.facts, store.notes), advertiseRoot(store)));
+      const key = nestedKey(store);
+      if (store.facts + store.notes === 0) continue;
+      if (nestedSettled.has(key) || nestedCovered.has(key) || nestedNotices.has(key)) continue;
+      if (nestedAnnounced.size >= MAX_NESTED_NOTICES) continue;
+      const root = resolve(store.root);
+      if (touchedPaths.some((path) => inside(path, root))) {
+        nestedNotices.set(
+          key,
+          nestedBankReminder(store.rel, describeCounts(store.facts, store.notes), advertiseRoot(store)),
+        );
+        nestedAnnounced.add(key);
+        nestedSettled.add(key);
       }
     }
-    if (coveredChanged) persistSuppression();
   };
 
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_result", async (event, ctx) => {
     try {
-      // The event union is host-defined per tool; only these fields matter here.
       const record = event as unknown as {
         toolName?: string;
         input?: Record<string, unknown>;
+        isError?: unknown;
         cwd?: unknown;
       };
+      // Blocked calls skip tool_result entirely; failed calls are not touches.
+      if (record.isError === true) return;
       const context = ctx as unknown as { cwd?: unknown } | undefined;
       const cwd = typeof context?.cwd === "string" ? context.cwd
         : typeof record.cwd === "string" ? record.cwd
         : process.cwd();
       await noteTouchedBanks(record.toolName ?? "", record.input ?? {}, cwd);
     } catch {
-      // Advisory only: never block a tool call on it.
+      // Advisory only: never affect a tool result.
     }
   });
 
@@ -635,9 +734,12 @@ export default function (pi: ExtensionAPI) {
       }
       const { key } = enterContext(base, resolved.root);
       const life = lifecycle;
+      // A mutation may have created or emptied a nested bank; scan afresh.
+      invalidateNestedScan();
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
       // A newer refresh, read, lifecycle reset, or workspace switch owns the state now.
       if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+      reconcileNestedStores(inputs.nested?.stores ?? []);
       setPendingPlan(inputs, composeReminder(inputs));
     } catch {
       if (token === operationSeq && base === baseSessionKey) {
@@ -712,6 +814,11 @@ export default function (pi: ExtensionAPI) {
     forgetBaseline();
   });
 
+  /** A branch switch changes which conversation the notices belong to. */
+  pi.on("session_tree", async () => {
+    clearNestedNotices();
+  });
+
   pi.on("session_shutdown", async () => {
     releaseContext();
   });
@@ -749,7 +856,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
-    nestedStores = inputs.nested?.stores ?? [];
+    reconcileNestedStores(inputs.nested?.stores ?? []);
 
     const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
     let frozen = ledger.text(key);
@@ -908,7 +1015,8 @@ export default function (pi: ExtensionAPI) {
         if (token !== operationSeq || base !== baseSessionKey) dropPreparedPlan();
       }
     }
-    const block = [nestedBlock(), pendingNotice, planText].filter((part) => part.trim().length > 0).join("\n\n");
+    const notices = nestedBlock();
+    const block = [notices, pendingNotice, planText].filter((part) => part.trim().length > 0).join("\n\n");
     if (!block) {
       if (!superseded && (reconciled || pending !== null || reminder !== "")) {
         pending = null;
@@ -919,11 +1027,15 @@ export default function (pi: ExtensionAPI) {
     // Every notice in this delivered block is now covered for the session.
     let persistNeeded = false;
     for (const rel of nestedNotices.keys()) {
+      nestedSettled.add(rel);
       if (!nestedCovered.has(rel)) {
         nestedCovered.add(rel);
         persistNeeded = true;
       }
     }
+    // Nested-bank notices are one-shot: the bytes just delivered belong to the
+    // conversation, so later requests carry only newer notices or changes.
+    if (notices !== "") nestedNotices.clear();
     if (pendingNotice.trim().length > 0) {
       migrationOfferSuppressed = true;
       pendingNotice = "";
@@ -978,10 +1090,11 @@ export default function (pi: ExtensionAPI) {
         toolCtx: { cwd: string },
       ) {
         try {
-          const result = await (spec.execute as (args: unknown, exec: { cwd: string; signal?: AbortSignal }) => Promise<{ text: string; isError?: boolean }>)(
+          const result = await (spec.execute as (args: unknown, exec: { cwd: string; signal?: AbortSignal }) => Promise<{ text: string; isError?: boolean; observed?: ObservedBanks; fullGlobal?: boolean }>)(
             params, { cwd: toolCtx.cwd, signal },
           );
           if (result.isError !== true) {
+            if (spec.name === "memory_read") await retireNestedRead(toolCtx.cwd, result.observed);
             if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
             else if (READ_CLEARING.has(spec.name)) {
               await acknowledgeResult(toolCtx.cwd, result.observed, result.fullGlobal === true);
