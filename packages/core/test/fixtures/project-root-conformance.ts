@@ -87,7 +87,18 @@ export async function writeConformanceBank(
   await writeFile(join(memory, "remember.json"), JSON.stringify({ version: 1 }) + "\n");
   if (notes.length > 0) {
     await mkdir(join(memory, "notes"), { recursive: true });
-    for (const note of notes) await writeFile(join(memory, "notes", note), "# note\n");
+    for (const [index, note] of notes.entries()) {
+      await writeFile(join(memory, "notes", note), [
+        "---",
+        "description: \"Conformance note\"",
+        `memory-id: "d1d1${String(index + 1).padStart(4, "0")}"`,
+        "created-date: 2026-11-01T10:00Z",
+        "last-modified-date: 2026-11-01T10:00Z",
+        "---",
+        "# note",
+        "",
+      ].join("\n"));
+    }
   }
   return join(memory, "MEMORY.md");
 }

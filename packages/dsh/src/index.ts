@@ -13,6 +13,7 @@ import {
   SnapshotLedger,
   staleHintLines,
   ensureStoreVersion,
+  invalidateNestedScan,
   parseProjectRootPolicy,
   readStoreVersion,
   type SnapshotRevisions,
@@ -139,7 +140,7 @@ export function apply(ctx: any, config: RememberConfig) {
   const pendingChanges = new Map<string, {
     digest: string;
     state: SnapshotState;
-    globalText: string;
+    globalText?: string;
     hints: StaleHintLine[];
     deltaDelivered: boolean;
   }>();
@@ -152,6 +153,10 @@ export function apply(ctx: any, config: RememberConfig) {
     ack: SnapshotRevisions;
   }>();
   const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
+  const mutating = new Set([
+    "memory_init", "memory_write", "memory_store", "memory_update",
+    "memory_forget", "memory_restore", "memory_migrate",
+  ]);
 
   const acknowledgeResult = async (
     agent: object,
@@ -177,15 +182,22 @@ export function apply(ctx: any, config: RememberConfig) {
     deltaDelivered: boolean;
   }
 
+  /** Global text for delta comparison; undefined when that read is indeterminate. */
+  const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
+    inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
+      ? undefined
+      : inputs.global.text;
+
   const composeReminder = (
     key: string,
     inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     live: string,
   ): ReminderPlanResult => {
     if (!ledger.has(key)) return { text: "", hints: [], deltaDelivered: false };
+    const globalText = deltaGlobalText(inputs);
     const fullDelta = live === ""
       ? ""
-      : ledger.delta(key, inputs.state, { globalText: inputs.global.text });
+      : ledger.delta(key, inputs.state, globalText === undefined ? {} : { globalText });
     const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(key), {
       acknowledged: acknowledged.get(key) ?? null,
@@ -195,7 +207,8 @@ export function apply(ctx: any, config: RememberConfig) {
       fullDelta,
       (maxChars) => live === ""
         ? ""
-        : ledger.delta(key, inputs.state, { globalText: inputs.global.text, maxChars }),
+        : ledger.delta(key, inputs.state,
+          globalText === undefined ? { maxChars } : { globalText, maxChars }),
       hints,
       config.deltaChars,
     );
@@ -211,6 +224,7 @@ export function apply(ctx: any, config: RememberConfig) {
       async execute(args: unknown, exec: ToolExec) {
         try {
           const result = await spec.execute(args as never, exec);
+          if (mutating.has(spec.name)) invalidateNestedScan();
           // Only a successful read/status result carries `observed`; failures
           // leave pending hints untouched.
           if (readClearing.has(spec.name) && exec.agent !== undefined && result.observed !== undefined) {
@@ -242,6 +256,7 @@ export function apply(ctx: any, config: RememberConfig) {
           const detection = await detectForWorkspace(resolved.root, config);
           if (!detection) return { kind: "error", text: "No legacy memory store found to migrate." };
           const report = await migrate({ source: detection.source, target: detection.target });
+          invalidateNestedScan();
           return { kind: "success", text: formatReport(report) };
         } catch (error) {
           return { kind: "error", text: `Migration refused: ${(error as Error).message}` };
@@ -301,7 +316,8 @@ export function apply(ctx: any, config: RememberConfig) {
     const committedChange = pendingChanges.get(key);
     if (committedChange !== undefined && seen.has(committedChange.digest)) {
       if (committedChange.deltaDelivered) {
-        ledger.advance(key, committedChange.state, { globalText: committedChange.globalText });
+        ledger.advance(key, committedChange.state,
+          committedChange.globalText === undefined ? {} : { globalText: committedChange.globalText });
       }
       acknowledged.set(key, acknowledgeHintLines(
         acknowledged.get(key), ledger.snapshotAt(key), committedChange.hints,
@@ -338,7 +354,7 @@ export function apply(ctx: any, config: RememberConfig) {
       pendingChanges.set(key, {
         digest,
         state: inputs.state,
-        globalText: inputs.global.text,
+        globalText: deltaGlobalText(inputs),
         hints: plan.hints,
         deltaDelivered: plan.deltaDelivered,
       });

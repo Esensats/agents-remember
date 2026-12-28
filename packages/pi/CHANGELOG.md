@@ -41,6 +41,24 @@
   store-relative note paths.
 - Empty nested banks are no longer advertised, and failed updates or invalid
   facts no longer auto-initialize an empty bank on the way to the error.
+
+## 0.6.2
+
+### Fixed
+
+- Nested discovery and snapshot reads count only valid notes, accept notes-only
+  banks without `MEMORY.md`, ignore marker whitespace padding, validate cached
+  banks, and mark scans incomplete when fact reads are capped or nested note
+  headers/notes listings are invalid or unreadable. Indeterminate nested notes
+  and truncated inventories no longer produce false removals, additions or
+  `nestedChanged` reports; discovery cache keys include skip options and
+  cancellation, partial scans are not cached, and mutations invalidate cached
+  scans.
+- Transient store validation/I/O errors and intermediate invalid note headers
+  are treated as indeterminate rather than deletions, preserving the frozen
+  baseline and avoiding repeated global-changed reminders; a failed initial
+  read no longer freezes another scope's content as an empty baseline.
+
 ## 0.6.1
 
 ### Added

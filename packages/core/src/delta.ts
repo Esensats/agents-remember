@@ -36,11 +36,30 @@ export interface SnapshotRevisions {
   nested?: Record<string, number>;
 }
 
+/** One nested bank in snapshot state: display label plus its raw relative path. */
+export interface StateNested {
+  /** Display label, which may include the advertised absolute root. */
+  rel: string;
+  /** Raw path relative to the scanned root, used to compare bank identity. */
+  rawRel?: string;
+  facts: number;
+  notes: number;
+}
+
 /** The memory a snapshot was rendered from, in the form the diff needs. */
 export interface SnapshotState {
   facts: MemoryEntry[];
   notes: StateNote[];
-  nested: { rel: string; facts: number; notes: number }[];
+  nested: StateNested[];
+  /**
+   * Note paths present on disk but not readable/valid in this read. Their
+   * absence from `notes` is indeterminate, not a deletion.
+   */
+  invalidNotes?: string[];
+  /** True when the notes tree could not be fully enumerated. */
+  notesIncomplete?: boolean;
+  /** True when the nested scan hit a limit and is not a complete inventory. */
+  nestedTruncated?: boolean;
   /** Store revisions captured with the same read, when available. */
   revisions?: SnapshotRevisions;
 }
@@ -68,9 +87,9 @@ export interface SnapshotDelta {
   notesAdded: StateNote[];
   notesRemoved: StateNote[];
   notesChanged: StateNote[];
-  nestedAdded: { rel: string; facts: number; notes: number }[];
-  nestedRemoved: { rel: string; facts: number; notes: number }[];
-  nestedChanged: { before: { rel: string; facts: number; notes: number }; after: { rel: string; facts: number; notes: number } }[];
+  nestedAdded: StateNested[];
+  nestedRemoved: StateNested[];
+  nestedChanged: { before: StateNested; after: StateNested }[];
   count: number;
 }
 
@@ -93,7 +112,26 @@ function notesOf(notes: NoteRecord[]): StateNote[] {
 
 function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["nested"] {
   const stores = Array.isArray(scan) ? scan : scan?.stores ?? [];
-  return stores.map((store) => ({ rel: store.rel, facts: store.facts, notes: store.notes }));
+  return stores.map((store) => ({
+    rel: store.rel,
+    ...(store.rawRel === undefined ? {} : { rawRel: store.rawRel }),
+    facts: store.facts,
+    notes: store.notes,
+  }));
+}
+
+/**
+ * Raw relative label of a nested bank. Advertised display labels carry an
+ * absolute root suffix; strip it for states persisted before `rawRel` existed.
+ */
+function nestedRawRel(entry: Pick<StateNested, "rel" | "rawRel">): string {
+  if (typeof entry.rawRel === "string") return entry.rawRel;
+  const match = /^(.*) \(([\\/][^]*|[A-Za-z]:[\\/][^]*)\)$/.exec(entry.rel);
+  return match === null ? entry.rel : match[1];
+}
+
+function nestedTruncatedOf(scan: NestedScan | NestedStore[] | undefined): boolean {
+  return Array.isArray(scan) ? false : scan?.truncated === true;
 }
 
 /** Read one store into the state the snapshot and its diff are built from. */
@@ -135,6 +173,11 @@ export function stateFromCatalogue(
     notes,
     nested: nestedOf(nested),
   };
+  if (catalogue.invalidNotes !== undefined && catalogue.invalidNotes.length > 0) {
+    state.invalidNotes = [...catalogue.invalidNotes];
+  }
+  if (catalogue.notesIncomplete === true) state.notesIncomplete = true;
+  if (nestedTruncatedOf(nested)) state.nestedTruncated = true;
   if (revisions !== undefined) {
     state.revisions = {
       local: revisions.local,
@@ -205,26 +248,44 @@ export function diffStates(before: SnapshotState, after: SnapshotState): Snapsho
 
   const beforeNotes = byKey(before.notes, (note) => note.rel);
   const afterNotes = byKey(after.notes, (note) => note.rel);
+  const invalidAfter = new Set(after.invalidNotes ?? []);
   for (const [rel, note] of afterNotes) {
     const old = beforeNotes.get(rel);
     if (old === undefined) delta.notesAdded.push(note);
     else if (old.description !== note.description || old.id !== note.id) delta.notesChanged.push(note);
   }
   for (const [rel, note] of beforeNotes) {
-    if (!afterNotes.has(rel)) delta.notesRemoved.push(note);
+    if (afterNotes.has(rel)) continue;
+    // An unreadable/invalid note or an incomplete notes listing is not proof
+    // that the note was deleted; leave it in the baseline for a later read.
+    if (after.notesIncomplete === true || invalidAfter.has(rel)) continue;
+    delta.notesRemoved.push(note);
   }
 
-  const beforeNested = byKey(before.nested, (store) => store.rel);
-  const afterNested = byKey(after.nested, (store) => store.rel);
-  for (const [rel, store] of afterNested) {
-    const old = beforeNested.get(rel);
-    if (old === undefined) delta.nestedAdded.push(store);
-    else if (old.facts !== store.facts || old.notes !== store.notes) {
-      delta.nestedChanged.push({ before: old, after: store });
+  // A truncated nested scan is only a subset of the inventory: reporting its
+  // absent stores as removals (or partial counts as changes) would reverse on
+  // the next complete scan. Additions from a complete scan still compare to
+  // the frozen state normally.
+  if (after.nestedTruncated !== true) {
+    const beforeNested = byKey(before.nested, (store) => store.rel);
+    const afterNested = byKey(after.nested, (store) => store.rel);
+    for (const [rel, store] of afterNested) {
+      const old = beforeNested.get(rel);
+      if (old === undefined) delta.nestedAdded.push(store);
+      else if (old.facts !== store.facts || old.notes !== store.notes) {
+        delta.nestedChanged.push({ before: old, after: store });
+      }
     }
-  }
-  for (const [rel, store] of beforeNested) {
-    if (!afterNested.has(rel)) delta.nestedRemoved.push(store);
+    // A newly recognized ancestor bank is a leaf: its previously listed
+    // descendants still exist but are now covered by that bank. Compare raw
+    // relative labels, never advertised display labels carrying absolute roots.
+    const addedRels = delta.nestedAdded.map(nestedRawRel);
+    for (const [rel, store] of beforeNested) {
+      if (afterNested.has(rel)) continue;
+      const rawRel = nestedRawRel(store);
+      if (addedRels.some((added) => rawRel.startsWith(`${added}/`))) continue;
+      delta.nestedRemoved.push(store);
+    }
   }
 
   const pinOnly = (delta.pins ?? []).filter((pin) => !pin.textChanged).length;
@@ -629,6 +690,22 @@ export function globalMemorySignature(text: string): string {
   return JSON.stringify({ facts, notes });
 }
 
+/** Keep previous state for parts whose current read was indeterminate or partial. */
+function preserveIndeterminateNotes(previous: SnapshotState, next: SnapshotState): SnapshotState {
+  let result = next;
+  const invalid = new Set(next.invalidNotes ?? []);
+  if (next.notesIncomplete === true || invalid.size > 0) {
+    const known = new Set(next.notes.map((note) => note.rel));
+    const preserved = previous.notes.filter((note) => !known.has(note.rel) &&
+      (next.notesIncomplete === true || invalid.has(note.rel)));
+    if (preserved.length > 0) result = { ...result, notes: [...result.notes, ...preserved] };
+  }
+  if (next.nestedTruncated === true) {
+    result = { ...result, nested: previous.nested };
+  }
+  return result;
+}
+
 export interface LedgerOptions {
   /** Sessions kept at once; the oldest is dropped first. */
   maxSessions?: number;
@@ -727,7 +804,7 @@ export class SnapshotLedger {
   advance(session: string, state: SnapshotState, options: DeltaRenderOptions = {}): void {
     const frozen = this.#frozen.get(session);
     if (frozen === undefined) return;
-    frozen.state = state;
+    frozen.state = preserveIndeterminateNotes(frozen.state, state);
     if (options.globalText !== undefined) {
       frozen.globalText = options.globalText;
       frozen.globalKey = globalMemorySignature(options.globalText);

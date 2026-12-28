@@ -552,3 +552,107 @@ test("delta: memory data cannot open or close reminder markup or capture the glo
   assert.equal(notes.match(/<\/?system_reminder>/g)?.length, 2, notes);
   assert.match(notes, /&lt;system_reminder&gt;/);
 });
+
+
+test("delta: an invalid note header is indeterminate, not a removal, and advance keeps it", async (t) => {
+  const paths = await store(t);
+  await appendEntry(paths, "stable fact");
+  const note = await writeNote(paths, "Stable note", "Body.\n", "stable-note");
+  assert.equal(note.duplicate, false);
+  const notePath = note.notePath!;
+  const original = await readFile(notePath, "utf8");
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = await captureState(paths);
+  ledger.freeze("session", base, "head");
+
+  await writeFile(notePath, "---\ndescription: broken\n---\nbody\n");
+  const invalid = await captureState(paths);
+  assert.ok(invalid.invalidNotes?.includes(note.noteRel!));
+  assert.equal(diffStates(base, invalid).notesRemoved.length, 0);
+  assert.equal(formatDelta(diffStates(base, invalid), { maxChars: 900 }), "");
+
+  // Another change is delivered while the note is invalid; advance must keep
+  // the note in the baseline so restoring it is not reported as an addition.
+  await appendEntry(paths, "another fact");
+  const during = await captureState(paths);
+  const delta = diffStates(base, during);
+  assert.equal(delta.notesRemoved.length, 0);
+  assert.equal(delta.added.length, 1);
+  ledger.advance("session", during);
+
+  await writeFile(notePath, original);
+  const restored = await captureState(paths);
+  const later = diffStates(ledger.get("session")!, restored);
+  assert.equal(later.notesAdded.length, 0);
+  assert.equal(later.notesRemoved.length, 0);
+});
+
+test("delta: a truncated nested scan is not treated as a complete inventory", () => {
+  const base = {
+    facts: [], notes: [],
+    nested: [{ rel: "api", facts: 1, notes: 1 }],
+  };
+  const truncated = { facts: [], notes: [], nested: [], nestedTruncated: true };
+  assert.equal(formatDelta(diffStates(base, truncated), { maxChars: 900 }), "");
+
+  const complete = { facts: [], notes: [], nested: [{ rel: "api", facts: 1, notes: 1 }] };
+  assert.equal(formatDelta(diffStates(base, complete), { maxChars: 900 }), "");
+});
+
+test("delta: a newly discovered ancestor bank covers its previously listed descendants", () => {
+  const before = { facts: [], notes: [], nested: [{ rel: "repos/a/b", facts: 2, notes: 0 }] };
+  const after = { facts: [], notes: [], nested: [{ rel: "repos/a", facts: 1, notes: 0 }] };
+  const delta = diffStates(before, after);
+  assert.deepEqual(delta.nestedAdded.map((store) => store.rel), ["repos/a"]);
+  assert.deepEqual(delta.nestedRemoved, []);
+});
+
+test("delta: ancestor coverage compares raw relative labels, not advertised display labels", () => {
+  const after = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a (/work/repos/a)", rawRel: "repos/a", facts: 1, notes: 0 }],
+  };
+  const before = {
+    facts: [], notes: [],
+    nested: [{
+      rel: "repos/a/b (/work/repos/a/b)", rawRel: "repos/a/b", facts: 2, notes: 0,
+    }],
+  };
+  const delta = diffStates(before, after);
+  assert.deepEqual(delta.nestedAdded.map((store) => store.rel), ["repos/a (/work/repos/a)"]);
+  assert.deepEqual(delta.nestedRemoved, []);
+  assert.doesNotMatch(formatDelta(delta, { maxChars: 900 }), /- nested /);
+
+  // A frozen state persisted before rawRel existed still compares by its raw prefix.
+  const legacyBefore = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a/b (/work/repos/a/b)", facts: 2, notes: 0 }],
+  };
+  assert.deepEqual(diffStates(legacyBefore, after).nestedRemoved, []);
+
+  // Malformed non-string rawRel falls back to the display-label prefix instead of throwing.
+  const malformedBefore = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a/b (/work/repos/a/b)", rawRel: 5 as unknown as string, facts: 2, notes: 0 }],
+  };
+  assert.deepEqual(diffStates(malformedBefore, after).nestedRemoved, []);
+});
+
+
+test("ledger: advance keeps the nested inventory when another change lands during a truncated scan", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const base = { facts: [], notes: [], nested: [{ rel: "api", facts: 1, notes: 1 }] };
+  ledger.freeze("session", base, "head");
+  const during = {
+    facts: [{ meta: "<!-- 2026-11-01T10:00Z [deadbeef] -->", line: "new fact" }],
+    notes: [], nested: [], nestedTruncated: true,
+  };
+  const delta = diffStates(base, during);
+  assert.equal(delta.added.length, 1);
+  assert.deepEqual(delta.nestedRemoved, []);
+  ledger.advance("session", during);
+  const complete = {
+    facts: during.facts, notes: [], nested: [{ rel: "api", facts: 1, notes: 1 }],
+  };
+  assert.equal(formatDelta(diffStates(ledger.get("session")!, complete), { maxChars: 900 }), "");
+});

@@ -1,6 +1,7 @@
-import { lstat, opendir, open, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, opendir, open, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { parseEntries } from "./store.ts";
+import { StringDecoder } from "node:string_decoder";
+import { parseEntries, readNotesWithStatus, type StorePaths } from "./store.ts";
 import { CURRENT_VERSION, VERSION_FILE } from "./migration.ts";
 import { NESTED_SECTION_HEADER } from "./text.ts";
 import { resolveProjectRoot, type ProjectRootPolicy } from "./project-root.ts";
@@ -57,8 +58,14 @@ export interface NestedScanOptions {
 export interface NestedStore {
   /** Canonical absolute child workspace root. */
   root: string;
-  /** Path relative to the scanned root, with `/` separators. */
+  /**
+   * Display label: path relative to the scanned root, with `/` separators.
+   * `advertisedNestedScan` appends the absolute root; snapshot state keeps the
+   * original relative path in `rawRel` for identity and ancestry comparisons.
+   */
   rel: string;
+  /** Raw scanned relative path when `rel` carries an advertised display label. */
+  rawRel?: string;
   /** Absolute `MEMORY.md` path. */
   memoryFile: string;
   facts: number;
@@ -115,12 +122,64 @@ async function readCapped(path: string, size: number, cap: number): Promise<stri
   }
 }
 
-async function countNotes(notesDir: string): Promise<number> {
+const MAX_MARKER_JSON_BYTES = 8 * 1024;
+const MAX_MARKER_FILE_BYTES = 1024 * 1024;
+
+type MarkerRead = { status: "ok"; text: string } | { status: "too-large" };
+
+/**
+ * Read a marker as JSON without being sensitive to whitespace padding around
+ * or between tokens. Only insignificant JSON whitespace is dropped, so the
+ * byte cap counts real JSON rather than padding.
+ */
+async function readMarkerJson(path: string, size: number): Promise<MarkerRead> {
+  let text = "";
+  let inString = false;
+  let escaped = false;
+  let tooLarge = false;
+  const feed = (chunk: string): void => {
+    for (const ch of chunk) {
+      if (!inString && (ch === " " || ch === "\t" || ch === "\n" || ch === "\r")) continue;
+      text += ch;
+      if (text.length > MAX_MARKER_JSON_BYTES) {
+        tooLarge = true;
+        return;
+      }
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') {
+        inString = true;
+      }
+    }
+  };
+  const smallCap = 64 * 1024;
+  if (size <= smallCap) {
+    feed(await readFile(path, "utf8"));
+    if (tooLarge) return { status: "too-large" };
+    return { status: "ok", text };
+  }
+  const handle = await open(path, "r");
   try {
-    const entries = await readdir(notesDir, { recursive: true });
-    return entries.filter((entry) => entry.endsWith(".md")).length;
-  } catch {
-    return 0;
+    const decoder = new StringDecoder("utf8");
+    const buffer = Buffer.allocUnsafe(4096);
+    let position = 0;
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      total += bytesRead;
+      if (total > MAX_MARKER_FILE_BYTES) return { status: "too-large" };
+      feed(decoder.write(buffer.subarray(0, bytesRead)));
+      if (tooLarge) return { status: "too-large" };
+    }
+    feed(decoder.end());
+    if (tooLarge) return { status: "too-large" };
+    return { status: "ok", text };
+  } finally {
+    await handle.close();
   }
 }
 
@@ -143,10 +202,14 @@ export function advertisedNestedScan(scan: NestedScan | undefined): NestedScan |
   if (scan === undefined) return undefined;
   return {
     ...scan,
-    stores: scan.stores.map((store) => ({
-      ...store,
-      rel: `${store.rel} (${advertiseRoot(store)})`,
-    })),
+    stores: scan.stores.map((store) => {
+      const rawRel = store.rawRel ?? store.rel;
+      return {
+        ...store,
+        rawRel,
+        rel: `${rawRel} (${advertiseRoot(store)})`,
+      };
+    }),
   };
 }
 
@@ -158,51 +221,80 @@ async function canonicalPath(path: string): Promise<string> {
   }
 }
 
-async function summarise(child: string, rel: string, dirName: string, maxMemoryBytes: number): Promise<NestedStore | null> {
+interface SummaryResult {
+  store: NestedStore | null;
+  truncated: boolean;
+}
+
+async function summarise(child: string, rel: string, dirName: string, maxMemoryBytes: number): Promise<SummaryResult> {
   const storeDir = join(child, dirName, "memory");
   const markerFile = join(storeDir, VERSION_FILE);
   let markerInfo;
   try {
     markerInfo = await stat(markerFile);
   } catch (error) {
-    if (isMissing(error)) return null;
+    if (isMissing(error)) return { store: null, truncated: false };
     throw error;
   }
-  if (!markerInfo.isFile()) return null;
+  if (!markerInfo.isFile()) return { store: null, truncated: false };
+  const markerRead = await readMarkerJson(markerFile, markerInfo.size);
+  if (markerRead.status === "too-large") return { store: null, truncated: true };
   let marker: unknown;
   try {
-    marker = JSON.parse(await readCapped(markerFile, markerInfo.size, 1024));
+    marker = JSON.parse(markerRead.text);
   } catch {
-    return null;
+    // A malformed marker may be a transient write or corruption; leave the
+    // scan incomplete rather than treating the bank as definitively gone.
+    return { store: null, truncated: true };
   }
-  if (typeof marker !== "object" || marker === null ||
-      (marker as { version?: unknown }).version !== CURRENT_VERSION) return null;
+  if (typeof marker !== "object" || marker === null) return { store: null, truncated: true };
+  if ((marker as { version?: unknown }).version !== CURRENT_VERSION) return { store: null, truncated: false };
+
   const memoryFile = join(storeDir, "MEMORY.md");
-  let info;
+  let info: Awaited<ReturnType<typeof stat>> | null = null;
   try {
     info = await stat(memoryFile);
   } catch (error) {
-    if (isMissing(error)) return null;
-    throw error;
+    if (!isMissing(error)) throw error;
   }
-  if (!info.isFile()) return null;
-  const text = await readCapped(memoryFile, info.size, maxMemoryBytes);
-  const facts = parseEntries(text).length;
+  if (info !== null && !info.isFile()) return { store: null, truncated: false };
+
+  let text = "";
+  let capped = false;
+  if (info !== null) {
+    text = await readCapped(memoryFile, info.size, maxMemoryBytes);
+    capped = info.size > maxMemoryBytes;
+  }
   const canonical = await canonicalPath(child);
   // Resolve the store directory itself, not only the child: a linked `.agents`
   // directory points at another physical bank and must share its identity.
   const canonicalStoreDir = await canonicalPath(storeDir);
-  const notes = await countNotes(join(canonicalStoreDir, "notes"));
-  // An initialized bank with nothing to read is not advertised: there is no
-  // content to retrieve or warn about.
-  if (facts === 0 && notes === 0) return null;
-  return {
-    root: canonical,
-    rel,
+  const paths: StorePaths = {
+    scope: "local",
+    dir: canonicalStoreDir,
     memoryFile: join(canonicalStoreDir, "MEMORY.md"),
-    facts,
-    notes,
-    bytes: info.size,
+    recoveryDir: join(canonicalStoreDir, "recovery"),
+    notesDir: join(canonicalStoreDir, "notes"),
+  };
+  // Count only notes the catalogue can actually read, matching memory_read.
+  // A note that exists but is invalid/unreadable is indeterminate, not gone.
+  const notesScan = await readNotesWithStatus(paths);
+  const truncated = capped || notesScan.incomplete || notesScan.invalid.length > 0;
+  const facts = info === null ? 0 : parseEntries(text).length;
+  const notes = notesScan.notes.length;
+  // A notes-only store is a real bank; a marker with neither an index file nor
+  // a readable note is not advertised.
+  if (facts === 0 && notes === 0) return { store: null, truncated };
+  return {
+    store: {
+      root: canonical,
+      rel,
+      memoryFile: paths.memoryFile,
+      facts,
+      notes,
+      bytes: info?.size ?? 0,
+    },
+    truncated,
   };
 }
 
@@ -239,15 +331,20 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
   const seenStores = new Set<string>();
   let visited = 0;
   let truncated = false;
+  // Hard limits stop the walk; recoverable partial observations only mark it
+  // incomplete so later children can still be found.
+  let halted = false;
 
   const stop = () => {
-    if (truncated) return true;
+    if (halted) return true;
     if (options.signal?.aborted === true) {
       truncated = true;
+      halted = true;
       return true;
     }
     if (options.now() - started > options.budgetMs) {
       truncated = true;
+      halted = true;
       return true;
     }
     return false;
@@ -259,6 +356,7 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
     try {
       handle = await opendir(directory);
     } catch {
+      truncated = true;
       return;
     }
     const names: string[] = [];
@@ -271,17 +369,20 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
         names.push(entry.name);
         if (names.length > MAX_ENTRIES_PER_DIRECTORY) {
           truncated = true;
+          halted = true;
           break;
         }
       }
     } catch {
-      // An unreadable directory contributes nothing; the walk continues.
+      // An unreadable directory contributes nothing and makes this a partial scan.
+      truncated = true;
     }
     names.sort();
     for (const name of names) {
       if (stop()) return;
       if (visited >= options.maxDirectories) {
         truncated = true;
+        halted = true;
         return;
       }
       visited++;
@@ -291,12 +392,16 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
       if (options.policy === "repo-shared" &&
           await isMappedLinkedWorktree(child, options.dirName)) continue;
       const rel = relative(root, child).split(sep).join("/");
-      let found: NestedStore | null = null;
+      let summary: SummaryResult;
       try {
-        found = await summarise(child, rel, options.dirName, options.maxMemoryBytes);
+        summary = await summarise(child, rel, options.dirName, options.maxMemoryBytes);
       } catch {
-        found = null;
+        // A failed probe is unknown, not proof that no bank exists there.
+        truncated = true;
+        summary = { store: null, truncated: false };
       }
+      if (summary.truncated) truncated = true;
+      const found = summary.store;
       if (found !== null) {
         // A bank is a leaf: the child's own subdirectories belong to it.
         // Deduplicate by canonical workspace root and canonical physical store,
@@ -309,6 +414,7 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
             stores.push(found);
           } else {
             truncated = true;
+            halted = true;
           }
         }
         continue;
@@ -331,11 +437,13 @@ interface CacheEntry {
 const cache = new Map<string, CacheEntry>();
 
 function cacheKey(root: string, options: NestedScanOptions): string {
+  const skip = [...new Set(options.skip ?? [])].sort().join("\0");
   return [
     root, options.dirName, options.policy ?? "repo-shared", options.rootIsResolved === true ? "resolved" : "resolve",
     options.depth ?? DEFAULT_DEPTH,
     options.maxDirectories ?? DEFAULT_MAX_DIRECTORIES, options.maxStores ?? DEFAULT_MAX_STORES,
     options.budgetMs ?? DEFAULT_BUDGET_MS, options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES,
+    skip,
   ].join("\0");
 }
 
@@ -360,7 +468,9 @@ export function discoverNestedStores(
 ): Promise<NestedScan> {
   const now = options.now ?? Date.now;
   const ttl = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-  const useCache = ttl > 0;
+  // A scan with its own cancellation signal is never shared: its state and
+  // partial result belong to that caller only.
+  const useCache = ttl > 0 && options.signal === undefined;
   const key = cacheKey(root, options);
 
   if (useCache) {
@@ -374,7 +484,9 @@ export function discoverNestedStores(
   }
 
   const policy = options.policy ?? "repo-shared";
-  const scan = (async () => {
+  let cacheable = useCache;
+  let scan: Promise<NestedScan>;
+  scan = (async () => {
     // Discovery starts from the resolved workspace root, then never throws:
     // a failure is an empty scan. An already-resolved root is scanned exactly,
     // without a second policy resolution that could climb out of it.
@@ -387,10 +499,13 @@ export function discoverNestedStores(
         explicit: false,
         configDirName: options.dirName,
       });
-      if (resolved.status === "error") return emptyScan();
+      if (resolved.status === "error") {
+        cacheable = false;
+        return emptyScan();
+      }
       scanRoot = resolved.root;
     }
-    return walk(scanRoot, {
+    const result = await walk(scanRoot, {
       dirName: options.dirName,
       policy,
       depth: options.depth ?? DEFAULT_DEPTH,
@@ -402,7 +517,16 @@ export function discoverNestedStores(
       signal: options.signal,
       now,
     });
-  })().catch(() => emptyScan());
+    if (result.truncated || options.signal?.aborted === true) cacheable = false;
+    return result;
+  })().catch(() => {
+    cacheable = false;
+    return emptyScan();
+  }).then((result) => {
+    // Partial, cancelled, or failed scans are never reused as definitive.
+    if (!cacheable && useCache && cache.get(key)?.promise === scan) cache.delete(key);
+    return result;
+  });
 
   if (!useCache) return scan;
   cache.set(key, { at: now(), key, promise: scan });

@@ -220,6 +220,38 @@ test("DSH structured snapshot keeps whole entries, prioritizes pinned facts, and
   assert.match(status, /4\/8 entries shown, 4 omitted, truncated/);
 });
 
+test("DSH an intermediate invalid global note header emits no global-changed message", async () => {
+  const root = await workspace();
+  const globalDir = join(root, "global-memory");
+  const noteHeader = (description: string, id: string) => [
+    "---",
+    `description: "${description}"`,
+    `memory-id: "${id}"`,
+    "created-date: 2026-11-01T10:00Z",
+    "last-modified-date: 2026-11-01T10:00Z",
+    "---",
+    "",
+    "",
+  ].join("\n");
+  await fsPromises.mkdir(join(globalDir, "notes"), { recursive: true });
+  await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+  const notePath = join(globalDir, "notes", "global-note.md");
+  await writeFile(notePath, `${noteHeader("Global note title", "cccc0001")}Body.\n`);
+  const h = mounted(root);
+  const first = await h.step();
+  assert.equal(first.messages.length, 1);
+  assert.match(messageText(first.messages[0]), /Global note title/);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0, "the committed snapshot becomes the frozen baseline");
+  const original = await readFile(notePath, "utf8");
+
+  await writeFile(notePath, "---\nbroken\n---\n");
+  assert.equal((await h.step()).messages.length, 0, "an invalid global note is not a global memory change");
+  await writeFile(notePath, original);
+  assert.equal((await h.step()).messages.length, 0, "restoring the global note does not emit a second change");
+});
+
 test("DSH invalid budgets fall back without throwing and status shows effective budgets", async () => {
   const root = await workspace();
   const h = mounted(root, {

@@ -6,6 +6,7 @@ import {
   EMPTY_SNAPSHOT_TEXT,
   SNAPSHOT_OVERFLOW_TEXT,
   packStaleHintLines,
+  invalidateNestedScan,
   planReminder,
   SnapshotLedger,
   staleHintLines,
@@ -72,6 +73,10 @@ export default {
     const config = loadConfig(ctx.options);
     const migrationNotice = createMigrationNotice();
     const readClearing = new Set(["memory_read", "memory_search", "memory_status"]);
+    const mutating = new Set([
+      "memory_init", "memory_write", "memory_store", "memory_update",
+      "memory_forget", "memory_restore", "memory_migrate",
+    ]);
     const ledger = new SnapshotLedger({ maxChars: config.deltaChars, maxSessions: 16 });
     /** Reminders already handed to a session, so a change is delivered once. */
     const delivered = new Map<string, string>();
@@ -114,6 +119,7 @@ export default {
           execute: async (args, toolCtx) => {
             try {
               const result = await spec.execute(args as never, { sessionID: toolCtx.sessionID, signal: toolCtx.signal });
+              if (result.isError !== true && mutating.has(spec.name)) invalidateNestedScan();
               if (result.isError !== true && readClearing.has(spec.name)) {
                 try {
                   const cwd = await cwdOf(toolCtx.sessionID);
@@ -156,6 +162,7 @@ export default {
               const detection = await detectForWorkspace(resolved.root, config);
               if (!detection) return reply(`No legacy memory store found for ${resolved.root}.`);
               const report = await migrate({ source: detection.source, target: detection.target });
+              invalidateNestedScan();
               return reply(formatReport(report));
             } catch (error) {
               return reply(`Migration refused: ${(error as Error).message}`);
@@ -178,12 +185,20 @@ export default {
       deltaDelivered: boolean;
     }
 
+    /** Global text for delta comparison; undefined when that read is indeterminate. */
+    const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
+      inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
+        ? undefined
+        : inputs.global.text;
+
     const composeReminder = (
       sessionID: string,
       inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
     ): ReminderPlanResult => {
       if (!ledger.has(sessionID)) return { text: "", hints: [], deltaDelivered: false };
-      const fullDelta = ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text });
+      const globalText = deltaGlobalText(inputs);
+      const fullDelta = ledger.delta(sessionID, inputs.state,
+        globalText === undefined ? {} : { globalText });
       const suppressed = new Set(inputs.suppressedHintKeys ?? []);
       const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionID), {
         acknowledged: acknowledged.get(sessionID) ?? null,
@@ -191,7 +206,8 @@ export default {
       }).filter((line) => !suppressed.has(line.key));
       const plan = planReminder(
         fullDelta,
-        (maxChars) => ledger.delta(sessionID, inputs.state, { globalText: inputs.global.text, maxChars }),
+        (maxChars) => ledger.delta(sessionID, inputs.state,
+          globalText === undefined ? { maxChars } : { globalText, maxChars }),
         hints,
         config.deltaChars,
       );
@@ -258,7 +274,9 @@ export default {
             await ctx.session.synthetic({ sessionID: event.sessionID, text: plan.text });
             delivered.set(event.sessionID, plan.text);
             if (plan.deltaDelivered) {
-              ledger.advance(event.sessionID, inputs.state, { globalText: inputs.global.text });
+              const globalText = deltaGlobalText(inputs);
+              ledger.advance(event.sessionID, inputs.state,
+                globalText === undefined ? {} : { globalText });
             }
             acknowledged.set(event.sessionID, acknowledgeHintLines(
               acknowledged.get(event.sessionID), ledger.snapshotAt(event.sessionID), plan.hints,
