@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Deliver the standalone legacy-migration offer once per request instead of
+  repeating it on every `context_with_system` call, and clear a stale offer when
+  `/memory migrate` succeeds.
+- Remember migration-offer history per session and canonical workspace, so
+  reloads, resumes or returning through another workspace do not re-offer after
+  a prior decline.
+- Detect and plan migrations against target occupancy: a nonempty unmarked
+  target refuses a copy during planning, and detection selects an in-place
+  legacy target instead of recommending an impossible copy.
+
 ## 0.6.1
 
 ### Added

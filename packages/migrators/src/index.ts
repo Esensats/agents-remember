@@ -1,3 +1,5 @@
+import { lstat, readdir } from "node:fs/promises";
+import { resolve } from "node:path";
 import { piRememberV1 } from "./pi-remember.ts";
 import type { MemoryMigrator, MigrationDetection, MigrationPlan, MigrationReport } from "./types.ts";
 
@@ -12,9 +14,29 @@ export function defaultLocations(workspace: string): { source: string; target: s
   return { source: `${workspace}/.pi/memory`, target: `${workspace}/.agents/memory` };
 }
 
-/** Every strategy that recognizes the source and can write to an absent target. */
+function missingPath(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+/**
+ * A copy can only publish into an absent or empty target directory. An in-place
+ * strategy (source === target) already owns its directory.
+ */
+async function canWriteTarget(source: string, target: string): Promise<boolean> {
+  if (resolve(source) === resolve(target)) return true;
+  try {
+    const info = await lstat(target);
+    if (!info.isDirectory()) return false;
+    return (await readdir(target)).length === 0;
+  } catch (error) {
+    return missingPath(error);
+  }
+}
+
+/** Every strategy that recognizes the source and can write to an absent or empty target. */
 export async function detectMigrations(source: string, target: string): Promise<MigrationDetection[]> {
   const found: MigrationDetection[] = [];
+  if (!(await canWriteTarget(source, target))) return found;
   for (const migrator of migrators) {
     const version = await migrator.detect(source);
     if (version === null) continue;

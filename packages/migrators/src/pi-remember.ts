@@ -19,11 +19,15 @@ function missing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
+function notDirectory(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR";
+}
+
 async function readMarker(source: string): Promise<number | null> {
   try {
     if (!(await lstat(source)).isDirectory()) return null;
   } catch (error) {
-    if (missing(error)) return null;
+    if (missing(error) || notDirectory(error)) return null;
     throw error;
   }
   let text: string;
@@ -92,9 +96,27 @@ export const piRememberV1: MemoryMigrator = {
     const inPlace = sourcePath === targetPath;
     if (!inPlace) {
       try {
-        await lstat(join(targetPath, "remember.json"));
-        throw new MigrationError(`Target already initialized at ${JSON.stringify(targetPath)}.`);
+        const targetInfo = await lstat(targetPath);
+        if (!targetInfo.isDirectory()) {
+          throw new MigrationError(`Target exists and is not a directory: ${JSON.stringify(targetPath)}.`);
+        }
+        let initialized = false;
+        try {
+          await lstat(join(targetPath, "remember.json"));
+          initialized = true;
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+        if (initialized) {
+          throw new MigrationError(`Target already initialized at ${JSON.stringify(targetPath)}.`);
+        }
+        if ((await readdir(targetPath)).length > 0) {
+          throw new MigrationError(`Target directory is not empty: ${JSON.stringify(targetPath)}. Nothing was overwritten.`);
+        }
       } catch (error) {
+        if (notDirectory(error)) {
+          throw new MigrationError(`Target path is not a directory: ${JSON.stringify(targetPath)}.`);
+        }
         if (!missing(error)) throw error;
       }
     }

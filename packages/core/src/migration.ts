@@ -37,6 +37,10 @@ function missing(error: unknown): boolean {
   return object(error) && error.code === "ENOENT";
 }
 
+function notDirectory(error: unknown): boolean {
+  return object(error) && error.code === "ENOTDIR";
+}
+
 async function rootOf(store: Pick<StorePaths, "dir">): Promise<string | null> {
   try {
     const root = await realpath(store.dir);
@@ -44,6 +48,7 @@ async function rootOf(store: Pick<StorePaths, "dir">): Promise<string | null> {
     return root;
   } catch (error) {
     if (missing(error)) return null;
+    if (notDirectory(error)) throw new StoreMigrationError(`Memory store is not a directory: ${JSON.stringify(store.dir)}`);
     throw error;
   }
 }
