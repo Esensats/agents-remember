@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
 
 ### Fixed
 
@@ -41,11 +41,6 @@
   store-relative note paths.
 - Empty nested banks are no longer advertised, and failed updates or invalid
   facts no longer auto-initialize an empty bank on the way to the error.
-
-## 0.6.2
-
-### Fixed
-
 - Nested discovery and snapshot reads count only valid notes, accept notes-only
   banks without `MEMORY.md`, ignore marker whitespace padding, validate cached
   banks, and mark scans incomplete when fact reads are capped or nested note
@@ -58,6 +53,11 @@
   are treated as indeterminate rather than deletions, preserving the frozen
   baseline and avoiding repeated global-changed reminders; a failed initial
   read no longer freezes another scope's content as an empty baseline.
+
+### Changed
+
+- Requires `@seangle/remember-core@^0.4.2` and
+  `@seangle/remember-migrators@^0.2.4`.
 
 ## 0.6.1
 

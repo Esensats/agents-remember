@@ -1,6 +1,6 @@
 {
   "name": "@seangle/opencode-remember",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Portable plain-file memory for OpenCode: facts, notes, stable memo IDs, lexical search, and a per-request session snapshot.",
   "license": "Apache-2.0",
   "author": "Esensats",
@@ -28,8 +28,8 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@seangle/remember-core": "^0.4.1",
-    "@seangle/remember-migrators": "^0.2.3"
+    "@seangle/remember-core": "^0.4.2",
+    "@seangle/remember-migrators": "^0.2.4"
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.2.0"
