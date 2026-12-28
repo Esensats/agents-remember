@@ -883,11 +883,12 @@ export default function (pi: ExtensionAPI) {
     const token = ++operationSeq;
     const life = lifecycle;
     const clearInjection = (): void => {
+      // Clear only undelivered output. Acknowledgements describe what the model
+      // already read; a transient resolution/validation/read failure must not
+      // replay cleared revisions or global-changed reminders after recovery.
       delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
       reminder = "";
       pending = null;
-      acknowledged = null;
-      acknowledgedGlobalText = null;
       pendingNotice = "";
     };
     if (resolved.status === "error") {

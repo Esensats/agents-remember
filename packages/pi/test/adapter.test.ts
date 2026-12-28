@@ -2903,6 +2903,64 @@ describe("reminder discovery safety", () => {
     assert.equal(await f.reminder(), "", "a complete scan matches the frozen inventory without reopening api");
   });
 
+  test("an ancestor bank discovered above a frozen nested bank does not report its descendant removed", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const dir = join(cwd, "a", "b", ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(dir, "MEMORY.md"), "Descendant fact.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /- a\/b \(.+\) — 1 fact, 0 notes/);
+    assert.equal(await f.reminder(), "");
+
+    success(await f.call("memory_write", { root: "a", content: "Ancestor fact." }));
+    const reminder = await f.reminder();
+    assert.match(reminder, /\+ nested a \(.+\) — 1 fact, 0 notes/);
+    assert.doesNotMatch(reminder, /- nested a\/b /, "the ancestor bank covers its previously listed descendant");
+    assert.doesNotMatch(reminder, /a\/b \(.+\) — 1 fact, 0 notes/);
+  });
+
+  test("transient marker failure after a full read preserves cleared local and global reminders", async (t) => {
+    const local = await fixture(t);
+    await local.start();
+    success(await local.call("memory_write", { content: "Local baseline fact." }));
+    const localBase = (await local.prompt()).remember ?? "";
+    assert.equal(await local.reminder(), "");
+    success(await local.call("memory_write", { content: "Local changed fact." }));
+    await local.prompt();
+    assert.match(await local.reminder(), /Local changed fact\./);
+    success(await local.call("memory_read", { scope: "local" }));
+
+    const localMarker = join(memoryDir(local.cwd), "remember.json");
+    await writeFile(localMarker, "not json\n");
+    assert.equal((await local.prompt()).remember, undefined);
+    assert.equal(await local.reminder(), "");
+    await writeFile(localMarker, JSON.stringify({ version: 1 }) + "\n");
+    assert.equal((await local.prompt()).remember, localBase);
+    assert.equal(await local.reminder(), "", "a transient read failure must not replay an acknowledged stale hint");
+
+    const global = await fixture(t);
+    await global.start();
+    success(await global.call("memory_write", { scope: "global", content: "Global baseline fact." }));
+    const globalBase = (await global.prompt()).remember ?? "";
+    assert.equal(await global.reminder(), "");
+    success(await global.call("memory_write", { scope: "global", content: "Global changed fact." }));
+    success(await global.call("memory_read", { scope: "global" }));
+
+    const globalMarker = join(global.globalDir, "remember.json");
+    await writeFile(globalMarker, "not json\n");
+    assert.equal((await global.prompt()).remember, undefined);
+    assert.equal(await global.reminder(), "");
+    await writeFile(globalMarker, JSON.stringify({ version: 1 }) + "\n");
+    assert.equal((await global.prompt()).remember, globalBase);
+    assert.equal(await global.reminder(), "", "a transient read failure must not replay the acknowledged global-change line");
+  });
+
   test("a nested child mutation invalidates discovery immediately, and a deleted bank is not noticed", async (t) => {
     const f = await fixture(t, {
       before: async ({ cwd }) => {

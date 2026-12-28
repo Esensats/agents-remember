@@ -58,8 +58,14 @@ export interface NestedScanOptions {
 export interface NestedStore {
   /** Canonical absolute child workspace root. */
   root: string;
-  /** Path relative to the scanned root, with `/` separators. */
+  /**
+   * Display label: path relative to the scanned root, with `/` separators.
+   * `advertisedNestedScan` appends the absolute root; snapshot state keeps the
+   * original relative path in `rawRel` for identity and ancestry comparisons.
+   */
   rel: string;
+  /** Raw scanned relative path when `rel` carries an advertised display label. */
+  rawRel?: string;
   /** Absolute `MEMORY.md` path. */
   memoryFile: string;
   facts: number;
@@ -196,10 +202,14 @@ export function advertisedNestedScan(scan: NestedScan | undefined): NestedScan |
   if (scan === undefined) return undefined;
   return {
     ...scan,
-    stores: scan.stores.map((store) => ({
-      ...store,
-      rel: `${store.rel} (${advertiseRoot(store)})`,
-    })),
+    stores: scan.stores.map((store) => {
+      const rawRel = store.rawRel ?? store.rel;
+      return {
+        ...store,
+        rawRel,
+        rel: `${rawRel} (${advertiseRoot(store)})`,
+      };
+    }),
   };
 }
 

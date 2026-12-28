@@ -36,11 +36,21 @@ export interface SnapshotRevisions {
   nested?: Record<string, number>;
 }
 
+/** One nested bank in snapshot state: display label plus its raw relative path. */
+export interface StateNested {
+  /** Display label, which may include the advertised absolute root. */
+  rel: string;
+  /** Raw path relative to the scanned root, used to compare bank identity. */
+  rawRel?: string;
+  facts: number;
+  notes: number;
+}
+
 /** The memory a snapshot was rendered from, in the form the diff needs. */
 export interface SnapshotState {
   facts: MemoryEntry[];
   notes: StateNote[];
-  nested: { rel: string; facts: number; notes: number }[];
+  nested: StateNested[];
   /**
    * Note paths present on disk but not readable/valid in this read. Their
    * absence from `notes` is indeterminate, not a deletion.
@@ -77,9 +87,9 @@ export interface SnapshotDelta {
   notesAdded: StateNote[];
   notesRemoved: StateNote[];
   notesChanged: StateNote[];
-  nestedAdded: { rel: string; facts: number; notes: number }[];
-  nestedRemoved: { rel: string; facts: number; notes: number }[];
-  nestedChanged: { before: { rel: string; facts: number; notes: number }; after: { rel: string; facts: number; notes: number } }[];
+  nestedAdded: StateNested[];
+  nestedRemoved: StateNested[];
+  nestedChanged: { before: StateNested; after: StateNested }[];
   count: number;
 }
 
@@ -102,7 +112,22 @@ function notesOf(notes: NoteRecord[]): StateNote[] {
 
 function nestedOf(scan: NestedScan | NestedStore[] | undefined): SnapshotState["nested"] {
   const stores = Array.isArray(scan) ? scan : scan?.stores ?? [];
-  return stores.map((store) => ({ rel: store.rel, facts: store.facts, notes: store.notes }));
+  return stores.map((store) => ({
+    rel: store.rel,
+    ...(store.rawRel === undefined ? {} : { rawRel: store.rawRel }),
+    facts: store.facts,
+    notes: store.notes,
+  }));
+}
+
+/**
+ * Raw relative label of a nested bank. Advertised display labels carry an
+ * absolute root suffix; strip it for states persisted before `rawRel` existed.
+ */
+function nestedRawRel(entry: Pick<StateNested, "rel" | "rawRel">): string {
+  if (entry.rawRel !== undefined) return entry.rawRel;
+  const match = /^(.*) \(([\\/][^]*|[A-Za-z]:[\\/][^]*)\)$/.exec(entry.rel);
+  return match === null ? entry.rel : match[1];
 }
 
 function nestedTruncatedOf(scan: NestedScan | NestedStore[] | undefined): boolean {
@@ -252,11 +277,13 @@ export function diffStates(before: SnapshotState, after: SnapshotState): Snapsho
       }
     }
     // A newly recognized ancestor bank is a leaf: its previously listed
-    // descendants still exist but are now covered by that bank.
-    const addedRels = delta.nestedAdded.map((store) => store.rel);
+    // descendants still exist but are now covered by that bank. Compare raw
+    // relative labels, never advertised display labels carrying absolute roots.
+    const addedRels = delta.nestedAdded.map(nestedRawRel);
     for (const [rel, store] of beforeNested) {
       if (afterNested.has(rel)) continue;
-      if (addedRels.some((added) => rel.startsWith(`${added}/`))) continue;
+      const rawRel = nestedRawRel(store);
+      if (addedRels.some((added) => rawRel.startsWith(`${added}/`))) continue;
       delta.nestedRemoved.push(store);
     }
   }

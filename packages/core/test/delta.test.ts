@@ -607,6 +607,30 @@ test("delta: a newly discovered ancestor bank covers its previously listed desce
   assert.deepEqual(delta.nestedRemoved, []);
 });
 
+test("delta: ancestor coverage compares raw relative labels, not advertised display labels", () => {
+  const after = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a (/work/repos/a)", rawRel: "repos/a", facts: 1, notes: 0 }],
+  };
+  const before = {
+    facts: [], notes: [],
+    nested: [{
+      rel: "repos/a/b (/work/repos/a/b)", rawRel: "repos/a/b", facts: 2, notes: 0,
+    }],
+  };
+  const delta = diffStates(before, after);
+  assert.deepEqual(delta.nestedAdded.map((store) => store.rel), ["repos/a (/work/repos/a)"]);
+  assert.deepEqual(delta.nestedRemoved, []);
+  assert.doesNotMatch(formatDelta(delta, { maxChars: 900 }), /- nested /);
+
+  // A frozen state persisted before rawRel existed still compares by its raw prefix.
+  const legacyBefore = {
+    facts: [], notes: [],
+    nested: [{ rel: "repos/a/b (/work/repos/a/b)", facts: 2, notes: 0 }],
+  };
+  assert.deepEqual(diffStates(legacyBefore, after).nestedRemoved, []);
+});
+
 
 test("ledger: advance keeps the nested inventory when another change lands during a truncated scan", () => {
   const ledger = new SnapshotLedger({ maxChars: 900 });
