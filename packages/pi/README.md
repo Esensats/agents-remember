@@ -109,11 +109,13 @@ leading system message, moving the head ahead of an earlier `!` execution and
 invalidating the cached prefix of the whole conversation. Immediately before
 delivery the hook reconciles any pending change report against the live store:
 a write reverted by an ordinary editor or another process before the request is
-not announced and later reported as a deletion, and a bank read before delivery
-(including a changed global store) clears the pending read-it line instead of
-asking for a redundant read. Overlapping refreshes after sibling writes are
-ordered by generation, so an older read that finishes late cannot replace a
-newer reminder. Once the block is in a request the baseline advances past it, so
+not announced and later reported as a deletion, and a full read of a changed
+global store clears the pending read-it line instead of asking for a redundant
+read; partial views (filtered reads, search hits, memo/note reads, status) leave
+it pending. Overlapping refreshes after sibling writes are ordered by
+generation, so an older read that finishes late cannot replace a newer reminder,
+and a reconciliation superseded by a newer operation is neither delivered with
+its stale plan nor allowed to clear the newer pending report. Once the block is in a request the baseline advances past it, so
 a change is announced when it happens rather than standing in every later
 request. Set `REMEMBER_AUTO_INJECT=0` to turn
 injection off and leave the tools alone: that drops the snapshot section and the
@@ -133,7 +135,9 @@ Only banks whose whole line was delivered are acknowledged; any remaining bank
 lines stay pending and arrive on a later request. A `memory_read`,
 `memory_search`, `memory_status` or `/memory status` acknowledges only banks
 whose content the result actually showed (an unfiltered read, matching filtered
-lines, or a status report) and the revision from that same read. An empty
+lines, or a status report) and the revision from that same read. Clearing the
+global-change line itself requires a full unfiltered global read at that
+revision; partial views keep it pending. An empty
 filtered result, a failed read, an alternate `root`, an unselected scope, or a
 concurrent change after the result clears nothing; a failed `/memory status`
 leaves pending hints. If a mutation races a fresh

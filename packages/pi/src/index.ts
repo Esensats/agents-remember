@@ -648,7 +648,11 @@ export default function (pi: ExtensionAPI) {
   };
 
   /** Merge revisions actually observed by a successful read/status result. */
-  const acknowledgeResult = async (cwd: string, observed: ObservedBanks | undefined): Promise<void> => {
+  const acknowledgeResult = async (
+    cwd: string,
+    observed: ObservedBanks | undefined,
+    fullGlobal = false,
+  ): Promise<void> => {
     if (observed === undefined || Object.keys(observed).length === 0) return;
     const token = ++operationSeq;
     const base = baseSessionKey;
@@ -667,7 +671,7 @@ export default function (pi: ExtensionAPI) {
       acknowledged = nextAck;
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
       if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
-      if (observedGlobal && observed[globalDir] === inputs.revisions.global) {
+      if (fullGlobal && observedGlobal && observed[globalDir] === inputs.revisions.global) {
         acknowledgedGlobalText = inputs.global.text;
       }
       setPendingPlan(inputs, composeReminder(inputs));
@@ -847,6 +851,15 @@ export default function (pi: ExtensionAPI) {
     let deliveryState: SnapshotState | null = pending?.state ?? null;
     let deliveryGlobalText: string | null = pending?.globalText ?? null;
     let reconciled = false;
+    let superseded = false;
+    const dropPreparedPlan = (): void => {
+      planText = "";
+      planHints = [];
+      planDeltaDelivered = false;
+      deliveryState = null;
+      deliveryGlobalText = null;
+      superseded = true;
+    };
     if (pending !== null || reminder !== "") {
       const token = ++operationSeq;
       const context = ctx as unknown as { cwd?: unknown; sessionManager?: { getSessionId?: () => string } } | undefined;
@@ -856,7 +869,10 @@ export default function (pi: ExtensionAPI) {
         : baseSessionKey;
       try {
         const resolved = await storesFor(cwd, config);
-        if (token === operationSeq && base === baseSessionKey && resolved.status === "resolved") {
+        if (token !== operationSeq || base !== baseSessionKey) {
+          // A newer operation owns pending/reminder now; never deliver the older plan.
+          dropPreparedPlan();
+        } else if (resolved.status === "resolved") {
           if (activeWorkspace !== null && resolved.root !== activeWorkspace) {
             // The workspace moved without a prompt: the old report belongs to another bank.
             const entered = enterContext(base, resolved.root);
@@ -881,16 +897,20 @@ export default function (pi: ExtensionAPI) {
               deliveryState = planText === "" ? null : inputs.state;
               deliveryGlobalText = planText === "" ? null : inputs.global.text;
               reconciled = true;
+            } else {
+              dropPreparedPlan();
             }
           }
         }
       } catch {
-        // Keep the prepared report when the live state cannot be read.
+        // Keep the prepared report when the live state cannot be read, unless
+        // a newer operation has already superseded it.
+        if (token !== operationSeq || base !== baseSessionKey) dropPreparedPlan();
       }
     }
     const block = [nestedBlock(), pendingNotice, planText].filter((part) => part.trim().length > 0).join("\n\n");
     if (!block) {
-      if (reconciled || pending !== null || reminder !== "") {
+      if (!superseded && (reconciled || pending !== null || reminder !== "")) {
         pending = null;
         reminder = "";
       }
@@ -924,19 +944,21 @@ export default function (pi: ExtensionAPI) {
         timestamp: Date.now(),
       } as never,
     ];
-    if (planText !== "" && sessionKey !== "") {
-      if (planDeltaDelivered && deliveryState !== null) {
-        ledger.advance(
-          sessionKey,
-          deliveryState,
-          deliveryGlobalText === null ? {} : { globalText: deliveryGlobalText },
-        );
+    if (!superseded) {
+      if (planText !== "" && sessionKey !== "") {
+        if (planDeltaDelivered && deliveryState !== null) {
+          ledger.advance(
+            sessionKey,
+            deliveryState,
+            deliveryGlobalText === null ? {} : { globalText: deliveryGlobalText },
+          );
+        }
+        acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), planHints);
       }
-      acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), planHints);
+      pending = null;
+      // The block, whether a delta or a one-shot migration offer, goes out once.
+      reminder = "";
     }
-    pending = null;
-    // The block, whether a delta or a one-shot migration offer, goes out once.
-    reminder = "";
     return { messages };
   });
 
@@ -961,7 +983,9 @@ export default function (pi: ExtensionAPI) {
           );
           if (result.isError !== true) {
             if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
-            else if (READ_CLEARING.has(spec.name)) await acknowledgeResult(toolCtx.cwd, result.observed);
+            else if (READ_CLEARING.has(spec.name)) {
+              await acknowledgeResult(toolCtx.cwd, result.observed, result.fullGlobal === true);
+            }
           }
           return {
             content: [{ type: "text" as const, text: result.text }],

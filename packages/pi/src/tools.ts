@@ -93,6 +93,8 @@ export interface ToolResult {
   isError?: boolean;
   /** Banks whose content this successful result actually showed. */
   observed?: ObservedBanks;
+  /** True only when the result showed the complete global catalogue, not a filtered view. */
+  fullGlobal?: boolean;
 }
 
 const ROOT_PARAMETER = Type.Optional(Type.String({
@@ -788,7 +790,12 @@ export function toolSpecs(ctx: ToolContext) {
           const label = scope === "local" ? `local (${basename(target.root)})` : "global";
           sections.push(`## ${label} memory — ${store.memoryFile}${existsSync(store.memoryFile) ? "" : " (missing)"}\n\n${body.trim() || "(empty)"}`);
         }
-        return { text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)), observed };
+        const fullGlobal = !args.query && scopes.includes("global");
+        return {
+          text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)),
+          observed,
+          ...(fullGlobal ? { fullGlobal: true } : {}),
+        };
       },
     },
     {

@@ -24,7 +24,10 @@
 - `context_with_system` reconciles a pending changes/tail report against the
   live store immediately before delivery. Reverted additions are no longer sent
   followed by a deletion, and a full read of a changed global store clears the
-  pending global-change line instead of asking for a read that already happened.
+  pending global-change line instead of asking for a read that already happened;
+  partial views (filtered reads, search hits, memo/note reads, status) leave the
+  line pending. A reconciliation superseded by a newer operation is not delivered
+  with its stale plan and does not clear the newer pending report.
 - Session suppression persists in a `remember-suppression` custom entry across
   reload, resume, and compaction: nested-bank notices already delivered or banks
   already read are not announced again, the migration offer is not repeated, and

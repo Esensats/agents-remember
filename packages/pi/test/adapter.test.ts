@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import fs, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
@@ -387,6 +387,43 @@ async function fixture(t: TestContext, options: {
     appends, session, addSystemMessage, setAppendFailure, call, start, shutdown, compact, prompt,
     messages, reminder, command,
   };
+}
+
+/**
+ * Pause one snapshot revision read at close, after it read the revision it
+ * returns, so a test can deterministically commit a sibling operation before
+ * that snapshot is used. Returns a promise signalled when paused and release().
+ */
+function gateSnapshotRevisionRead(t: TestContext, revisionFile: string, blockAt: number) {
+  const realOpen = fs.open;
+  let seen = 0;
+  let blocked = false;
+  let signalPaused!: () => void;
+  const paused = new Promise<void>((resolve) => { signalPaused = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const mock = t.mock.method(fs, "open", (async (...args: Parameters<typeof fs.open>) => {
+    const handle = await realOpen(...args);
+    if (blocked || args[0] !== revisionFile) return handle;
+    const stack = new Error().stack ?? "";
+    if (!stack.includes("readSnapshotInputs")) return handle;
+    seen++;
+    if (seen !== blockAt) return handle;
+    blocked = true;
+    const close = handle.close.bind(handle);
+    return {
+      stat: handle.stat.bind(handle),
+      readFile: handle.readFile.bind(handle),
+      close: async () => {
+        signalPaused();
+        await gate;
+        return close();
+      },
+    } as unknown as Awaited<ReturnType<typeof fs.open>>;
+  }) as typeof fs.open);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  return { paused, release };
 }
 
 describe("adapter registration", () => {
@@ -2192,38 +2229,51 @@ describe("session workspace and reminder robustness", () => {
   });
 
   test("a stale snapshot refresh cannot overwrite a newer sibling result", async (t) => {
-    const big = `HUGE RACE_MARKER ${"x".repeat(2_500_000)}`;
-    const f = await fixture(t, {
-      before: async ({ cwd }) => {
-        const dir = join(cwd, ".agents", "memory");
-        await mkdir(dir, { recursive: true });
-        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
-        await writeFile(
-          join(dir, "MEMORY.md"),
-          `<!-- 2026-11-01T10:00:00Z [aaaaaaaa] -->\nBaseline fact before race.\n<!-- 2026-11-01T10:01:00Z [bbbbbbbb] -->\n${big}\n`,
-        );
-      },
-    });
+    const f = await fixture(t);
     await f.start();
+    await f.call("memory_write", { content: "Baseline fact before race." });
     await f.prompt();
     await f.reminder();
 
+    // Hold the first refresh on its last revision read (before and content
+    // already read at revision 2), then let a sibling write and refresh finish.
+    const gate = gateSnapshotRevisionRead(t, join(memoryDir(f.cwd), ".revision"), 3);
     const writePromise = f.call("memory_write", { content: "Transient race token RACE_MARKER." });
-    let seen = false;
-    for (let attempt = 0; attempt < 1000 && !seen; attempt++) {
-      const text = await readFile(memoryFile(f.cwd), "utf8");
-      seen = text.includes("Transient race token RACE_MARKER.");
-      if (!seen) await new Promise((resolve) => setTimeout(resolve, 1));
-    }
-    assert.equal(seen, true, "the first write committed before the sibling ran");
-    // Let the first refresh begin reading the large snapshot, then shrink the store.
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await gate.paused;
+    assert.equal((await readFile(memoryFile(f.cwd), "utf8")).includes("Transient race token RACE_MARKER."), true);
     const forgetPromise = f.call("memory_forget", { text: "RACE_MARKER" });
-    await Promise.all([writePromise, forgetPromise]);
+    await forgetPromise;
+    gate.release();
+    await writePromise;
 
     const reminder = await f.reminder();
     assert.doesNotMatch(reminder, /Transient race token/, "the older refresh was discarded");
     assert.equal((await readFile(memoryFile(f.cwd), "utf8")).includes("Transient race token"), false);
+  });
+
+  test("a superseded context reconciliation does not deliver or clear the newer plan", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline stay fact." });
+    await f.prompt();
+    await f.reminder();
+    await f.call("memory_write", { content: "First pending fact ALPHA." });
+
+    const gate = gateSnapshotRevisionRead(t, join(memoryDir(f.cwd), ".revision"), 1);
+    const handed = structuredClone(f.transcript);
+    const pendingDelivery = f.events.get("context_with_system")!(
+      { type: "context_with_system", messages: handed }, f.ctx,
+    );
+    await gate.paused;
+    // A newer operation bumps operationSeq and prepares the current plan.
+    await f.call("memory_write", { content: "Second pending fact BETA." });
+    gate.release();
+    const result = await pendingDelivery as { messages?: unknown } | undefined;
+    assert.equal(result, undefined, "the superseded prepared plan is not delivered");
+
+    const delivered = await f.reminder();
+    assert.match(delivered, /First pending fact ALPHA/);
+    assert.match(delivered, /Second pending fact BETA/);
   });
 
   test("a prepared addition reverted before delivery is not announced or later deleted", async (t) => {
@@ -2257,6 +2307,38 @@ describe("session workspace and reminder robustness", () => {
     assert.match(success(read), /Global changed fact\./);
     const delivered = await f.reminder();
     assert.doesNotMatch(delivered, /global memory changed/, "the read already showed current global memory");
+  });
+
+  test("partial global reads do not clear the pending global-change line", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { scope: "global", content: "Global baseline fact." });
+    await f.prompt();
+    assert.equal(await f.reminder(), "");
+
+    const cases: { content: string; inspect: () => Promise<unknown> }[] = [
+      {
+        content: "Global changed search fact.",
+        inspect: () => f.call("memory_search", { query: "changed search", scope: "global" }),
+      },
+      {
+        content: "Global changed filtered fact.",
+        inspect: () => f.call("memory_read", { query: "changed filtered", scope: "global" }),
+      },
+      {
+        content: "Global changed status fact.",
+        inspect: () => f.call("memory_status", {}),
+      },
+    ];
+    for (const item of cases) {
+      const write = await f.call("memory_write", { scope: "global", content: item.content });
+      success(write);
+      success(await item.inspect() as ToolResult);
+      const delivered = await f.reminder();
+      assert.match(delivered, /global memory changed/, `partial view left the global-change line pending for ${item.content}`);
+      await f.prompt();
+      assert.equal(await f.reminder(), "", "each pending global line still travels once");
+    }
   });
 
   test("nested notice/read suppression survives reload, resume, and compaction", async (t) => {
