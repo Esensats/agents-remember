@@ -13,6 +13,26 @@
 - Detect and plan migrations against target occupancy: a nonempty unmarked
   target refuses a copy during planning, and detection selects an in-place
   legacy target instead of recommending an impossible copy.
+- A Pi session that switches workspace under the same session id now starts a
+  fresh baseline for the new project instead of diffing one workspace's facts
+  and nested banks against another's; a session-key change without a lifecycle
+  event also clears transient notices, acknowledgements, and pending blocks.
+- Overlapping snapshot refreshes after sibling memory writes now carry a
+  generation token, so an older read that finishes late cannot overwrite a newer
+  reminder or pending state, and a refresh spanning a lifecycle or workspace
+  change is discarded instead of misattributed.
+- `context_with_system` reconciles a pending changes/tail report against the
+  live store immediately before delivery. Reverted additions are no longer sent
+  followed by a deletion, and a full read of a changed global store clears the
+  pending global-change line instead of asking for a read that already happened;
+  partial views (filtered reads, search hits, memo/note reads, status) leave the
+  line pending. A reconciliation superseded by a newer operation is not delivered
+  with its stale plan and does not clear the newer pending report.
+- Session suppression persists in a `remember-suppression` custom entry across
+  reload, resume, and compaction: nested-bank notices already delivered or banks
+  already read are not announced again, the migration offer is not repeated, and
+  read acknowledgements for changed banks survive resume. Compaction still
+  refreshes the snapshot head as before.
 
 ## 0.6.1
 

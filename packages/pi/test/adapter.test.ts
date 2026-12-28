@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import fs, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, describe, test, type TestContext } from "node:test";
@@ -387,6 +387,43 @@ async function fixture(t: TestContext, options: {
     appends, session, addSystemMessage, setAppendFailure, call, start, shutdown, compact, prompt,
     messages, reminder, command,
   };
+}
+
+/**
+ * Pause one snapshot revision read at close, after it read the revision it
+ * returns, so a test can deterministically commit a sibling operation before
+ * that snapshot is used. Returns a promise signalled when paused and release().
+ */
+function gateSnapshotRevisionRead(t: TestContext, revisionFile: string, blockAt: number) {
+  const realOpen = fs.open;
+  let seen = 0;
+  let blocked = false;
+  let signalPaused!: () => void;
+  const paused = new Promise<void>((resolve) => { signalPaused = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const mock = t.mock.method(fs, "open", (async (...args: Parameters<typeof fs.open>) => {
+    const handle = await realOpen(...args);
+    if (blocked || args[0] !== revisionFile) return handle;
+    const stack = new Error().stack ?? "";
+    if (!stack.includes("readSnapshotInputs")) return handle;
+    seen++;
+    if (seen !== blockAt) return handle;
+    blocked = true;
+    const close = handle.close.bind(handle);
+    return {
+      stat: handle.stat.bind(handle),
+      readFile: handle.readFile.bind(handle),
+      close: async () => {
+        signalPaused();
+        await gate;
+        return close();
+      },
+    } as unknown as Awaited<ReturnType<typeof fs.open>>;
+  }) as typeof fs.open);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  return { paused, release };
 }
 
 describe("adapter registration", () => {
@@ -2135,5 +2172,277 @@ describe("stale hints: budgets, multiple banks, reads, malformed revisions, lega
     const reminder = await f.reminder();
     assert.match(reminder, /local: memory revision 2 \(snapshot at 1\)/);
     assert.match(reminder, /After legacy resume\./);
+  });
+});
+
+describe("session workspace and reminder robustness", () => {
+  test("switching workspace under one session key freezes the new workspace fresh", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ other }) => {
+        const dir = join(other, ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(
+          join(dir, "MEMORY.md"),
+          "<!-- 2026-11-01T10:00:00Z [bbbbbbbb] -->\nProject B fact.\n",
+        );
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Project A fact." });
+    const sectionA = (await f.prompt()).remember ?? "";
+    assert.match(sectionA, /Project A fact/);
+    await f.reminder();
+
+    // Same host session id, new cwd: the old baseline is another project's.
+    f.ctx.cwd = f.other;
+    const sectionB = (await f.prompt()).remember ?? "";
+    assert.match(sectionB, /Project B fact/);
+    assert.doesNotMatch(sectionB, /Project A fact/);
+    assert.equal(await f.reminder(), "", "switching workspace does not diff across projects");
+    assert.equal((await f.prompt()).remember, sectionB, "the new workspace freezes its own head");
+  });
+
+  test("a new session id without a lifecycle reset does not carry old nested notices", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const dir = join(cwd, "repos", "petri", ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(dir, "MEMORY.md"), "Nested petri fact.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Parent fact." });
+    await f.prompt();
+    await f.reminder();
+    await f.events.get("tool_call")!(
+      { type: "tool_call", toolCallId: "call-a", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
+      f.ctx,
+    );
+    assert.match(await f.reminder(), /repos\/petri is a nested workspace/);
+
+    f.session.getSessionId = () => "second-session";
+    const fresh = (await f.prompt()).remember ?? "";
+    assert.match(fresh, /Parent fact/);
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "old session notices do not leak");
+  });
+
+  test("a stale snapshot refresh cannot overwrite a newer sibling result", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline fact before race." });
+    await f.prompt();
+    await f.reminder();
+
+    // Hold the first refresh on its last revision read (before and content
+    // already read at revision 2), then let a sibling write and refresh finish.
+    const gate = gateSnapshotRevisionRead(t, join(memoryDir(f.cwd), ".revision"), 3);
+    const writePromise = f.call("memory_write", { content: "Transient race token RACE_MARKER." });
+    await gate.paused;
+    assert.equal((await readFile(memoryFile(f.cwd), "utf8")).includes("Transient race token RACE_MARKER."), true);
+    const forgetPromise = f.call("memory_forget", { text: "RACE_MARKER" });
+    await forgetPromise;
+    gate.release();
+    await writePromise;
+
+    const reminder = await f.reminder();
+    assert.doesNotMatch(reminder, /Transient race token/, "the older refresh was discarded");
+    assert.equal((await readFile(memoryFile(f.cwd), "utf8")).includes("Transient race token"), false);
+  });
+
+  test("a superseded context reconciliation does not deliver or clear the newer plan", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline stay fact." });
+    await f.prompt();
+    await f.reminder();
+    await f.call("memory_write", { content: "First pending fact ALPHA." });
+
+    const gate = gateSnapshotRevisionRead(t, join(memoryDir(f.cwd), ".revision"), 1);
+    const handed = structuredClone(f.transcript);
+    const pendingDelivery = f.events.get("context_with_system")!(
+      { type: "context_with_system", messages: handed }, f.ctx,
+    );
+    await gate.paused;
+    // A newer operation bumps operationSeq and prepares the current plan.
+    await f.call("memory_write", { content: "Second pending fact BETA." });
+    gate.release();
+    const result = await pendingDelivery as { messages?: unknown } | undefined;
+    assert.equal(result, undefined, "the superseded prepared plan is not delivered");
+
+    const delivered = await f.reminder();
+    assert.match(delivered, /First pending fact ALPHA/);
+    assert.match(delivered, /Second pending fact BETA/);
+  });
+
+  test("a prepared addition reverted before delivery is not announced or later deleted", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline stay fact." });
+    await f.prompt();
+    await f.reminder();
+    const baselineText = await readFile(memoryFile(f.cwd), "utf8");
+
+    await f.call("memory_write", { content: "Transient reverted fact." });
+    assert.match(await readFile(memoryFile(f.cwd), "utf8"), /Transient reverted fact\./);
+    await writeFile(memoryFile(f.cwd), baselineText);
+
+    const delivered = await f.reminder();
+    assert.doesNotMatch(delivered, /Transient reverted fact/, "the reverted addition is not sent");
+    await f.prompt();
+    const next = await f.reminder();
+    assert.doesNotMatch(next, /Transient reverted fact/, "no deletion is announced either");
+  });
+
+  test("a full read of a changed global store clears the pending global-change line", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { scope: "global", content: "Global baseline fact." });
+    await f.prompt();
+    assert.equal(await f.reminder(), "");
+
+    await f.call("memory_write", { scope: "global", content: "Global changed fact." });
+    const read = await f.call("memory_read", { scope: "global" });
+    assert.match(success(read), /Global changed fact\./);
+    const delivered = await f.reminder();
+    assert.doesNotMatch(delivered, /global memory changed/, "the read already showed current global memory");
+  });
+
+  test("partial global reads do not clear the pending global-change line", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { scope: "global", content: "Global baseline fact." });
+    await f.prompt();
+    assert.equal(await f.reminder(), "");
+
+    const cases: { content: string; inspect: () => Promise<unknown> }[] = [
+      {
+        content: "Global changed search fact.",
+        inspect: () => f.call("memory_search", { query: "changed search", scope: "global" }),
+      },
+      {
+        content: "Global changed filtered fact.",
+        inspect: () => f.call("memory_read", { query: "changed filtered", scope: "global" }),
+      },
+      {
+        content: "Global changed status fact.",
+        inspect: () => f.call("memory_status", {}),
+      },
+    ];
+    for (const item of cases) {
+      const write = await f.call("memory_write", { scope: "global", content: item.content });
+      success(write);
+      success(await item.inspect() as ToolResult);
+      const delivered = await f.reminder();
+      assert.match(delivered, /global memory changed/, `partial view left the global-change line pending for ${item.content}`);
+      await f.prompt();
+      assert.equal(await f.reminder(), "", "each pending global line still travels once");
+    }
+  });
+
+  test("nested notice/read suppression survives reload, resume, and compaction", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const dir = join(cwd, "repos", "petri", ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(dir, "MEMORY.md"), "Nested petri fact.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Parent fact." });
+    const base = (await f.prompt()).remember ?? "";
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.reminder();
+    const touch = () => f.events.get("tool_call")!(
+      { type: "tool_call", toolCallId: "call-touch", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
+      f.ctx,
+    );
+    await touch();
+    assert.match(await f.reminder(), /repos\/petri is a nested workspace/);
+
+    await f.compact();
+    await f.prompt();
+    await touch();
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "compaction keeps delivered-notice suppression");
+
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    await f.prompt();
+    await touch();
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "resume keeps delivered-notice suppression");
+  });
+
+  test("reading a nested bank before touching it suppresses the notice across reload", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const dir = join(cwd, "repos", "petri", ".agents", "memory");
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(dir, "MEMORY.md"), "Nested petri fact.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Parent fact." });
+    const base = (await f.prompt()).remember ?? "";
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.reminder();
+    await f.events.get("tool_call")!(
+      { type: "tool_call", toolCallId: "call-read", toolName: "memory_read", input: { root: "repos/petri" } },
+      f.ctx,
+    );
+    success(await f.call("memory_read", { root: "repos/petri", scope: "local" }));
+    const touch = () => f.events.get("tool_call")!(
+      { type: "tool_call", toolCallId: "call-touch", toolName: "read", input: { path: join(f.cwd, "repos", "petri", "src", "x.ts") } },
+      f.ctx,
+    );
+    await touch();
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "a read bank is already covered");
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    await f.prompt();
+    await touch();
+    assert.doesNotMatch(await f.reminder(), /is a nested workspace/, "read coverage persists across resume");
+  });
+
+  test("migration notice suppression survives compaction, reload, and resume", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        const legacy = join(cwd, ".pi", "memory");
+        await mkdir(join(legacy, "notes"), { recursive: true });
+        await writeFile(join(legacy, "pi-remember.json"), '{"version":1}\n');
+        await writeFile(join(legacy, "MEMORY.md"), "\n<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy fact.\n");
+      },
+    });
+    await f.start();
+    const first = await f.prompt();
+    assert.match(first.remember ?? "", /This project has no memory yet/);
+    assert.match(await f.reminder(), /<remember-migration>/);
+
+    await f.compact();
+    await f.prompt();
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "compaction does not repeat the offer");
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    await f.prompt();
+    assert.doesNotMatch(await f.reminder(), /<remember-migration>/, "declined/seen offer is not repeated after resume");
+  });
+
+  test("a read acknowledgement for a changed bank survives resume", async (t) => {
+    const f = await fixture(t);
+    const core = await import("@seangle/remember-core");
+    await f.start();
+    await f.call("memory_write", { content: "Ack resume baseline." });
+    const base = (await f.prompt()).remember ?? "";
+    await f.reminder();
+    await core.writeStoreRevision({ dir: memoryDir(f.cwd) }, 2);
+    await f.prompt();
+    success(await f.call("memory_read", { scope: "local" }));
+    await f.shutdown();
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "the read acknowledgement persists across resume");
   });
 });

@@ -42,8 +42,16 @@ const SNAPSHOT_SECTION = "remember";
 const FROZEN_ENTRY_TYPE = "remember-frozen";
 const FROZEN_ENTRY_VERSION = 1;
 
+/**
+ * Custom entry that persists session suppression across reload/resume: nested
+ * banks already announced or read, the migration offer, and revision reads.
+ */
+const SUPPRESSION_ENTRY_TYPE = "remember-suppression";
+const SUPPRESSION_ENTRY_VERSION = 1;
+
 /** Larger snapshots stay in memory only; a session entry must not grow without bound. */
 const MAX_FROZEN_ENTRY_BYTES = 512 * 1024;
+const MAX_SUPPRESSION_ENTRY_BYTES = 64 * 1024;
 
 /** Bounds for the just-in-time nested-bank notices per session. */
 const MAX_NESTED_NOTICES = 3;
@@ -67,6 +75,16 @@ interface FrozenEntryData {
   text: string;
   state: SnapshotState;
   globalText: string;
+}
+
+/** Per-workspace session suppression that must survive reload/resume. */
+interface SuppressionEntryData {
+  v: 1;
+  session: string;
+  cwd: string;
+  covered: string[];
+  migrationOffered: boolean;
+  acknowledged?: SnapshotRevisions;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -120,6 +138,25 @@ function parseFrozenEntry(data: unknown, cwd: string): FrozenEntryData | null {
   if (typeof data.globalText !== "string") return null;
   if (!isFrozenState(data.state)) return null;
   return { v: FROZEN_ENTRY_VERSION, cwd, text: data.text, state: data.state, globalText: data.globalText };
+}
+
+/** Validate one persisted suppression entry; `null` means ignore it. */
+function parseSuppressionEntry(data: unknown, cwd: string): SuppressionEntryData | null {
+  if (!isRecord(data)) return null;
+  if (jsonByteLength(data) > MAX_SUPPRESSION_ENTRY_BYTES) return null;
+  if (data.v !== SUPPRESSION_ENTRY_VERSION || data.cwd !== cwd) return null;
+  if (typeof data.session !== "string" || data.session.length === 0) return null;
+  if (!Array.isArray(data.covered) || !data.covered.every((rel) => typeof rel === "string")) return null;
+  if (typeof data.migrationOffered !== "boolean") return null;
+  if (data.acknowledged !== undefined && !isFrozenRevisions(data.acknowledged)) return null;
+  return {
+    v: SUPPRESSION_ENTRY_VERSION,
+    session: data.session,
+    cwd,
+    covered: data.covered,
+    migrationOffered: data.migrationOffered,
+    ...(data.acknowledged === undefined ? {} : { acknowledged: data.acknowledged }),
+  };
 }
 
 /** Pi stores wrapped named sections in the transcript; a raw value is accepted too. */
@@ -202,8 +239,18 @@ export default function (pi: ExtensionAPI) {
     }
     workspaces.add(workspace);
   };
-  /** Pi runs one session at a time; this is its key and its pending change block. */
-  let sessionKey = "session";
+  /** Last known host session id, used only when the manager cannot report one. */
+  let baseSessionKey = "session";
+  /** Resolved project root of the active context and the composite ledger key. */
+  let activeWorkspace: string | null = null;
+  let sessionKey = "";
+  /** Invalidates async work across lifecycle changes and workspace switches. */
+  let lifecycle = 0;
+  /** Orders overlapping snapshot/read updates; only the newest may commit. */
+  let operationSeq = 0;
+  let noticeWorkspace: string | null = null;
+  let pendingNotice = "";
+  let migrationOfferSuppressed = false;
   let reminder = "";
   /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
   let pending: {
@@ -214,18 +261,181 @@ export default function (pi: ExtensionAPI) {
   } | null = null;
   /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
   let acknowledged: SnapshotRevisions | null = null;
+  /** Global text shown by a read/status at `acknowledged.global`, so it clears the read-it line. */
+  let acknowledgedGlobalText: string | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
   let nestedStores: NestedStore[] = [];
   const nestedNotices = new Map<string, string>();
+  /** Banks already announced or read this session; never announce them again. */
+  const nestedCovered = new Set<string>();
+  let lastPersistedSuppression = "";
 
-  /** Drop the just-in-time notices: their bytes belong to the conversation so far. */
-  const clearNestedNotices = (): void => {
-    nestedStores = [];
-    nestedNotices.clear();
+  const compositeKey = (base: string, workspace: string): string => `${base}\u0000${workspace}`;
+
+  const keyOf = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
+    try {
+      return ctx.sessionManager?.getSessionId?.() ?? baseSessionKey;
+    } catch {
+      return baseSessionKey;
+    }
   };
 
   /** The notices, oldest first, as one block; `""` when there are none. */
   const nestedBlock = (): string => [...nestedNotices.values()].join("\n\n");
+
+  /** Persist per-workspace session suppression; best effort like frozen entries. */
+  const persistSuppression = (): void => {
+    if (!config.autoInject || activeWorkspace === null) return;
+    const append = (pi as { appendEntry?: (customType: string, data?: unknown) => void }).appendEntry;
+    if (typeof append !== "function") return;
+    const data: SuppressionEntryData = {
+      v: SUPPRESSION_ENTRY_VERSION,
+      session: baseSessionKey,
+      cwd: activeWorkspace,
+      covered: [...nestedCovered].sort(),
+      migrationOffered: migrationOfferSuppressed,
+      ...(acknowledged === null ? {} : {
+        acknowledged: {
+          local: acknowledged.local,
+          global: acknowledged.global,
+          ...(acknowledged.nested === undefined ? {} : { nested: { ...acknowledged.nested } }),
+        },
+      }),
+    };
+    try {
+      if (jsonByteLength(data) > MAX_SUPPRESSION_ENTRY_BYTES) return;
+      const serialized = JSON.stringify(data);
+      if (serialized === lastPersistedSuppression) return;
+      append.call(pi, SUPPRESSION_ENTRY_TYPE, data);
+      lastPersistedSuppression = serialized;
+    } catch {
+      // Session persistence is best effort: an unwritable session never blocks a prompt.
+    }
+  };
+
+  /** Merge acknowledged revisions, keeping the newest number per bank. */
+  const mergeRevisions = (base: SnapshotRevisions | null, incoming: SnapshotRevisions): SnapshotRevisions => {
+    if (base === null) {
+      return {
+        local: incoming.local,
+        global: incoming.global,
+        ...(incoming.nested === undefined ? {} : { nested: { ...incoming.nested } }),
+      };
+    }
+    const nested: Record<string, number> = { ...(base.nested ?? {}) };
+    for (const [rel, revision] of Object.entries(incoming.nested ?? {})) {
+      const prior = nested[rel];
+      nested[rel] = prior === undefined ? revision : Math.max(prior, revision);
+    }
+    return {
+      local: Math.max(base.local, incoming.local),
+      global: Math.max(base.global, incoming.global),
+      nested,
+    };
+  };
+
+  /** Clear transient delivery state; keeps persisted suppression for the workspace. */
+  const clearTransient = (): void => {
+    reminder = "";
+    pending = null;
+    acknowledged = null;
+    acknowledgedGlobalText = null;
+    pendingNotice = "";
+    nestedStores = [];
+    nestedNotices.clear();
+  };
+
+  /**
+   * Bind in-memory state to one host session key and resolved workspace. A
+   * workspace switch or session-key change starts with a fresh baseline and
+   * never compares one project's snapshot against another's.
+   */
+  const enterContext = (base: string, workspace: string): {
+    key: string;
+    changed: boolean;
+    changedSession: boolean;
+    changedWorkspace: boolean;
+  } => {
+    const next = compositeKey(base, workspace);
+    if (next === sessionKey) {
+      return { key: sessionKey, changed: false, changedSession: false, changedWorkspace: false };
+    }
+    if (sessionKey !== "") ledger.forget(sessionKey);
+    const changedSession = base !== baseSessionKey;
+    const changedWorkspace = workspace !== activeWorkspace;
+    sessionKey = next;
+    baseSessionKey = base;
+    activeWorkspace = workspace;
+    lifecycle++;
+    operationSeq++;
+    clearTransient();
+    nestedCovered.clear();
+    noticeWorkspace = null;
+    migrationOfferSuppressed = false;
+    lastPersistedSuppression = "";
+    return { key: sessionKey, changed: true, changedSession, changedWorkspace };
+  };
+
+  /** Forget the active context entirely, for shutdown or a lifecycle reset. */
+  const releaseContext = (): void => {
+    if (sessionKey !== "") ledger.forget(sessionKey);
+    sessionKey = "";
+    activeWorkspace = null;
+    lifecycle++;
+    operationSeq++;
+    clearTransient();
+    nestedCovered.clear();
+    noticeWorkspace = null;
+    migrationOfferSuppressed = false;
+    lastPersistedSuppression = "";
+  };
+
+  const nestingReset = (): void => {
+    nestedStores = [];
+    nestedNotices.clear();
+  };
+
+  /** Forget the snapshot baseline after compaction, keeping session suppression. */
+  const forgetBaseline = (): void => {
+    if (sessionKey !== "") ledger.forget(sessionKey);
+    lifecycle++;
+    operationSeq++;
+    reminder = "";
+    pending = null;
+    acknowledged = null;
+    acknowledgedGlobalText = null;
+    pendingNotice = "";
+    nestingReset();
+  };
+
+  /** Restore the newest persisted suppression entry for the active workspace. */
+  const restoreSuppression = (ctx: { cwd: string; sessionManager?: unknown }): boolean => {
+    if (activeWorkspace === null) return false;
+    try {
+      const manager = ctx.sessionManager as { getBranch?: () => unknown } | null | undefined;
+      if (typeof manager?.getBranch !== "function") return false;
+      const branch = manager.getBranch();
+      if (!Array.isArray(branch)) return false;
+      for (let index = branch.length - 1; index >= 0; index--) {
+        const entry = branch[index];
+        if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== SUPPRESSION_ENTRY_TYPE) continue;
+        const data = parseSuppressionEntry(entry.data, activeWorkspace);
+        if (data === null || data.session !== baseSessionKey) continue;
+        nestedCovered.clear();
+        for (const rel of data.covered) nestedCovered.add(rel);
+        migrationOfferSuppressed = data.migrationOffered;
+        if (migrationOfferSuppressed) noticeWorkspace = activeWorkspace;
+        if (data.acknowledged !== undefined && ledger.snapshotAt(sessionKey) !== null) {
+          acknowledged = mergeRevisions(acknowledged, data.acknowledged);
+        }
+        lastPersistedSuppression = JSON.stringify(data);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
 
   /** Canonicalize a path-like tool value against the session workspace. */
   const canonicalInputPath = async (cwd: string, value: string): Promise<string> => {
@@ -265,16 +475,25 @@ export default function (pi: ExtensionAPI) {
     const inside = (value: string, root: string): boolean =>
       value === root || value.startsWith(root + sep);
     // A read of a bank is the goal: the notice did its work and goes away.
+    let coveredChanged = false;
     const readRoot = toolName.startsWith("memory_") && typeof input.root === "string" ? input.root.trim() : "";
     if (readRoot) {
       const canonicalRead = await canonicalInputPath(cwd, readRoot);
       for (const store of nestedStores) {
-        if (inside(canonicalRead, store.root)) nestedNotices.delete(store.rel);
+        if (!inside(canonicalRead, store.root)) continue;
+        nestedNotices.delete(store.rel);
+        if (!nestedCovered.has(store.rel)) {
+          nestedCovered.add(store.rel);
+          coveredChanged = true;
+        }
       }
     }
     const values = PATH_FIELDS.map((field) => input[field])
       .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-    if (values.length === 0) return;
+    if (values.length === 0) {
+      if (coveredChanged) persistSuppression();
+      return;
+    }
     const touchedPaths = new Set<string>();
     for (const field of PATH_FIELDS) {
       const value = input[field];
@@ -290,12 +509,13 @@ export default function (pi: ExtensionAPI) {
       }
     }
     for (const store of nestedStores) {
-      if (nestedNotices.has(store.rel) || nestedNotices.size >= MAX_NESTED_NOTICES) continue;
+      if (nestedCovered.has(store.rel) || nestedNotices.has(store.rel) || nestedNotices.size >= MAX_NESTED_NOTICES) continue;
       const touched = [...touchedPaths].some((path) => inside(path, store.root));
       if (touched) {
         nestedNotices.set(store.rel, nestedBankReminder(store.rel, describeCounts(store.facts, store.notes), advertiseRoot(store)));
       }
     }
+    if (coveredChanged) persistSuppression();
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -315,14 +535,6 @@ export default function (pi: ExtensionAPI) {
       // Advisory only: never block a tool call on it.
     }
   });
-
-  const keyOf = (ctx: { sessionManager?: { getSessionId?: () => string } }): string => {
-    try {
-      return ctx.sessionManager?.getSessionId?.() ?? sessionKey;
-    } catch {
-      return sessionKey;
-    }
-  };
 
   /** Persist the frozen snapshot as a custom entry that never enters LLM context. */
   const persistFrozen = (cwd: string, state: SnapshotState, text: string, globalText: string): void => {
@@ -360,6 +572,7 @@ export default function (pi: ExtensionAPI) {
       if (!projectedRememberMatches(manager, data.text)) return false;
       ledger.freeze(sessionKey, data.state, data.text, data.globalText);
       acknowledged = ledger.snapshotAt(sessionKey);
+      acknowledgedGlobalText = null;
       return true;
     } catch {
       return false;
@@ -374,70 +587,112 @@ export default function (pi: ExtensionAPI) {
 
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
-    if (!ledger.has(sessionKey)) return { text: "", hints: [], deltaDelivered: false };
-    const fullDelta = ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text });
+    if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", hints: [], deltaDelivered: false };
+    const globalSeen = acknowledgedGlobalText !== null && acknowledgedGlobalText === inputs.global.text;
+    const deltaAt = (maxChars?: number): string => {
+      if (globalSeen) {
+        return maxChars === undefined
+          ? ledger.delta(sessionKey, inputs.state)
+          : ledger.delta(sessionKey, inputs.state, { maxChars });
+      }
+      return maxChars === undefined
+        ? ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text })
+        : ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text, maxChars });
+    };
+    const fullDelta = deltaAt();
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
       acknowledged,
       maxLineChars: Math.min(240, config.deltaChars),
     });
     const plan = planReminder(
       fullDelta,
-      (maxChars) => ledger.delta(sessionKey, inputs.state, { globalText: inputs.global.text, maxChars }),
+      (maxChars) => deltaAt(maxChars),
       hints,
       config.deltaChars,
     );
     return { text: plan.text, hints: plan.deliveredHints, deltaDelivered: plan.deltaDelivered };
   };
 
+  /** Remember what plan the live state produced, so delivery advances to it. */
+  const setPendingPlan = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>, plan: ReminderPlanResult): void => {
+    reminder = plan.text;
+    pending = reminder === ""
+      ? null
+      : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+  };
+
   /** Recompute the change block after a memory write, so the next request is current. */
   const refreshReminder = async (cwd: string): Promise<void> => {
+    const token = ++operationSeq;
+    const base = baseSessionKey;
     try {
       const resolved = await storesFor(cwd, config);
+      if (token !== operationSeq || base !== baseSessionKey) return;
       if (resolved.status !== "resolved") {
         reminder = "";
         pending = null;
         return;
       }
+      const { key } = enterContext(base, resolved.root);
+      const life = lifecycle;
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
-      const plan = composeReminder(inputs);
-      reminder = plan.text;
-      pending = reminder === ""
-        ? null
-        : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+      // A newer refresh, read, lifecycle reset, or workspace switch owns the state now.
+      if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+      setPendingPlan(inputs, composeReminder(inputs));
     } catch {
-      reminder = "";
-      pending = null;
+      if (token === operationSeq && base === baseSessionKey) {
+        reminder = "";
+        pending = null;
+      }
     }
   };
 
   /** Merge revisions actually observed by a successful read/status result. */
-  const acknowledgeResult = async (cwd: string, observed: ObservedBanks | undefined): Promise<void> => {
+  const acknowledgeResult = async (
+    cwd: string,
+    observed: ObservedBanks | undefined,
+    fullGlobal = false,
+  ): Promise<void> => {
     if (observed === undefined || Object.keys(observed).length === 0) return;
+    const token = ++operationSeq;
+    const base = baseSessionKey;
     try {
       const resolved = await storesFor(cwd, config);
+      if (token !== operationSeq || base !== baseSessionKey) return;
       if (resolved.status !== "resolved") return;
-      acknowledged = await acknowledgeObserved(
-        resolved.stores, config, acknowledged, ledger.snapshotAt(sessionKey), observed,
+      const { key } = enterContext(base, resolved.root);
+      const life = lifecycle;
+      const globalDir = resolved.stores.global.dir;
+      const observedGlobal = Object.prototype.hasOwnProperty.call(observed, globalDir);
+      const nextAck = await acknowledgeObserved(
+        resolved.stores, config, acknowledged, ledger.snapshotAt(key), observed,
       );
-      await refreshReminder(cwd);
+      if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+      acknowledged = nextAck;
+      const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+      if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+      if (fullGlobal && observedGlobal && observed[globalDir] === inputs.revisions.global) {
+        acknowledgedGlobalText = inputs.global.text;
+      }
+      setPendingPlan(inputs, composeReminder(inputs));
+      persistSuppression();
     } catch {
       // Advisory: never fail a read over hint tracking.
     }
   };
 
   pi.on("session_start", async (_event, ctx) => {
-    const previousKey = sessionKey;
-    sessionKey = keyOf(ctx);
-    if (previousKey !== sessionKey) ledger.forget(previousKey);
-    ledger.forget(sessionKey);
-    reminder = "";
-    pending = null;
-    acknowledged = null;
-    clearNestedNotices();
-    if (config.autoInject) restoreFrozen(ctx);
+    const base = keyOf(ctx);
     // Adopt a store that already exists without a marker (e.g. a copied tree),
     // and surface an invalid version instead of injecting nothing silently.
     const resolved = await storesFor(ctx.cwd, config);
+    const workspace = resolved.status === "resolved" ? resolved.root : ctx.cwd;
+    releaseContext();
+    enterContext(base, workspace);
+    if (config.autoInject) {
+      restoreFrozen(ctx);
+      restoreSuppression(ctx);
+    }
     if (resolved.status === "error") {
       if (ctx.hasUI) ctx.ui.notify(`pi-remember: local memory unavailable: ${resolved.message}`, "warning");
       return;
@@ -453,20 +708,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   /** A rebuilt conversation head costs the cache anyway: freeze afresh. */
-  pi.on("session_compact", async (_event, ctx) => {
-    ledger.forget(keyOf(ctx));
-    reminder = "";
-    pending = null;
-    acknowledged = null;
-    clearNestedNotices();
+  pi.on("session_compact", async () => {
+    forgetBaseline();
   });
 
   pi.on("session_shutdown", async () => {
-    ledger.forget(sessionKey);
-    reminder = "";
-    pending = null;
-    acknowledged = null;
-    clearNestedNotices();
+    releaseContext();
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -474,13 +721,23 @@ export default function (pi: ExtensionAPI) {
       delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
       return;
     }
-    sessionKey = keyOf(ctx);
+    const base = keyOf(ctx);
     const resolved = await storesFor(ctx.cwd, config);
-    if (resolved.status === "error") {
+    const workspace = resolved.status === "resolved" ? resolved.root : ctx.cwd;
+    const { key, changedWorkspace, changedSession } = enterContext(base, workspace);
+    if (changedWorkspace && !changedSession) restoreSuppression(ctx);
+    const token = ++operationSeq;
+    const life = lifecycle;
+    const clearInjection = (): void => {
       delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
       reminder = "";
       pending = null;
       acknowledged = null;
+      acknowledgedGlobalText = null;
+      pendingNotice = "";
+    };
+    if (resolved.status === "error") {
+      clearInjection();
       return;
     }
     let inputs: Awaited<ReturnType<typeof readSnapshotInputs>>;
@@ -488,16 +745,14 @@ export default function (pi: ExtensionAPI) {
       inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
     } catch {
       // A malformed revision sidecar never injects a false empty snapshot.
-      delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
-      reminder = "";
-      pending = null;
-      acknowledged = null;
+      clearInjection();
       return;
     }
+    if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
     nestedStores = inputs.nested?.stores ?? [];
 
     const live = renderSnapshot(inputs, config, basename(resolved.root)).text;
-    let frozen = ledger.text(sessionKey);
+    let frozen = ledger.text(key);
     if (frozen === null) {
       // Freeze only real content: an empty store leaves nothing at the head to
       // protect, and its first real snapshot may then appear without waste.
@@ -516,44 +771,44 @@ export default function (pi: ExtensionAPI) {
           header = packed.text;
           freshAck = acknowledgeHintLines(inputs.revisions, inputs.revisions, packed.delivered);
         } catch {
-          delete event.systemPromptOptions.sections[SNAPSHOT_SECTION];
-          reminder = "";
-          pending = null;
-          acknowledged = null;
+          clearInjection();
           return;
         }
+        if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
         const fresh = header === "" ? live : `${header}\n\n${live}`;
-        ledger.freeze(sessionKey, inputs.state, fresh, inputs.global.text);
+        ledger.freeze(key, inputs.state, fresh, inputs.global.text);
         acknowledged = freshAck;
+        acknowledgedGlobalText = null;
         persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
         frozen = fresh;
       } else {
         acknowledged = null;
+        acknowledgedGlobalText = null;
       }
       reminder = "";
       pending = null;
     } else {
       // A legacy persisted frozen entry has no captured revisions; adopt the
       // current revisions as its baseline on first use, then hint on later moves.
-      if (ledger.snapshotAt(sessionKey) === null) {
-        ledger.adoptSnapshotRevisions(sessionKey, inputs.revisions);
+      if (ledger.snapshotAt(key) === null) {
+        ledger.adoptSnapshotRevisions(key, inputs.revisions);
         acknowledged = inputs.revisions;
+        acknowledgedGlobalText = null;
       }
-      const plan = composeReminder(inputs);
-      reminder = plan.text;
-      pending = reminder === ""
-        ? null
-        : { state: inputs.state, globalText: inputs.global.text, hints: plan.hints, deltaDelivered: plan.deltaDelivered };
+      setPendingPlan(inputs, composeReminder(inputs));
     }
 
-    let notice = "";
-    if (!migrationOffered(sessionKey, resolved.root)) {
-      notice = await migrationNotice(resolved.root, config);
-      if (notice) markMigrationOffered(sessionKey, resolved.root);
+    const workspaceId = activeWorkspace ?? ctx.cwd;
+    if (!migrationOffered(baseSessionKey, resolved.root) &&
+        !migrationOfferSuppressed && noticeWorkspace !== workspaceId) {
+      const notice = await migrationNotice(resolved.root, config);
+      if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
+      if (notice) {
+        markMigrationOffered(baseSessionKey, resolved.root);
+        noticeWorkspace = workspaceId;
+        pendingNotice = notice;
+      }
     }
-    // The migration notice is not memory: it rides with the reminder, so the
-    // section stays byte-identical for the whole session.
-    reminder = [notice, reminder].filter((part) => part.trim().length > 0).join("\n\n");
 
     // A workspace with no store at all still needs a cue: otherwise the only
     // sign that memory exists is a tool schema, and a fresh workspace is exactly
@@ -588,10 +843,93 @@ export default function (pi: ExtensionAPI) {
    * A change is then announced when it happens instead of standing in every
    * later request until the session ends.
    */
-  pi.on("context_with_system", async (event) => {
+  pi.on("context_with_system", async (event, ctx) => {
     if (!config.autoInject) return;
-    const block = [nestedBlock(), reminder].filter((part) => part.trim().length > 0).join("\n\n");
-    if (!block) return;
+    let planText = reminder;
+    let planHints = pending?.hints ?? [];
+    let planDeltaDelivered = pending?.deltaDelivered ?? false;
+    let deliveryState: SnapshotState | null = pending?.state ?? null;
+    let deliveryGlobalText: string | null = pending?.globalText ?? null;
+    let reconciled = false;
+    let superseded = false;
+    const dropPreparedPlan = (): void => {
+      planText = "";
+      planHints = [];
+      planDeltaDelivered = false;
+      deliveryState = null;
+      deliveryGlobalText = null;
+      superseded = true;
+    };
+    if (pending !== null || reminder !== "") {
+      const token = ++operationSeq;
+      const context = ctx as unknown as { cwd?: unknown; sessionManager?: { getSessionId?: () => string } } | undefined;
+      const cwd = typeof context?.cwd === "string" ? context.cwd : activeWorkspace ?? process.cwd();
+      const base = context !== undefined && typeof context.cwd === "string"
+        ? keyOf(context as { sessionManager?: { getSessionId?: () => string } })
+        : baseSessionKey;
+      try {
+        const resolved = await storesFor(cwd, config);
+        if (token !== operationSeq || base !== baseSessionKey) {
+          // A newer operation owns pending/reminder now; never deliver the older plan.
+          dropPreparedPlan();
+        } else if (resolved.status === "resolved") {
+          if (activeWorkspace !== null && resolved.root !== activeWorkspace) {
+            // The workspace moved without a prompt: the old report belongs to another bank.
+            const entered = enterContext(base, resolved.root);
+            if (entered.changed && config.autoInject) restoreSuppression(ctx);
+            planText = "";
+            planHints = [];
+            planDeltaDelivered = false;
+            deliveryState = null;
+            deliveryGlobalText = null;
+            pending = null;
+            reminder = "";
+            reconciled = true;
+          } else {
+            const key = activeWorkspace === null ? enterContext(base, resolved.root).key : sessionKey;
+            const life = lifecycle;
+            const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
+            if (token === operationSeq && life === lifecycle && key === sessionKey) {
+              const plan = composeReminder(inputs);
+              planText = plan.text;
+              planHints = plan.hints;
+              planDeltaDelivered = plan.deltaDelivered;
+              deliveryState = planText === "" ? null : inputs.state;
+              deliveryGlobalText = planText === "" ? null : inputs.global.text;
+              reconciled = true;
+            } else {
+              dropPreparedPlan();
+            }
+          }
+        }
+      } catch {
+        // Keep the prepared report when the live state cannot be read, unless
+        // a newer operation has already superseded it.
+        if (token !== operationSeq || base !== baseSessionKey) dropPreparedPlan();
+      }
+    }
+    const block = [nestedBlock(), pendingNotice, planText].filter((part) => part.trim().length > 0).join("\n\n");
+    if (!block) {
+      if (!superseded && (reconciled || pending !== null || reminder !== "")) {
+        pending = null;
+        reminder = "";
+      }
+      return;
+    }
+    // Every notice in this delivered block is now covered for the session.
+    let persistNeeded = false;
+    for (const rel of nestedNotices.keys()) {
+      if (!nestedCovered.has(rel)) {
+        nestedCovered.add(rel);
+        persistNeeded = true;
+      }
+    }
+    if (pendingNotice.trim().length > 0) {
+      migrationOfferSuppressed = true;
+      pendingNotice = "";
+      persistNeeded = true;
+    }
+    if (persistNeeded) persistSuppression();
     // The block is returned, not pushed: this hook's documented result is the
     // transcript to send, and a host may hand in a copy. Pushing would work only
     // while Pi passes that list by reference, and a copy would swallow the block
@@ -606,15 +944,21 @@ export default function (pi: ExtensionAPI) {
         timestamp: Date.now(),
       } as never,
     ];
-    if (pending !== null) {
-      if (pending.deltaDelivered) {
-        ledger.advance(sessionKey, pending.state, { globalText: pending.globalText });
+    if (!superseded) {
+      if (planText !== "" && sessionKey !== "") {
+        if (planDeltaDelivered && deliveryState !== null) {
+          ledger.advance(
+            sessionKey,
+            deliveryState,
+            deliveryGlobalText === null ? {} : { globalText: deliveryGlobalText },
+          );
+        }
+        acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), planHints);
       }
-      acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), pending.hints);
       pending = null;
+      // The block, whether a delta or a one-shot migration offer, goes out once.
+      reminder = "";
     }
-    // The block, whether a delta or a one-shot migration offer, goes out once.
-    reminder = "";
     return { messages };
   });
 
@@ -639,7 +983,9 @@ export default function (pi: ExtensionAPI) {
           );
           if (result.isError !== true) {
             if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
-            else if (READ_CLEARING.has(spec.name)) await acknowledgeResult(toolCtx.cwd, result.observed);
+            else if (READ_CLEARING.has(spec.name)) {
+              await acknowledgeResult(toolCtx.cwd, result.observed, result.fullGlobal === true);
+            }
           }
           return {
             content: [{ type: "text" as const, text: result.text }],
@@ -676,6 +1022,9 @@ export default function (pi: ExtensionAPI) {
       if (!detection) return `No legacy memory store found for ${resolved.root}.`;
       try {
         const report = await migrate({ source: detection.source, target: detection.target });
+        pendingNotice = "";
+        migrationOfferSuppressed = true;
+        markMigrationOffered(baseSessionKey, resolved.root);
         await refreshReminder(ctx.cwd);
         return formatReport(report);
       } catch (error) {

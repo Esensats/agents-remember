@@ -98,16 +98,26 @@ write would discard the provider's cached prefix. A later change arrives as one
 `<system_reminder>` context message at the end of the next request — added facts
 with their IDs, removed lines, new note descriptions, nested-bank counts — and
 the section never moves. A new session, a compaction, or a different workspace
-takes a fresh baseline. More than 12 changes at once render as a single line
-asking for a read of the store.
+takes a fresh baseline: switching `cwd` under the same session id never compares
+one project's facts or nested banks against another's. More than 12 changes at
+once render as a single line asking for a read of the store.
 
 The block goes out once. It is appended from Pi's `context_with_system` hook,
 which sends the transcript it is given, so the prompt head keeps its bytes; the
 `context` hook would make Pi replay the prompt and tool declarations into a new
 leading system message, moving the head ahead of an earlier `!` execution and
-invalidating the cached prefix of the whole conversation. Once the block is in a
-request the baseline advances past it, so a change is announced when it happens
-rather than standing in every later request. Set `REMEMBER_AUTO_INJECT=0` to turn
+invalidating the cached prefix of the whole conversation. Immediately before
+delivery the hook reconciles any pending change report against the live store:
+a write reverted by an ordinary editor or another process before the request is
+not announced and later reported as a deletion, and a full read of a changed
+global store clears the pending read-it line instead of asking for a redundant
+read; partial views (filtered reads, search hits, memo/note reads, status) leave
+it pending. Overlapping refreshes after sibling writes are ordered by
+generation, so an older read that finishes late cannot replace a newer reminder,
+and a reconciliation superseded by a newer operation is neither delivered with
+its stale plan nor allowed to clear the newer pending report. Once the block is in a request the baseline advances past it, so
+a change is announced when it happens rather than standing in every later
+request. Set `REMEMBER_AUTO_INJECT=0` to turn
 injection off and leave the tools alone: that drops the snapshot section and the
 change reminder, while every `memory_*` tool keeps working. No frozen entry is
 written or restored in that mode.
@@ -125,7 +135,9 @@ Only banks whose whole line was delivered are acknowledged; any remaining bank
 lines stay pending and arrive on a later request. A `memory_read`,
 `memory_search`, `memory_status` or `/memory status` acknowledges only banks
 whose content the result actually showed (an unfiltered read, matching filtered
-lines, or a status report) and the revision from that same read. An empty
+lines, or a status report) and the revision from that same read. Clearing the
+global-change line itself requires a full unfiltered global read at that
+revision; partial views keep it pending. An empty
 filtered result, a failed read, an alternate `root`, an unselected scope, or a
 concurrent change after the result clears nothing; a failed `/memory status`
 leaves pending hints. If a mutation races a fresh
@@ -157,8 +169,13 @@ new entry that later resumes use.
 
 The frozen snapshot text and its diff state, including memory facts and note
 titles, are stored in that custom session entry and therefore in the session
-JSONL file as well as in the memory store. Custom entries do not enter model
-context. Keep session files private as you would the memory stores.
+JSONL file as well as in the memory store. Session suppression is persisted
+separately in a small `remember-suppression` custom entry (newest matching the
+active workspace): nested-bank notices already delivered or banks already read,
+the migration offer, and read revision acknowledgements survive reload, resume,
+and compaction, so a touch after a reload does not ask again about a covered
+bank. Compaction still takes a fresh snapshot baseline. Custom entries do not
+enter model context. Keep session files private as you would the memory stores.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
 are discovered below the resolved project root and listed under
@@ -168,7 +185,8 @@ read one. Their facts are never merged into the parent block; use
 `memory_read({root: "<advertised absolute path>"})` to read one from any
 repository subdirectory. When a tool touches a path inside such a bank, Pi names
 that bank once in a `<system_reminder>` with the advertised absolute root, and
-the notice goes away after the session reads the bank. Under `repo-shared`,
+the notice goes away after the session reads the bank; later touches, reloads,
+resumes, and compactions do not announce a bank already noticed or read. Under `repo-shared`,
 discovery skips linked worktrees mapped to the main repository while keeping
 separate nested repositories and non-Git banks.
 
