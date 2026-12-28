@@ -19,6 +19,7 @@ import {
   normalizeFact,
   noteReference,
   parseEntries,
+  physicalStoreDir,
   readCatalogue,
   readCatalogueWithEntries,
   readMemoryText,
@@ -128,6 +129,19 @@ function resolveScopes(param: string | undefined): Scope[] {
   if (param === "global") return ["global"];
   if (param === "local") return ["local"];
   return ["global", "local"];
+}
+
+/** Scope list without a second name for the same physical store (local wins). */
+async function effectiveReadScopes(
+  stores: Record<Scope, StorePaths>,
+  scopes: Scope[],
+): Promise<Scope[]> {
+  if (scopes.length < 2) return scopes;
+  const [localKey, globalKey] = await Promise.all([
+    physicalStoreDir(stores.local.dir),
+    physicalStoreDir(stores.global.dir),
+  ]);
+  return localKey === globalKey ? scopes.filter((scope) => scope !== "global") : scopes;
 }
 
 function formatTruncated(t: ReturnType<typeof truncateTail>): string {
@@ -336,6 +350,8 @@ export interface SnapshotInputs {
   /** Revisions from the same consistent read as state, local and global. */
   revisions: SnapshotRevisions;
   nested?: NestedScan;
+  /** Stale-hint keys whose physical store is already reported under another scope. */
+  suppressedHintKeys?: string[];
 }
 
 /** Read the revision of one store directory without creating anything. */
@@ -375,23 +391,46 @@ export async function readSnapshotInputs(
     }
   };
   const root = workspaceRootOf(stores.local);
-  const [globalSnapshot, localSnapshot, rawNested] = await Promise.all([
+  const [globalSnapshot, localSnapshot, rawNested, localKey, globalKey] = await Promise.all([
     read(stores.global),
     read(stores.local),
     nestedFor(root, config),
+    physicalStoreDir(stores.local.dir),
+    physicalStoreDir(stores.global.dir),
   ]);
-  const nested = await readNestedConsistent(rawNested);
-  const globalCatalogue: Catalogue = globalSnapshot ?? EMPTY_CATALOGUE;
+  const globalDuplicate = globalKey === localKey;
+  const suppressedHintKeys: string[] = globalDuplicate ? ["global"] : [];
+  // A nested scan can point at the session's own physical store through a
+  // linked `.agents` directory; keep each physical bank once, local first.
+  let filteredNested = rawNested;
+  if (rawNested !== undefined) {
+    const seenStoreDirs = new Set<string>([localKey]);
+    if (!globalDuplicate) seenStoreDirs.add(globalKey);
+    const nestedStores: typeof rawNested.stores = [];
+    for (const store of rawNested.stores) {
+      const storeKey = await physicalStoreDir(dirname(store.memoryFile));
+      if (seenStoreDirs.has(storeKey)) continue;
+      seenStoreDirs.add(storeKey);
+      nestedStores.push(store);
+    }
+    filteredNested = { ...rawNested, stores: nestedStores };
+  }
+  const nested = await readNestedConsistent(filteredNested);
+  const globalCatalogue: Catalogue = globalDuplicate ? EMPTY_CATALOGUE : globalSnapshot ?? EMPTY_CATALOGUE;
   const localCatalogue: Catalogue = localSnapshot ?? EMPTY_CATALOGUE;
+  const localRevision = localSnapshot?.revision ?? await readStoreRevision({ dir: stores.local.dir });
   const revisions: SnapshotRevisions = {
-    local: localSnapshot?.revision ?? await readStoreRevision({ dir: stores.local.dir }),
-    global: globalSnapshot?.revision ?? await readStoreRevision({ dir: stores.global.dir }),
+    local: localRevision,
+    global: globalDuplicate
+      ? localRevision
+      : globalSnapshot?.revision ?? await readStoreRevision({ dir: stores.global.dir }),
     nested: nested.revisions,
   };
   return {
     global: globalCatalogue,
     local: localCatalogue,
     revisions,
+    ...(suppressedHintKeys.length > 0 ? { suppressedHintKeys } : {}),
     state: stateFromCatalogue(localCatalogue, advertisedNestedScan(nested.scan), revisions),
     nested: nested.scan,
   };
@@ -408,11 +447,14 @@ export async function sessionBankDirs(
   config: RememberConfig,
 ): Promise<Map<string, SessionBank>> {
   const banks = new Map<string, SessionBank>();
-  banks.set(resolve(stores.local.dir), { kind: "local" });
-  banks.set(resolve(stores.global.dir), { kind: "global" });
+  const localKey = await physicalStoreDir(stores.local.dir);
+  banks.set(localKey, { kind: "local" });
+  const globalKey = await physicalStoreDir(stores.global.dir);
+  if (!banks.has(globalKey)) banks.set(globalKey, { kind: "global" });
   const scan = await nestedFor(workspaceRootOf(stores.local), config);
   for (const store of scan?.stores ?? []) {
-    banks.set(resolve(dirname(store.memoryFile)), { kind: "nested", rel: store.rel });
+    const storeKey = await physicalStoreDir(dirname(store.memoryFile));
+    if (!banks.has(storeKey)) banks.set(storeKey, { kind: "nested", rel: store.rel });
   }
   return banks;
 }
@@ -433,7 +475,7 @@ export async function acknowledgeObserved(
     : { local: base.local, global: base.global, ...(base.nested === undefined ? {} : { nested: { ...base.nested } }) };
   let changed = false;
   for (const [dir, revision] of Object.entries(observed)) {
-    const bank = banks.get(resolve(dir));
+    const bank = banks.get(await physicalStoreDir(dir));
     if (bank === undefined) continue;
     if (bank.kind === "local") {
       if (next.local !== revision) { next.local = revision; changed = true; }
@@ -750,14 +792,15 @@ export function toolSpecs(ctx: ToolContext) {
         const scopes = resolveScopes(args.scope);
         const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
-        const preparationError = await prepareReads(target.stores, scopes);
+        const readScopes = await effectiveReadScopes(target.stores, scopes);
+        const preparationError = await prepareReads(target.stores, readScopes);
         if (preparationError) return failure(preparationError);
 
         if (args.id !== undefined) {
           if (args.query !== undefined || args.path !== undefined) return failure("Specify id alone, or use query/path without id.");
           const before = new Map<Scope, number>();
-          for (const scope of scopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
-          const memo = await readMemo(target.stores, args.id, scopes);
+          for (const scope of readScopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
+          const memo = await readMemo(target.stores, args.id, readScopes);
           if (memo.status === "error") return failure(memo.message);
           const linkLines: string[] = [];
           if (memo.noteText === undefined) {
@@ -780,7 +823,7 @@ export function toolSpecs(ctx: ToolContext) {
         }
 
         if (args.path !== undefined) {
-          const resolved = resolveNotePath(target.stores, args.path, scopes);
+          const resolved = resolveNotePath(target.stores, args.path, readScopes);
           if (resolved.status === "error") return failure(resolved.message);
           const read = await observeRead(resolved.store, () => readFile(resolved.absPath, "utf8"));
           return {
@@ -791,7 +834,7 @@ export function toolSpecs(ctx: ToolContext) {
 
         const sections: string[] = [];
         const observed: ObservedBanks = {};
-        for (const scope of scopes) {
+        for (const scope of readScopes) {
           const store = target.stores[scope];
           const snapshot = await readStoreSnapshot(store);
           const text = snapshot.text;
@@ -829,16 +872,17 @@ export function toolSpecs(ctx: ToolContext) {
         const scopes = resolveScopes(args.scope);
         const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
-        const preparationError = await prepareReads(target.stores, scopes);
+        const readScopes = await effectiveReadScopes(target.stores, scopes);
+        const preparationError = await prepareReads(target.stores, readScopes);
         if (preparationError) return failure(preparationError);
         const before = new Map<Scope, number>();
-        for (const scope of scopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
-        const hits = await searchStores(target.stores, args.query, scopes, 20);
+        for (const scope of readScopes) before.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
+        const hits = await searchStores(target.stores, args.query, readScopes, 20);
         const after = new Map<Scope, number>();
-        for (const scope of scopes) after.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
+        for (const scope of readScopes) after.set(scope, await readStoreRevision({ dir: target.stores[scope].dir }));
         const hitScopes = new Set(hits.map((hit) => hit.scope));
         const observed = observedUnchanged(
-          before, target.stores, scopes.filter((scope) => hitScopes.has(scope)), after,
+          before, target.stores, readScopes.filter((scope) => hitScopes.has(scope)), after,
         );
         if (hits.length === 0) return { text: "No matches in memory.", observed };
         const lines = hits.map((hit) =>

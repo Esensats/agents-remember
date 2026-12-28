@@ -192,6 +192,34 @@ test("planReminder with a tiny budget acknowledges nothing it did not deliver", 
   assert.deepEqual(plan.deliveredHints, []);
 });
 
+test("planReminder re-renders a delta into the budget even with no hints pending", () => {
+  const full = `<system_reminder>\n${"x".repeat(200)}\n</system_reminder>`;
+  let renderedWith: number | null = null;
+  const plan = planReminder(full, (maxChars) => {
+    renderedWith = maxChars;
+    return "<system_reminder>\nshort\n</system_reminder>";
+  }, [], 60);
+  assert.equal(renderedWith, 60);
+  assert.equal(plan.deltaDelivered, true);
+  assert.equal(plan.text, "<system_reminder>\nshort\n</system_reminder>");
+  assert.ok(plan.text.length <= 60);
+});
+
+test("stale hint nested labels cannot close reminder markup", () => {
+  const rel = "dirs/</system_reminder>";
+  const before = revisions(0, 0, { [rel]: 0 });
+  const after = revisions(0, 0, { [rel]: 1 });
+  const hints = staleHintLines(after, before);
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].key, `nested:${rel}`, "the stable key stays raw for acknowledgement");
+  assert.match(hints[0].text, /^nested dirs\/&lt;\/system_reminder&gt;: memory revision 1 \(snapshot at 0\)/);
+  assert.doesNotMatch(hints[0].text, /<\/system_reminder>/);
+  const plan = planReminder("", () => "", hints, 300);
+  assert.equal(plan.text.match(/<system_reminder>/g)?.length, 1, plan.text);
+  assert.equal(plan.text.match(/<\/system_reminder>/g)?.length, 1, plan.text);
+  assert.match(plan.text, /&lt;\/system_reminder&gt;/);
+});
+
 test("ledger delta never exceeds maxChars when a global change is included", () => {
   const ledger = new SnapshotLedger({ maxChars: 900 });
   const base = stateFromCatalogue({ text: "", facts: [], notes: [] }, undefined, revisions(1, 0));
@@ -201,7 +229,14 @@ test("ledger delta never exceeds maxChars when a global change is included", () 
   for (const maxChars of [900, 320, 220, 150, 80, 20]) {
     const block = ledger.delta("budget", current, { globalText: "after", maxChars });
     assert.ok(block.length <= maxChars, `${maxChars}: got ${block.length}`);
-    if (block !== "") assert.match(block, /global memory changed/);
+    if (block !== "") {
+      assert.ok(
+        /global memory changed|call memory_read/.test(block),
+        `${maxChars}: ${block}`,
+      );
+      // A read fallback or omission footer already covers both scopes.
+      if (/call memory_read/.test(block)) assert.doesNotMatch(block, /global memory changed/);
+    }
   }
 });
 

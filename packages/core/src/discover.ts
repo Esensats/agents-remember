@@ -1,5 +1,5 @@
 import { lstat, opendir, open, readdir, realpath, stat } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseEntries } from "./store.ts";
 import { CURRENT_VERSION, VERSION_FILE } from "./migration.ts";
 import { NESTED_SECTION_HEADER } from "./text.ts";
@@ -189,7 +189,9 @@ async function summarise(child: string, rel: string, dirName: string, maxMemoryB
   const text = await readCapped(memoryFile, info.size, maxMemoryBytes);
   const facts = parseEntries(text).length;
   const canonical = await canonicalPath(child);
-  const canonicalStoreDir = join(canonical, dirName, "memory");
+  // Resolve the store directory itself, not only the child: a linked `.agents`
+  // directory points at another physical bank and must share its identity.
+  const canonicalStoreDir = await canonicalPath(storeDir);
   const notes = await countNotes(join(canonicalStoreDir, "notes"));
   // An initialized bank with nothing to read is not advertised: there is no
   // content to retrieve or warn about.
@@ -234,6 +236,7 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
   const started = options.now();
   const stores: NestedStore[] = [];
   const seen = new Set<string>();
+  const seenStores = new Set<string>();
   let visited = 0;
   let truncated = false;
 
@@ -296,10 +299,13 @@ async function walk(root: string, options: Required<Pick<NestedScanOptions,
       }
       if (found !== null) {
         // A bank is a leaf: the child's own subdirectories belong to it.
-        // Deduplicate by the canonical resolved workspace root.
-        if (!seen.has(found.root)) {
+        // Deduplicate by canonical workspace root and canonical physical store,
+        // so a linked `.agents` directory is not reported as a second bank.
+        const storeKey = dirname(found.memoryFile);
+        if (!seen.has(found.root) && !seenStores.has(storeKey)) {
           if (stores.length < options.maxStores) {
             seen.add(found.root);
+            seenStores.add(storeKey);
             stores.push(found);
           } else {
             truncated = true;

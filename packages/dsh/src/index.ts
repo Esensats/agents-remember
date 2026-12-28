@@ -186,10 +186,11 @@ export function apply(ctx: any, config: RememberConfig) {
     const fullDelta = live === ""
       ? ""
       : ledger.delta(key, inputs.state, { globalText: inputs.global.text });
+    const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(key), {
       acknowledged: acknowledged.get(key) ?? null,
       maxLineChars: Math.min(240, config.deltaChars),
-    });
+    }).filter((line) => !suppressed.has(line.key));
     const plan = planReminder(
       fullDelta,
       (maxChars) => live === ""
@@ -394,8 +395,10 @@ export function apply(ctx: any, config: RememberConfig) {
     let freshAck: SnapshotRevisions = inputs.revisions;
     try {
       after = await readCurrentRevisions(stores, inputs.nested);
+      const suppressed = new Set(inputs.suppressedHintKeys ?? []);
       const packed = packStaleHintLines(
-        staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) }),
+        staleHintLines(after, inputs.revisions, { maxLineChars: Math.min(240, config.deltaChars) })
+          .filter((line) => !suppressed.has(line.key)),
         Math.min(240, config.deltaChars),
       );
       header = packed.text;

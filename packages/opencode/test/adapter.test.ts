@@ -505,6 +505,24 @@ describe("injection", () => {
     assert.match(host.synthetics[1], /Tests run with node --test\./);
   });
 
+  test("a global directory pointing at the local bank is reported once", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: memoryDir(root) });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Shared physical baseline." });
+    const [first] = await host.inject();
+    assert.equal(first.text.match(/Shared physical baseline\./g)?.length, 1, first.text);
+    const read = success(await host.call("memory_read"));
+    assert.equal(read.match(/Shared physical baseline\./g)?.length, 1, read);
+
+    await host.call("memory_write", { content: "Shared physical later fact." });
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /Shared physical later fact\./);
+    assert.doesNotMatch(host.synthetics[0], /global memory changed/);
+    assert.doesNotMatch(host.synthetics[0], /global: memory revision/);
+  });
+
   test("structured snapshot keeps whole entries, prioritizes pinned facts, and reports usage", async () => {
     const root = await workspace();
     const time = "2026-11-01T10:00:00Z";

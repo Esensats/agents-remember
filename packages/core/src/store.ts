@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { chmod, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join, isAbsolute, relative, resolve, sep } from "node:path";
+import { chmod, link, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, isAbsolute, relative, resolve, sep } from "node:path";
 import { InvalidNoteError, minuteStamp, parseNote, readNoteHeader, serializeNote, type NoteMetadata } from "./notes.ts";
 import { factTooLong, normalizeFact, rawFactTooLong, tokenize } from "./text.ts";
 import {
@@ -264,6 +264,32 @@ export interface StorePaths {
   memoryFile: string;
   recoveryDir: string;
   notesDir: string;
+}
+
+/**
+ * Physical identity of a store directory: canonical path when it exists or its
+ * parent can be resolved, otherwise the resolved lexical path. Two scope or
+ * nested names that point at one physical store share this key.
+ */
+export async function physicalStoreDir(dir: string): Promise<string> {
+  const absolute = resolve(dir);
+  try {
+    return await realpath(absolute);
+  } catch {
+    // The store may not exist yet; canonicalize its nearest existing ancestor.
+    const remainder: string[] = [];
+    let current = absolute;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      remainder.unshift(basename(current));
+      try {
+        return join(await realpath(parent), ...remainder);
+      } catch {
+        current = parent;
+      }
+    }
+  }
 }
 
 export interface MemoryEntry {
