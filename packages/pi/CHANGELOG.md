@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.3
 
 ### Fixed
 
@@ -19,9 +19,10 @@
 
 ### Changed
 
-- Requires the updated `@seangle/remember-core` global delta APIs; OpenCode and
-  DSH advance past their own successful writes with the same guard and render
-  per-entry global deltas.
+- Requires `@seangle/remember-core@^0.4.3` and
+  `@seangle/remember-migrators@^0.2.5`; the new core brings the guarded
+  own-write advance and per-entry global delta APIs used by OpenCode and DSH as
+  well.
 
 ## 0.6.2
 
