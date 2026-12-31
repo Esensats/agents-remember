@@ -11,6 +11,17 @@ const artifacts = join(root, "artifacts");
 await mkdir(artifacts, { recursive: true });
 execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root, stdio: "inherit" });
 
+/** npm <12 returns an array; npm 12 returns an object keyed by package name. */
+function parsePackedOutput(output) {
+  const parsed = JSON.parse(output);
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : parsed !== null && typeof parsed === "object" ? Object.values(parsed) : [];
+  assert.equal(entries.length, 1, "npm pack --json must report exactly one tarball");
+  assert.ok(entries[0] !== null && typeof entries[0] === "object", "npm pack --json entry must be an object");
+  return entries[0];
+}
+
 for (const name of ["core", "migrators", "cli", "pi", "opencode", "dsh"]) {
   const cwd = join(root, "packages", name);
   const manifest = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
@@ -19,7 +30,7 @@ for (const name of ["core", "migrators", "cli", "pi", "opencode", "dsh"]) {
   const output = execFileSync("npm", [
     "pack", "--ignore-scripts", "--json", "--pack-destination", artifacts,
   ], { cwd, encoding: "utf8" });
-  const [packed] = JSON.parse(output);
+  const packed = parsePackedOutput(output);
   assert.equal(packed.name, manifest.name);
   assert.equal(packed.version, manifest.version);
   const paths = packed.files.map(file => file.path);
