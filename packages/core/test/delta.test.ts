@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { EMPTY_DELTA, SnapshotLedger, captureState, diffStates, formatDelta, stateFromCatalogue } from "../src/delta.ts";
+import { EMPTY_DELTA, SnapshotLedger, captureState, diffStates, formatDelta, globalStateFromCatalogue, stateFromCatalogue } from "../src/delta.ts";
 import {
   appendEntry, entryId, parseEntries, resolveStores, serializeEntries,
   updateMemo, withPin, writeNote, forgetEntries, type StorePaths,
@@ -488,22 +488,113 @@ test("ledger: global deltas fall back to the coarse line when unparseable or ind
   const ledger = new SnapshotLedger({ maxChars: 900 });
   const state = { facts: [], notes: [], nested: [] };
   ledger.freeze("plain", state, "head", "global before");
-  assert.match(ledger.delta("plain", state, { globalText: "global after" }), /global memory changed/);
+  const plainCoarse = ledger.delta("plain", state, { globalText: "global after" });
+  assert.match(plainCoarse, /global memory changed/);
+  ledger.advance("plain", state, { globalText: "global after" });
+  assert.equal(ledger.delta("plain", state, { globalText: "global after" }), "",
+    "advancing clears a coarse global fallback");
+
+  // The adapter path supplies globalState alongside globalText; unparseable
+  // text (no entry identities) still uses the coarse line, fresh or resumed.
+  const noIdBefore = "Global fact alpha";
+  const noIdAfter = "Global fact alpha changed";
+  const freshNoId = new SnapshotLedger({ maxChars: 900 });
+  freshNoId.freeze("fresh-no-id", state, "head", {
+    globalText: noIdBefore,
+    globalState: globalStateFromCatalogue({ text: noIdBefore, facts: [], notes: [] }),
+  });
+  const resumedNoId = new SnapshotLedger({ maxChars: 900 });
+  resumedNoId.freeze("resumed-no-id", state, "head", noIdBefore);
+  for (const candidate of [freshNoId, resumedNoId]) {
+    const key = candidate === freshNoId ? "fresh-no-id" : "resumed-no-id";
+    const noIdCoarse = candidate.delta(key, state, {
+      globalText: noIdAfter,
+      globalState: globalStateFromCatalogue({ text: noIdAfter, facts: [], notes: [] }),
+    });
+    assert.match(noIdCoarse, /global memory changed/);
+    assert.doesNotMatch(noIdCoarse, /^\+ |^\- /m);
+    candidate.advance(key, state, {
+      globalText: noIdAfter,
+      globalState: globalStateFromCatalogue({ text: noIdAfter, facts: [], notes: [] }),
+    });
+    assert.equal(candidate.delta(key, state, {
+      globalText: noIdAfter,
+      globalState: globalStateFromCatalogue({ text: noIdAfter, facts: [], notes: [] }),
+    }), "");
+  }
 
   const base = [
     "<!-- 2026-11-01T10:00Z [11111111] -->",
     "Fact alpha",
   ].join("\n");
+  const baseState = globalStateFromCatalogue({ text: base, facts: [], notes: [] });
   ledger.freeze("indeterminate", state, "head", base);
+  const changed = `${base}\n\n<!-- 2026-11-02T10:00Z [22222222] -->\nFact beta`;
+  const changedState = globalStateFromCatalogue({ text: changed, facts: [], notes: [] });
   const coarse = ledger.delta("indeterminate", state, {
-    globalText: `${base}\n\n<!-- 2026-11-02T10:00Z [22222222] -->\nFact beta`,
+    globalText: changed,
+    globalState: changedState,
     globalIndeterminate: true,
   });
   assert.match(coarse, /global memory changed/);
-  assert.equal(ledger.delta("indeterminate", state, {
-    globalText: base,
+  ledger.advance("indeterminate", state, {
+    globalText: changed,
+    globalState: changedState,
     globalIndeterminate: true,
-  }), "", "an unchanged indeterminate read stays quiet");
+  });
+  assert.equal(ledger.delta("indeterminate", state, {
+    globalText: changed,
+    globalState: changedState,
+    globalIndeterminate: true,
+  }), "", "an advanced indeterminate read does not repeat");
+  assert.match(ledger.delta("indeterminate", state, {
+    globalText: base,
+    globalState: baseState,
+    globalIndeterminate: true,
+  }), /global memory changed/, "a later indeterminate move is reported again");
+
+  // An invalid note header alone is not a global change, but a fact change
+  // during an indeterminate read falls back to the coarse line and advances.
+  const withNote = [
+    base,
+    "<!-- 2026-11-03T10:00Z [33333333] -->",
+    "#note [[notes/a.md]] Alpha note",
+  ].join("\n");
+  const beforeNote = globalStateFromCatalogue({ text: withNote, facts: [], notes: [] });
+  const invalidOnly = globalStateFromCatalogue({
+    text: base, facts: [], notes: [], invalidNotes: ["notes/a.md"],
+  });
+  ledger.freeze("indeterminate-note", state, "head", {
+    globalText: withNote,
+    globalState: beforeNote,
+  });
+  assert.equal(ledger.delta("indeterminate-note", state, {
+    globalText: base,
+    globalState: invalidOnly,
+    globalIndeterminate: true,
+  }), "", "invalid note removal is not a global change");
+  const factMoved = globalStateFromCatalogue({
+    text: `${base.replace("Fact alpha", "Fact beta")}\n`,
+    facts: [],
+    notes: [],
+    invalidNotes: ["notes/a.md"],
+  });
+  const factCoarse = ledger.delta("indeterminate-note", state, {
+    globalText: `${base.replace("Fact alpha", "Fact beta")}\n`,
+    globalState: factMoved,
+    globalIndeterminate: true,
+  });
+  assert.match(factCoarse, /global memory changed/);
+  ledger.advance("indeterminate-note", state, {
+    globalText: `${base.replace("Fact alpha", "Fact beta")}\n`,
+    globalState: factMoved,
+    globalIndeterminate: true,
+  });
+  assert.equal(ledger.delta("indeterminate-note", state, {
+    globalText: `${base.replace("Fact alpha", "Fact beta")}\n`,
+    globalState: factMoved,
+    globalIndeterminate: true,
+  }), "");
 });
 
 test("delta: a complete listing fits even when a shorter candidate with the omission footer does not", () => {
@@ -551,6 +642,32 @@ test("delta: a global move shares one budget and one read decision with the proj
   assert.ok(globalOnly.length <= 120);
   assert.match(ledger.delta("global-budget", base, { globalText: "global after", maxChars: 120 }), /global memory changed/);
   assert.equal(ledger.delta("global-budget", base, { globalText: "global after", maxChars: 100 }), "");
+});
+
+test("delta: global-only per-entry changes respect small budgets and many-change fallback", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const state = { facts: [], notes: [], nested: [] };
+  const base = "<!-- 2026-11-01T10:00Z [11111111] -->\nFact alpha";
+  ledger.freeze("global-tiny", state, "head", base);
+  const changed = base.replace("Fact alpha", "Fact alpha changed");
+  const tiny = ledger.delta("global-tiny", state, {
+    globalText: `${changed}\n<!-- 2026-11-02T10:00Z [22222222] -->\nA second fact that will not fit`,
+    maxChars: 160,
+  });
+  assert.ok(tiny.length <= 160, `${tiny.length} chars`);
+  assert.match(tiny, /global memory changed/, "a global-only listing that cannot fit falls back to the compact line");
+  const withBudget = ledger.delta("global-tiny", state, { globalText: changed, maxChars: 900 });
+  assert.match(withBudget, /~ \[11111111\] Fact alpha changed/);
+
+  const many = Array.from({ length: 15 }, (_, index) =>
+    `<!-- 2026-11-03T10:00Z [${String(index + 3).padStart(8, "0")}] -->\nGlobal fact ${index}`);
+  const fallback = ledger.delta("global-tiny", state, {
+    globalText: `${changed}\n${many.join("\n")}`,
+    maxChars: 900,
+  });
+  assert.match(fallback, /call memory_read/);
+  assert.match(fallback, /15\+1|16 places/);
+  assert.equal(fallback.match(/memory_read/g)?.length, 1, fallback);
 });
 
 test("delta: memory data cannot open or close reminder markup or capture the global line", () => {

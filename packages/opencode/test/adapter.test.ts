@@ -557,6 +557,136 @@ describe("injection", () => {
     assert.doesNotMatch(host.synthetics[0], /Own opencode (write|global)\./);
   });
 
+  test("a full global read advances the global baseline so it is not re-reported", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { scope: "global", content: "Global read baseline fact." });
+    await host.inject();
+    assert.equal(host.synthetics.length, 0);
+
+    await externalWrite(root, "Global read changed fact.", "global", globalDir);
+    success(await host.call("memory_read", { scope: "global" }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "the full read already showed the changed global entry");
+
+    await externalWrite(root, "Global read later fact.", "global", globalDir);
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /Global read later fact\./);
+  });
+
+  test("an unparseable no-ID global change uses the coarse fallback", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    await mkdir(globalDir, { recursive: true });
+    await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(globalDir, "MEMORY.md"), "Global fact alpha\n");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const [first] = await host.inject();
+    assert.match(first.text, /Global fact alpha/);
+    assert.deepEqual(host.synthetics, []);
+
+    await writeFile(join(globalDir, "MEMORY.md"), "Global fact alpha changed\n");
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /global memory changed/);
+    assert.doesNotMatch(host.synthetics[0], /\+ Global fact|\- Global fact/);
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+  });
+
+  test("an indeterminate global read ignores invalid notes but uses coarse fallback for fact changes", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    await mkdir(join(globalDir, "notes"), { recursive: true });
+    await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+    const notePath = join(globalDir, "notes", "global-note.md");
+    await writeFile(notePath, [
+      "---",
+      'description: "Global note title"',
+      'memory-id: "cccc0001"',
+      "created-date: 2026-11-01T10:00Z",
+      "last-modified-date: 2026-11-01T10:00Z",
+      "---",
+      "",
+      "",
+    ].join("\n") + "Body.\n");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const [first] = await host.inject();
+    assert.match(first.text, /Global note title/);
+
+    await writeFile(notePath, "---\nbroken\n---\n");
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "invalid note alone is not a global change");
+    await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note changed.\n");
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /global memory changed/);
+    assert.equal(host.synthetics.length, 1);
+  });
+
+  test("own nested-root writes do not echo while foreign nested writes still report", async () => {
+    const root = await workspace();
+    const globalDir = join(root, "global-memory");
+    const nestedDir = join(root, "repos", "petri", ".agents", "memory");
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, "remember.json"), '{"version":1}\n');
+    await writeFile(join(nestedDir, "MEMORY.md"),
+      "<!-- 2026-11-01T10:00:00Z [abcd0000] -->\nPetri fact one.\n");
+    const host = fakeHost(root, { globalDir });
+    await adapter.setup(host.ctx);
+    const [first] = await host.inject();
+    assert.match(first.text, /repos\/petri/);
+
+    success(await host.call("memory_write", { root: "repos/petri", content: "Own nested fact." }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "own nested write emits no reminder or stale hint");
+
+    const core = await import("@seangle/remember-core");
+    core.invalidateNestedScan();
+    await core.appendEntry(storePaths("local", nestedDir), "Foreign nested fact.");
+    await host.inject();
+    assert.equal(host.synthetics.length, 1);
+    assert.match(host.synthetics[0], /nested repos\/petri/);
+    assert.match(host.synthetics[0], /3 facts/);
+    assert.match(host.synthetics[0], /nested repos\/petri: memory revision 2 \(snapshot at 0\)/);
+  });
+
+  test("own memory_migrate tool and /memory migrate command do not echo migrated entries", async () => {
+    for (const mode of ["tool", "command"] as const) {
+      const root = await workspace();
+      const globalDir = join(root, "global-memory");
+      await mkdir(join(root, ".pi", "memory"), { recursive: true });
+      await writeFile(join(root, ".pi", "memory", "pi-remember.json"), '{\n  "version": 1\n}\n');
+      await writeFile(join(root, ".pi", "memory", "MEMORY.md"),
+        "<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy migrated fact.\n");
+      await mkdir(globalDir, { recursive: true });
+      await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+      await writeFile(join(globalDir, "MEMORY.md"),
+        "<!-- 2026-11-01T10:00:00Z [bbbbbbbb] -->\nGlobal freeze fact.\n");
+      const host = fakeHost(root, { globalDir });
+      await adapter.setup(host.ctx);
+      const [first] = await host.inject();
+      assert.match(first.text, /Global freeze fact\./);
+
+      if (mode === "tool") {
+        assert.match(success(await host.call("memory_migrate")), /Migrated/);
+      } else {
+        await host.command!.execute({ sessionID: "ses_test", prompt: { text: "migrate" } });
+        assert.match(host.synthetics.at(-1) ?? "", /Migrated/);
+      }
+      assert.match(await readFile(memoryFile(root), "utf8"), /Legacy migrated fact\./);
+      const before = host.synthetics.length;
+      await host.inject();
+      assert.equal(host.synthetics.length, before, `own ${mode} migration does not echo`);
+    }
+  });
+
   test("a global directory pointing at the local bank is reported once", async () => {
     const root = await workspace();
     const host = fakeHost(root, { globalDir: memoryDir(root) });

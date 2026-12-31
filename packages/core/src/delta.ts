@@ -324,11 +324,22 @@ export function formatDelta(delta: SnapshotDelta, options: DeltaFormatOptions): 
   const globalCount = globalDelta?.count ?? 0;
   const totalChanges = delta.count + globalCount + (globalChanged ? 1 : 0);
   if (totalChanges === 0) return "";
+  const coarseGlobalBlock = () =>
+    [SYSTEM_REMINDER_OPEN, GLOBAL_CHANGED_LINE, SYSTEM_REMINDER_CLOSE].join("\n");
   if (delta.count === 0 && globalCount === 0) {
     // A coarse global-only move keeps its compact one-line block.
-    const block = [SYSTEM_REMINDER_OPEN, GLOBAL_CHANGED_LINE, SYSTEM_REMINDER_CLOSE].join("\n");
+    const block = coarseGlobalBlock();
     return block.length <= options.maxChars ? block : "";
   }
+  const globalOnly = delta.count === 0 && globalChanged === false && globalCount > 0;
+  const fallbackBlock = (block: string): string => {
+    if (block.length <= options.maxChars) return block;
+    if (globalOnly) {
+      const coarse = coarseGlobalBlock();
+      if (coarse.length <= options.maxChars) return coarse;
+    }
+    return "";
+  };
   const maxChanges = options.maxChanges ?? 12;
   const lines: string[] = [];
   const esc = escapeReminderMarkup;
@@ -346,8 +357,7 @@ export function formatDelta(delta: SnapshotDelta, options: DeltaFormatOptions): 
   ].join("\n");
 
   if (totalChanges > maxChanges) {
-    const block = readBlock();
-    return block.length <= options.maxChars ? block : "";
+    return fallbackBlock(readBlock());
   }
 
   const pushDelta = (scope: SnapshotDelta, includeNested: boolean) => {
@@ -394,9 +404,9 @@ export function formatDelta(delta: SnapshotDelta, options: DeltaFormatOptions): 
     if (render(candidate).length <= options.maxChars) kept = candidate;
   }
   if (kept === 0) {
-    // Nothing fits line by line; a bounded read instruction is still useful.
-    const block = readBlock();
-    return block.length <= options.maxChars ? block : "";
+    // Nothing fits line by line; a bounded read instruction (or the compact
+    // coarse global line for a global-only change) is still useful.
+    return fallbackBlock(readBlock());
   }
   return render(kept);
 }
@@ -717,7 +727,12 @@ export function globalStateFromText(text: string): SnapshotState {
   return parseGlobalState(text).state;
 }
 
-/** Structured global scope state from an already-read catalogue, preserving indeterminate notes. */
+/**
+ * Structured global scope state from an already-read catalogue, preserving
+ * indeterminate notes. Parsing the catalogue text keeps global diffs aligned
+ * with the persisted `globalText` baseline after resume, including legacy
+ * `#note` reference lines and dangling references.
+ */
 export function globalStateFromCatalogue(catalogue: Catalogue): SnapshotState {
   const { state } = parseGlobalState(catalogue.text);
   if (catalogue.invalidNotes !== undefined && catalogue.invalidNotes.length > 0) {
@@ -822,7 +837,7 @@ function resolveGlobalInput(input: FreezeGlobal): ResolvedGlobalInput | undefine
       text,
       state: providedState ?? parsed.state,
       key: globalMemorySignature(text),
-      parseable: providedState !== undefined ? true : parsed.parseable,
+      parseable: parsed.parseable,
     };
   }
   if (providedState !== undefined) {
@@ -949,7 +964,6 @@ export class SnapshotLedger {
   }
 
   #advanceGlobalFrozen(frozen: Frozen, options: GlobalSnapshotOption): void {
-    if (options.globalIndeterminate === true) return;
     const resolved = currentGlobalFromOptions(options);
     if (resolved === undefined) return;
     if (resolved.state !== undefined) {
@@ -981,16 +995,23 @@ export class SnapshotLedger {
     let globalChanged = false;
     const currentGlobal = currentGlobalFromOptions(options);
     if (currentGlobal !== undefined && frozen.globalState !== undefined) {
-      const canDiff = options.globalIndeterminate !== true &&
-        frozen.globalParseable !== false && currentGlobal.parseable !== false;
-      if (canDiff && currentGlobal.state !== undefined) {
-        const diff = diffStates(frozen.globalState, currentGlobal.state);
-        if (diff.count > 0) globalDelta = diff;
+      const diff = currentGlobal.state === undefined
+        ? undefined
+        : diffStates(frozen.globalState, currentGlobal.state);
+      if (options.globalIndeterminate === true) {
+        // An indeterminate global read cannot safely name per-entry removals;
+        // fall back to the coarse read instruction when reliable content moved.
+        globalChanged = diff !== undefined && diff.count > 0;
       } else {
-        const baselineKey = frozen.globalKey ?? globalStateSignature(frozen.globalState);
-        const currentKey = currentGlobal.key ??
-          (currentGlobal.state === undefined ? undefined : globalStateSignature(currentGlobal.state));
-        globalChanged = currentKey !== undefined && currentKey !== baselineKey;
+        const canDiff = frozen.globalParseable !== false && currentGlobal.parseable !== false;
+        if (canDiff && diff !== undefined) {
+          if (diff.count > 0) globalDelta = diff;
+        } else {
+          const baselineKey = frozen.globalKey ?? globalStateSignature(frozen.globalState);
+          const currentKey = currentGlobal.key ??
+            (currentGlobal.state === undefined ? undefined : globalStateSignature(currentGlobal.state));
+          globalChanged = currentKey !== undefined && currentKey !== baselineKey;
+        }
       }
     }
     return formatDelta(delta, {

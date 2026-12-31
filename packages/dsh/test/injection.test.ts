@@ -322,6 +322,130 @@ test("DSH own writes advance the baseline without echo while external changes re
   assert.doesNotMatch(messageText(external.messages[0]), /DSH own (later|global) fact\./);
 });
 
+test("DSH a full global read advances the global baseline so it is not re-reported", async () => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { scope: "global", content: "DSH global read baseline." });
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /DSH global read baseline\./);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await externalWrite(root, "DSH global read changed.", "global");
+  const read = await h.call("memory_read", { scope: "global" });
+  assert.match(read.text, /DSH global read changed\./);
+  assert.equal((await h.step()).messages.length, 0, "the full read already showed current global memory");
+
+  await externalWrite(root, "DSH global read later.", "global");
+  const later = await h.step();
+  assert.equal(later.messages.length, 1);
+  assert.match(messageText(later.messages[0]), /DSH global read later\./);
+});
+
+test("DSH unparseable no-ID global change uses the coarse fallback", async () => {
+  const root = await workspace();
+  const globalDir = join(root, "global-memory");
+  await mkdir(globalDir, { recursive: true });
+  await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(globalDir, "MEMORY.md"), "Global fact alpha\n");
+  const h = mounted(root);
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /Global fact alpha/);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await writeFile(join(globalDir, "MEMORY.md"), "Global fact alpha changed\n");
+  const changed = await h.step();
+  assert.equal(changed.messages.length, 1);
+  const text = messageText(changed.messages[0]);
+  assert.match(text, /global memory changed/);
+  assert.doesNotMatch(text, /\+ Global fact|\- Global fact/);
+  h.remember(changed.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+});
+
+test("DSH an indeterminate global read ignores invalid notes but uses coarse fallback for fact changes", async () => {
+  const root = await workspace();
+  const globalDir = join(root, "global-memory");
+  await mkdir(join(globalDir, "notes"), { recursive: true });
+  await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+  const notePath = join(globalDir, "notes", "global-note.md");
+  await writeFile(notePath, [
+    "---",
+    'description: "Global note title"',
+    'memory-id: "cccc0001"',
+    "created-date: 2026-11-01T10:00Z",
+    "last-modified-date: 2026-11-01T10:00Z",
+    "---",
+    "",
+    "",
+  ].join("\n") + "Body.\n");
+  const h = mounted(root);
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /Global note title/);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await writeFile(notePath, "---\nbroken\n---\n");
+  assert.equal((await h.step()).messages.length, 0, "invalid note alone is not a global change");
+  await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note changed.\n");
+  const changed = await h.step();
+  assert.equal(changed.messages.length, 1);
+  assert.match(messageText(changed.messages[0]), /global memory changed/);
+  assert.doesNotMatch(messageText(changed.messages[0]), /\+ Global fact|\- Global fact/);
+});
+
+test("DSH own nested-root writes do not echo while foreign nested writes still report", async () => {
+  const root = await workspace();
+  const nestedDir = join(root, "repos", "petri", ".agents", "memory");
+  await mkdir(nestedDir, { recursive: true });
+  await writeFile(join(nestedDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(nestedDir, "MEMORY.md"),
+    "<!-- 2026-11-01T10:00:00Z [abcd0000] -->\nPetri fact one.\n");
+  const h = mounted(root, { nested: true });
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /repos\/petri/);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await h.call("memory_write", { root: "repos/petri", content: "Own nested fact." });
+  assert.equal((await h.step()).messages.length, 0, "own nested write emits no reminder or stale hint");
+
+  const core = await import("@seangle/remember-core");
+  core.invalidateNestedScan();
+  await core.appendEntry(storePaths("local", nestedDir), "Foreign nested fact.");
+  const changed = await h.step();
+  assert.equal(changed.messages.length, 1);
+  const text = messageText(changed.messages[0]);
+  assert.match(text, /nested repos\/petri/);
+  assert.match(text, /3 facts/);
+  assert.match(text, /nested repos\/petri: memory revision 2 \(snapshot at 0\)/);
+});
+
+test("DSH own memory_migrate does not echo migrated entries", async () => {
+  const root = await workspace();
+  const globalDir = join(root, "global-memory");
+  await mkdir(join(root, ".pi", "memory"), { recursive: true });
+  await writeFile(join(root, ".pi", "memory", "pi-remember.json"), '{\n  "version": 1\n}\n');
+  await writeFile(join(root, ".pi", "memory", "MEMORY.md"),
+    "<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy migrated fact.\n");
+  await mkdir(globalDir, { recursive: true });
+  await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+  await writeFile(join(globalDir, "MEMORY.md"),
+    "<!-- 2026-11-01T10:00:00Z [bbbbbbbb] -->\nGlobal freeze fact.\n");
+  const h = mounted(root);
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /Global freeze fact\./);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  const report = await h.call("memory_migrate");
+  assert.match(report.text, /Migrated/);
+  assert.match(await readFile(join(root, ".agents", "memory", "MEMORY.md"), "utf8"), /Legacy migrated fact\./);
+  assert.equal((await h.step()).messages.length, 0, "own migration does not echo");
+});
+
 test("DSH retries an uncommitted change reminder and acknowledges only after the digest is committed", async () => {
   const root = await workspace();
   const h = mounted(root);

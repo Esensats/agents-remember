@@ -488,6 +488,35 @@ function gateSnapshotRevisionRead(t: TestContext, revisionFile: string, blockAt:
   return { paused, release };
 }
 
+/**
+ * Pause the first filesystem realpath done by an own-mutation baseline advance,
+ * so a test can supersede that operation while it is waiting.
+ */
+function gateAdvancePhysicalDir(t: TestContext, blockAt = 1) {
+  const realRealpath = fs.realpath.bind(fs);
+  let seen = 0;
+  let blocked = false;
+  let signalPaused!: () => void;
+  const paused = new Promise<void>((resolve) => { signalPaused = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const mock = t.mock.method(fs, "realpath", (async (...args: Parameters<typeof fs.realpath>) => {
+    const stack = new Error().stack ?? "";
+    if (!blocked && stack.includes("advanceOwnMutation") && stack.includes("physicalStoreDir")) {
+      seen++;
+      if (seen === blockAt) {
+        blocked = true;
+        signalPaused();
+        await gate;
+      }
+    }
+    return realRealpath(...args);
+  }) as typeof fs.realpath);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  return { paused, release };
+}
+
 async function writeNestedBank(
   cwd: string,
   rel: string,
@@ -968,6 +997,164 @@ describe("prompt injection", () => {
     assert.match(reminder, /Concurrent foreign fact\./);
     assert.match(reminder, /local: memory revision 3 \(snapshot at 1\)/);
     assert.equal(await f.reminder(), "");
+  });
+
+  test("an unparseable no-ID global change uses the coarse fallback fresh and after resume", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ globalDir }) => {
+        await mkdir(globalDir, { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(globalDir, "MEMORY.md"), "Global fact alpha\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Global fact alpha/);
+    assert.equal(await f.reminder(), "");
+
+    const globalFile = join(f.globalDir, "MEMORY.md");
+    await writeFile(globalFile, "Global fact alpha changed\n");
+    await f.prompt();
+    const fresh = await f.reminder();
+    assert.match(fresh, /global memory changed/);
+    assert.doesNotMatch(fresh, /\+ Global fact|\- Global fact/);
+    assert.equal(await f.reminder(), "");
+
+    await writeFile(globalFile, "Global fact alpha resumed change\n");
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.shutdown();
+    await f.start({ reason: "resume" });
+    assert.equal((await f.prompt()).remember, base);
+    const resumed = await f.reminder();
+    assert.match(resumed, /global memory changed/);
+    assert.doesNotMatch(resumed, /\+ Global fact|\- Global fact/);
+    assert.equal(await f.reminder(), "");
+  });
+
+  test("an indeterminate global read ignores invalid notes but uses coarse fallback for fact changes", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ globalDir }) => {
+        await mkdir(join(globalDir, "notes"), { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(globalDir, "MEMORY.md"), "Global fact beside a note.\n");
+        await writeFile(join(globalDir, "notes", "global-note.md"),
+          validNoteFrontmatter("Global note title", "cccc0001") + "Body.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Global note title/);
+    assert.equal(await f.reminder(), "");
+
+    await writeFile(join(f.globalDir, "notes", "global-note.md"), "---\nbroken\n---\n");
+    await f.prompt();
+    assert.equal(await f.reminder(), "", "invalid note alone is indeterminate, not a change");
+
+    await writeFile(join(f.globalDir, "MEMORY.md"), "Global fact beside a note changed.\n");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /global memory changed/);
+    assert.doesNotMatch(reminder, /\+ Global fact|\- Global fact/);
+    assert.equal(await f.reminder(), "");
+  });
+
+  test("a superseded own-mutation advance cannot rewind a newer baseline", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Baseline before stale own advance." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(await f.reminder(), "");
+
+    const gate = gateAdvancePhysicalDir(t);
+    const ownWrite = f.call("memory_write", { content: "Own stalled fact." });
+    await gate.paused;
+    await f.externalWrite("Later external fact.");
+    await f.prompt();
+    const delivered = await f.reminder();
+    assert.match(delivered, /Own stalled fact\./);
+    assert.match(delivered, /Later external fact\./);
+    gate.release();
+    await ownWrite;
+
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "the stale own-mutation advance did not rewind the baseline");
+  });
+
+  test("overlapping own writes advance together without echoing", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Overlap baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(await f.reminder(), "");
+
+    const gate = gateAdvancePhysicalDir(t);
+    const first = f.call("memory_write", { content: "First overlapping own fact." });
+    await gate.paused;
+    await f.call("memory_write", { content: "Second overlapping own fact." });
+    gate.release();
+    await first;
+
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "overlapping own writes do not echo");
+  });
+
+  test("own nested-root writes do not echo while foreign nested writes still report", async (t) => {
+    let nestedDir = "";
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        nestedDir = await writeNestedBank(cwd, "repos/petri", ["Petri fact one."]);
+      },
+    });
+    await f.start();
+    await f.call("memory_init", {});
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /repos\/petri/);
+    assert.equal(await f.reminder(), "");
+
+    success(await f.call("memory_write", { root: "repos/petri", content: "Own nested fact." }));
+    assert.equal(await f.reminder(), "", "own nested write emits no reminder or stale hint");
+    assert.equal((await f.prompt()).remember, base);
+
+    const core = await import("@seangle/remember-core");
+    core.invalidateNestedScan();
+    await core.appendEntry(storePaths("local", nestedDir), "Foreign nested fact.");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /nested repos\/petri/);
+    assert.match(reminder, /3 facts/);
+    assert.match(reminder, /nested repos\/petri: memory revision 2 \(snapshot at 0\)/);
+    assert.equal(await f.reminder(), "");
+  });
+
+  test("own memory_migrate tool and /memory migrate command do not echo migrated entries", async (t) => {
+    for (const mode of ["tool", "command"] as const) {
+      const f = await fixture(t, {
+        before: async ({ cwd, globalDir }) => {
+          await writeLegacyStore(join(cwd, ".pi", "memory"), "Legacy migrated fact.", "aaaaaaaa");
+          await mkdir(globalDir, { recursive: true });
+          await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+          await writeFile(join(globalDir, "MEMORY.md"),
+            "<!-- 2026-11-01T10:00:00Z [bbbbbbbb] -->\nGlobal freeze fact.\n");
+        },
+      });
+      await f.start();
+      const base = (await f.prompt()).remember ?? "";
+      assert.match(base, /Global freeze fact\./);
+      assert.match(await f.reminder(), /<remember-migration>/);
+
+      if (mode === "tool") {
+        const report = success(await f.call("memory_migrate", {}));
+        assert.match(report, /Migrated/);
+      } else {
+        await f.command("migrate");
+        assert.match(f.notifications.at(-1)!.message, /Migrated/);
+      }
+      assert.equal(existsSync(memoryFile(f.cwd)), true);
+      assert.equal((await f.prompt()).remember, base);
+      assert.equal(await f.reminder(), "", `own ${mode} migration does not echo`);
+    }
   });
 
   test("a global directory pointing at the local bank is reported once", async (t) => {
@@ -3105,10 +3292,8 @@ describe("reminder discovery safety", () => {
     assert.equal(await f.reminder(), "");
 
     success(await f.call("memory_write", { root: "repos/petri", content: "Petri fact two." }));
-    const reminder = await f.reminder();
-    assert.match(reminder, /nested repos\/petri/);
-    assert.match(reminder, /2 facts/);
-    assert.equal(await f.reminder(), "");
+    assert.equal(await f.reminder(), "", "own nested write does not echo as a delta or stale hint");
+    assert.match(success(await f.call("memory_status", {})), /repos\/petri — 2 facts/);
 
     await rm(join(f.cwd, "repos", "petri"), { recursive: true, force: true });
     await f.toolResult({

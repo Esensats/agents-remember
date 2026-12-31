@@ -106,6 +106,8 @@ export interface MutationInfo {
   noteRels?: string[];
   /** Maximum catalogue changes this mutation can account for. */
   maxChanges: number;
+  /** Expected revision step; default 1, 0 for a migration that does not bump revisions. */
+  revisionStep?: number;
 }
 
 export interface ToolResult {
@@ -113,6 +115,8 @@ export interface ToolResult {
   isError?: boolean;
   /** Banks whose content this successful result actually showed. */
   observed?: ObservedBanks;
+  /** True only when the result showed the complete global catalogue, not a filtered view. */
+  fullGlobal?: boolean;
   /** Structured description of one successful store mutation, for self-write baseline advance. */
   mutation?: MutationInfo;
 }
@@ -576,6 +580,52 @@ export async function snapshotFor(
 }
 
 /** Map the model-facing tools onto the host-agnostic engine. */
+/** Structured mutation information for one successful migration into `target`. */
+export async function migrationMutationInfo(
+  target: string,
+  beforeRevision: number,
+  afterRevision: number,
+): Promise<MutationInfo | undefined> {
+  try {
+    const paths: StorePaths = {
+      scope: "local",
+      dir: target,
+      memoryFile: join(target, "MEMORY.md"),
+      recoveryDir: join(target, "recovery"),
+      notesDir: join(target, "notes"),
+    };
+    const catalogue = await readCatalogueWithEntries(paths);
+    const noteRels = catalogue.notes.map((note) => note.rel);
+    const knownNotes = new Set(noteRels);
+    const factIds: string[] = [];
+    const factLines: string[] = [];
+    for (const entry of catalogue.facts) {
+      const rel = noteReference(entry);
+      if (rel !== null && knownNotes.has(rel)) continue;
+      const id = entryId(entry);
+      if (id !== null) {
+        if (!factIds.includes(id)) factIds.push(id);
+      } else if (!factLines.includes(entry.line)) {
+        factLines.push(entry.line);
+      }
+    }
+    const uniqueNotes = [...new Set(noteRels)];
+    return {
+      scope: "local",
+      dir: target,
+      beforeRevision,
+      afterRevision,
+      ...(factIds.length === 0 ? {} : { factIds }),
+      ...(factLines.length === 0 ? {} : { factLines }),
+      ...(uniqueNotes.length === 0 ? {} : { noteRels: uniqueNotes }),
+      maxChanges: factIds.length + factLines.length + uniqueNotes.length,
+      revisionStep: 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function toolSpecs(ctx: ToolContext) {
   /** Resolve stores for one call without changing the session's injected memory. */
   const targetStores = async (root: string | undefined, scopes: Scope[], exec: ToolExec) => {
@@ -589,7 +639,7 @@ export function toolSpecs(ctx: ToolContext) {
    * Validate before creating a store, check for a no-op, mark a new store, then
    * run the mutation through the core locked API.
    */
-  const revisionIfPossible = async (store: StorePaths): Promise<number | null> => {
+  const revisionIfPossible = async (store: Pick<StorePaths, "dir">): Promise<number | null> => {
     try {
       return await readStoreRevision({ dir: store.dir });
     } catch {
@@ -969,7 +1019,12 @@ export function toolSpecs(ctx: ToolContext) {
           const label = scope === "local" ? `local (${basename(target.root)})` : "global";
           sections.push(`## ${label} memory — ${store.memoryFile}${existsSync(store.memoryFile) ? "" : " (missing)"}\n\n${body.trim() || "(empty)"}`);
         }
-        return { text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)), observed };
+        const fullGlobal = !args.query && scopes.includes("global");
+        return {
+          text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)),
+          observed,
+          ...(fullGlobal ? { fullGlobal: true } : {}),
+        };
       },
     },
     {
@@ -1133,9 +1188,18 @@ export function toolSpecs(ctx: ToolContext) {
           source = detection.source;
           target = detection.target;
         }
+        const beforeRevision = args.dryRun === true ? null : await revisionIfPossible({ dir: target });
         try {
           const report = await migrate({ source, target, dryRun: args.dryRun === true });
-          return { text: formatReport(report) };
+          if (args.dryRun === true) return { text: formatReport(report) };
+          const afterRevision = await revisionIfPossible({ dir: target });
+          const mutation = beforeRevision !== null && afterRevision !== null
+            ? await migrationMutationInfo(target, beforeRevision, afterRevision)
+            : undefined;
+          return {
+            text: formatReport(report),
+            ...(mutation === undefined ? {} : { mutation }),
+          };
         } catch (error) {
           return failure(`Migration refused: ${(error as Error).message}`);
         }
