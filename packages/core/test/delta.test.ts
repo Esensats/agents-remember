@@ -463,19 +463,47 @@ test("ledger: global comparison ignores formatting, comment metadata, timestamps
 
   ledger.advance("session-global", state, { globalText: noisy });
   assert.equal(ledger.delta("session-global", state, { globalText: noisy }), "");
-  assert.match(ledger.delta("session-global", state, {
+  const changedFact = ledger.delta("session-global", state, {
     globalText: base.replace("Fact alpha", "Fact alpha changed"),
-  }), /global memory changed/);
-  assert.match(ledger.delta("session-global", state, {
+  });
+  assert.match(changedFact, /~ \[11111111\] Fact alpha changed/);
+  assert.doesNotMatch(changedFact, /global memory changed/);
+  const changedNote = ledger.delta("session-global", state, {
     globalText: base.replace("Alpha note", "Alpha note revised"),
-  }), /global memory changed/);
-  assert.match(ledger.delta("session-global", state, {
+  });
+  assert.match(changedNote, /~ note \[\[notes\/a\.md\]\] Alpha note revised/);
+  assert.doesNotMatch(changedNote, /global memory changed/);
+  const addedFact = ledger.delta("session-global", state, {
     globalText: `${base}\n<!-- [44444444] -->\nNew fact\n`,
-  }), /global memory changed/);
+  });
+  assert.match(addedFact, /\+ \[44444444\] New fact/);
+  assert.doesNotMatch(addedFact, /global memory changed/);
 
   ledger.freeze("session-empty", state, "frozen head", "");
   assert.equal(ledger.delta("session-empty", state, { globalText: "\n\r\n" }), "",
     "a trailing blank line alone is not a global change");
+});
+
+test("ledger: global deltas fall back to the coarse line when unparseable or indeterminate", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const state = { facts: [], notes: [], nested: [] };
+  ledger.freeze("plain", state, "head", "global before");
+  assert.match(ledger.delta("plain", state, { globalText: "global after" }), /global memory changed/);
+
+  const base = [
+    "<!-- 2026-11-01T10:00Z [11111111] -->",
+    "Fact alpha",
+  ].join("\n");
+  ledger.freeze("indeterminate", state, "head", base);
+  const coarse = ledger.delta("indeterminate", state, {
+    globalText: `${base}\n\n<!-- 2026-11-02T10:00Z [22222222] -->\nFact beta`,
+    globalIndeterminate: true,
+  });
+  assert.match(coarse, /global memory changed/);
+  assert.equal(ledger.delta("indeterminate", state, {
+    globalText: base,
+    globalIndeterminate: true,
+  }), "", "an unchanged indeterminate read stays quiet");
 });
 
 test("delta: a complete listing fits even when a shorter candidate with the omission footer does not", () => {

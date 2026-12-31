@@ -85,12 +85,19 @@ for compatibility; adapters and the CLI use `renderSnapshot()`.
 `SnapshotLedger` holds one frozen snapshot per session. Render the frozen text
 for as long as the session lasts and append what `delta()` returns for a later
 change: the system prompt stays byte-identical and the provider's prefix cache
-survives writes. Rendering never moves the baseline, so once a host has appended
-a block it calls `advance(session, state, { globalText })` with the state that
-block was rendered from: the next `delta()` then names only newer changes, and a
-block the host could not deliver is rendered again. Only `freeze()` and
-`advance()` move a baseline; `maxChars` can override the ledger budget for one
-call. `captureState()` and `stateFromCatalogue()` build the diffable state from
+survives writes. Global changes diff per entry (`globalText` and/or
+`globalState` from `globalStateFromCatalogue()`), sharing the same compact
+`+`/`~`/`-` lines and budget as local changes; the coarse
+`GLOBAL_CHANGED_LINE` remains only as a fallback when a global read is
+unparseable, has no entry identities, or is marked indeterminate. Rendering
+never moves the baseline, so once a host has appended a block it calls
+`advance(session, state, globalOptions)` with the state that block was rendered
+from: the next `delta()` then names only newer changes, and a block the host
+could not deliver is rendered again. `advanceGlobal()` moves only the global
+baseline for a full global read; `get()` and `global()` expose the baselines so
+adapters can verify a guarded own-write advance. Only `freeze()`, `advance()`
+and `advanceGlobal()` move a baseline; `maxChars` can override the ledger budget
+for one call. `captureState()` and `stateFromCatalogue()` build the diffable state from
 a catalogue that is already read, with optional `SnapshotRevisions`
 (`local`, `global`, and nested bank revisions) captured alongside the data.
 `SnapshotLedger.snapshotAt(session)` returns the revisions captured at
@@ -105,7 +112,7 @@ bank keys (`local`, `global`, `nested:<rel>`) for every changed,
 unacknowledged bank. `formatStaleHints()` packs whole lines only and stops
 before a line that does not fit. `planReminder(fullDelta, renderDeltaAtBudget,
 hints, maxChars)` packs a delta and as many whole hint lines as fit, re-renders
-the delta in the room left (including a global-change line), and returns only
+the delta in the room left (including global entry lines), and returns only
 the hint lines actually delivered. `acknowledgeHintLines()` merges only those
 delivered keys. Adapters put the plan in the bounded tail reminder, never
 advance or acknowledge an uncommitted DSH block, and put the hint in a fresh

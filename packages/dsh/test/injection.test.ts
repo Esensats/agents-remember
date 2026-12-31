@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { existsSync } from "node:fs";
-import fsPromises, { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +39,25 @@ async function workspace(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "dsh-remember-injection-"));
   roots.push(root);
   return root;
+}
+
+function storePaths(scope: "local" | "global", dir: string) {
+  return {
+    scope,
+    dir,
+    memoryFile: join(dir, "MEMORY.md"),
+    recoveryDir: join(dir, "recovery"),
+    notesDir: join(dir, "notes"),
+  };
+}
+
+async function externalWrite(root: string, content: string, scope: "local" | "global" = "local") {
+  const dir = scope === "global" ? join(root, "global-memory") : join(root, ".agents", "memory");
+  const paths = storePaths(scope, dir);
+  const core = await import("@seangle/remember-core");
+  await mkdir(dir, { recursive: true });
+  await core.ensureStoreVersion(paths, { create: true });
+  return core.appendEntry(paths, content);
 }
 
 function mounted(root: string, overrides: Record<string, unknown> = {}) {
@@ -116,7 +135,7 @@ test("DSH frozen snapshot emits one stale hint, advances, clears on read, and ke
   assert.equal(freezeDecision.messages.length, 0);
   assert.equal(existsSync(join(root, ".agents", "memory", ".revision")), true);
 
-  await h.call("memory_write", { content: "DSH later fact." });
+  await externalWrite(root, "DSH later fact.");
   const changeDecision = await h.step();
   assert.equal(changeDecision.messages.length, 1);
   const changeMessage = changeDecision.messages[0];
@@ -282,6 +301,27 @@ test("DSH tiny positive budget shows a bounded overflow cue for existing memory"
   assert.match(text, /memory_read or memory_status/);
 });
 
+test("DSH own writes advance the baseline without echo while external changes remain", async () => {
+  const root = await workspace();
+  const h = mounted(root);
+  await h.call("memory_write", { content: "DSH own-write baseline." });
+  const firstSnapshot = await h.step();
+  assert.match(messageText(firstSnapshot.messages[0]), /DSH own-write baseline\./);
+  h.remember(firstSnapshot.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await h.call("memory_write", { content: "DSH own later fact." });
+  assert.equal((await h.step()).messages.length, 0, "own local write does not echo");
+  await h.call("memory_write", { scope: "global", content: "DSH own global fact." });
+  assert.equal((await h.step()).messages.length, 0, "own global write does not echo");
+
+  await externalWrite(root, "DSH external fact.");
+  const external = await h.step();
+  assert.equal(external.messages.length, 1);
+  assert.match(messageText(external.messages[0]), /DSH external fact\./);
+  assert.doesNotMatch(messageText(external.messages[0]), /DSH own (later|global) fact\./);
+});
+
 test("DSH retries an uncommitted change reminder and acknowledges only after the digest is committed", async () => {
   const root = await workspace();
   const h = mounted(root);
@@ -290,7 +330,7 @@ test("DSH retries an uncommitted change reminder and acknowledges only after the
   h.remember(firstSnapshot.messages[0]);
   await h.step(); // freeze baseline
 
-  await h.call("memory_write", { content: "Retry pending fact." });
+  await externalWrite(root, "Retry pending fact.");
   const firstChange = await h.step();
   assert.equal(firstChange.messages.length, 1);
   const text = messageText(firstChange.messages[0]);

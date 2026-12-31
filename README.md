@@ -300,8 +300,11 @@ the whole conversation. So each session freezes its first snapshot:
 - the section keeps those bytes for the session (a new session, a compaction, or
   a changed workspace takes a fresh baseline);
 - a later change is one `<system_reminder>` block — added facts with their memo
-  IDs, removed lines, new note descriptions, nested-bank counts, and a one-line
-  note when the global scope moved — appended at the end of the request;
+  IDs, removed lines, new note descriptions, nested-bank counts, and per-entry
+  global changes (with the coarse read-it line only as an unparseable or
+  indeterminate fallback) — appended at the end of the request; a session's own
+  successful memory write advances its baseline past that change so the tool
+  result does not echo back as a reminder;
 - the block is sent once. After a host appends it, the baseline advances past
   what it carried (`SnapshotLedger.advance`), so the next request names only
   newer changes instead of repeating a standing instruction; `DSH` also keeps
@@ -313,7 +316,7 @@ the whole conversation. So each session freezes its first snapshot:
   line per changed bank — `memory revision N (snapshot at M); re-read memory
   with memory_read or memory_status.`, prefixed with the bank scope — rides
   inside the same `deltaChars`-bounded tail block; the delta is re-rendered in
-  the remaining room, including the global-change line. Only banks whose whole
+  the remaining room, including global entry lines. Only banks whose whole
   line was delivered are acknowledged, and the rest stay pending for a later
   request. A `memory_read`, `memory_search` or `memory_status` acknowledges
   only banks whose content the result actually showed (an unfiltered read,
