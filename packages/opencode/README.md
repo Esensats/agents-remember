@@ -61,7 +61,11 @@ byte-identical. The system prompt is the first bytes of every request, so
 re-rendering it after a write would discard the provider's cached prefix for the
 whole conversation. A later change is delivered once as a `<system_reminder>`
 synthetic message: it appends at the end, leaves the head untouched, and the
-baseline advances so the next block holds only what is new. The frozen snapshot
+baseline advances so the next block holds only what is new. Global changes use
+per-entry delta lines with the coarse global read line only as a fallback for
+unparseable or indeterminate reads; a session's own successful memory mutation
+advances past that change (guarded against concurrent foreign writes) so the
+tool result does not echo back as a reminder. The frozen snapshot
 also captures the local, global and nested bank revisions from the same
 consistent read. Equal revisions add no bytes; when a bank moved, a whole
 bounded scope-labelled hint (`local: memory revision N (snapshot at M); re-read

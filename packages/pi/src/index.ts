@@ -7,17 +7,24 @@ import {
   advertiseRoot,
   CURRENT_VERSION,
   describeCounts,
+  diffStates,
   EMPTY_SNAPSHOT_TEXT,
+  entryId,
+  globalStateFromCatalogue,
   SNAPSHOT_OVERFLOW_TEXT,
   nestedBankReminder,
   packStaleHintLines,
+  physicalStoreDir,
   planReminder,
   SnapshotLedger,
   ensureStoreVersion,
   invalidateNestedScan,
+  readStoreRevision,
   readStoreVersion,
   staleHintLines,
+  type GlobalSnapshotOption,
   type NestedStore,
+  type SnapshotDelta,
   type SnapshotRevisions,
   type SnapshotState,
   type StaleHintLine,
@@ -29,12 +36,14 @@ import {
   acknowledgeObserved,
   detectForWorkspace,
   formatReport,
+  migrationMutationInfo,
   nestedFor,
   readCurrentRevisions,
   readSnapshotInputs,
   renderSnapshot,
   statusInfo,
   toolSpecs,
+  type MutationInfo,
   type ObservedBanks,
 } from "./tools.ts";
 
@@ -263,17 +272,27 @@ export default function (pi: ExtensionAPI) {
   let pendingNotice = "";
   let migrationOfferSuppressed = false;
   let reminder = "";
+  /** Own successful mutations not yet covered by a moved baseline. */
+  let ownMutations: MutationInfo[] = [];
+  /** Global state/options from a snapshot read, for per-entry global diffs. */
+  const globalOptionsFor = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): GlobalSnapshotOption => {
+    const indeterminate = inputs.global.notesIncomplete === true ||
+      (inputs.global.invalidNotes?.length ?? 0) > 0;
+    return {
+      globalText: inputs.global.text,
+      globalState: globalStateFromCatalogue(inputs.global),
+      ...(indeterminate ? { globalIndeterminate: true } : {}),
+    };
+  };
   /** The state `reminder` was rendered from, so a delivered block moves the baseline. */
   let pending: {
     state: SnapshotState;
-    globalText?: string;
+    global?: GlobalSnapshotOption;
     /** Every pending hint line, so the plan can be re-rendered around nested notices. */
     allHints: StaleHintLine[];
   } | null = null;
   /** Revisions the model has already been given (frozen head, delivered tail, or a read). */
   let acknowledged: SnapshotRevisions | null = null;
-  /** Global text shown by a read/status at `acknowledged.global`, so it clears the read-it line. */
-  let acknowledgedGlobalText: string | null = null;
   /** Nested banks seen by the last snapshot, and the ones this session heard about. */
   let nestedStores: NestedStore[] = [];
   /** Pending one-shot notices keyed by bank rel. */
@@ -368,7 +387,7 @@ export default function (pi: ExtensionAPI) {
     reminder = "";
     pending = null;
     acknowledged = null;
-    acknowledgedGlobalText = null;
+    ownMutations = [];
     pendingNotice = "";
     nestedStores = [];
     nestedNotices.clear();
@@ -435,7 +454,7 @@ export default function (pi: ExtensionAPI) {
     reminder = "";
     pending = null;
     acknowledged = null;
-    acknowledgedGlobalText = null;
+    ownMutations = [];
     pendingNotice = "";
     nestingReset();
   };
@@ -700,7 +719,6 @@ export default function (pi: ExtensionAPI) {
       if (!projectedRememberMatches(manager, data.text)) return false;
       ledger.freeze(sessionKey, data.state, data.text, data.globalText);
       acknowledged = ledger.snapshotAt(sessionKey);
-      acknowledgedGlobalText = null;
       return true;
     } catch {
       return false;
@@ -713,34 +731,21 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** Bounded tail block: change delta plus whole stale-hint lines that fit. */
-  /** Global text for delta comparison; undefined when that read is indeterminate. */
-  const deltaGlobalText = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): string | undefined =>
-    inputs.global.notesIncomplete === true || (inputs.global.invalidNotes?.length ?? 0) > 0
-      ? undefined
-      : inputs.global.text;
-
   const deltaForState = (
     session: string,
     state: SnapshotState,
-    globalText: string | undefined,
+    global: GlobalSnapshotOption | undefined,
     maxChars?: number,
   ): string => {
-    const globalSeen = globalText === undefined ||
-      (acknowledgedGlobalText !== null && acknowledgedGlobalText === globalText);
-    if (globalSeen) {
-      return maxChars === undefined
-        ? ledger.delta(session, state)
-        : ledger.delta(session, state, { maxChars });
-    }
-    return maxChars === undefined
-      ? ledger.delta(session, state, { globalText })
-      : ledger.delta(session, state, { globalText, maxChars });
+    const options = { ...(global ?? {}), ...(maxChars === undefined ? {} : { maxChars }) };
+    return ledger.delta(session, state, options);
   };
 
   const composeReminder = (inputs: Awaited<ReturnType<typeof readSnapshotInputs>>): ReminderPlanResult => {
     if (sessionKey === "" || !ledger.has(sessionKey)) return { text: "", allHints: [] };
+    const global = globalOptionsFor(inputs);
     const deltaAt = (maxChars?: number): string =>
-      deltaForState(sessionKey, inputs.state, deltaGlobalText(inputs), maxChars);
+      deltaForState(sessionKey, inputs.state, global, maxChars);
     const fullDelta = deltaAt();
     const suppressed = new Set(inputs.suppressedHintKeys ?? []);
     const hints = staleHintLines(inputs.revisions, ledger.snapshotAt(sessionKey), {
@@ -763,9 +768,211 @@ export default function (pi: ExtensionAPI) {
       ? null
       : {
         state: inputs.state,
-        globalText: deltaGlobalText(inputs),
+        global: globalOptionsFor(inputs),
         allHints: plan.allHints,
       };
+  };
+
+  const sameRevisions = (a: number | undefined, b: number | undefined): boolean => a === b;
+
+  interface AllowedMutationEntries {
+    factIds: Set<string>;
+    factLines: Set<string>;
+    noteRels: Set<string>;
+    maxChanges: number;
+  }
+
+  const accumulateAllowed = (mutations: readonly MutationInfo[]): AllowedMutationEntries => {
+    const factIds = new Set<string>();
+    const factLines = new Set<string>();
+    const noteRels = new Set<string>();
+    let maxChanges = 0;
+    for (const mutation of mutations) {
+      for (const id of mutation.factIds ?? []) factIds.add(id);
+      for (const line of mutation.factLines ?? []) factLines.add(line);
+      for (const rel of mutation.noteRels ?? []) noteRels.add(rel);
+      maxChanges += mutation.maxChanges;
+    }
+    return { factIds, factLines, noteRels, maxChanges };
+  };
+
+  const deltaFactsNotesUseOnly = (delta: SnapshotDelta, allowed: AllowedMutationEntries): boolean => {
+    if ((delta.pins ?? []).length > 0) return false;
+    const factAllowed = (entry: SnapshotState["facts"][number]) => {
+      const id = entryId(entry);
+      return (id !== null && allowed.factIds.has(id)) || allowed.factLines.has(entry.line);
+    };
+    let count = 0;
+    for (const entry of [...delta.added, ...delta.changed, ...delta.removed]) {
+      if (!factAllowed(entry)) return false;
+      count++;
+    }
+    for (const note of [...delta.notesAdded, ...delta.notesChanged, ...delta.notesRemoved]) {
+      if (!allowed.noteRels.has(note.rel)) return false;
+      count++;
+    }
+    return count <= allowed.maxChanges;
+  };
+
+  const nestedIdentity = (entry: { rel: string; rawRel?: string }): string => {
+    if (typeof entry.rawRel === "string") return entry.rawRel;
+    const match = /^(.*) \(([\\/][^]*|[A-Za-z]:[\\/][^]*)\)$/.exec(entry.rel);
+    return match === null ? entry.rel : match[1];
+  };
+
+  /**
+   * Advance past this session's own successful writes only when every
+   * affected bank moved by the expected revision steps from the baseline, no
+   * other bank moved, and the diffs account for only the entries the tools
+   * wrote. Pending mutations may overlap; their revision chains are checked in
+   * order, so two concurrent own writes advance together while any foreign
+   * change keeps the baseline and is still reported.
+   */
+  const advanceOwnMutation = async (
+    key: string,
+    stores: Record<"local" | "global", { dir: string }>,
+    inputs: Awaited<ReturnType<typeof readSnapshotInputs>>,
+    isCurrent: (baseline: SnapshotState | null, baselineGlobal: SnapshotState | null) => boolean,
+  ): Promise<boolean> => {
+    if (ownMutations.length === 0) return false;
+    const baseline = ledger.get(key);
+    const baselineGlobal = ledger.global(key);
+    const baselineRevisions = baseline?.revisions;
+    const currentRevisions = inputs.state.revisions;
+    if (baseline === null || baselineRevisions === undefined) {
+      ownMutations = [];
+      return false;
+    }
+    if (currentRevisions === undefined) return false;
+    const [localDir, globalDir] = await Promise.all([
+      physicalStoreDir(stores.local.dir),
+      physicalStoreDir(stores.global.dir),
+    ]);
+    const nestedDirs = new Map<string, string>();
+    for (const store of inputs.nested?.stores ?? []) {
+      nestedDirs.set(store.rel, await physicalStoreDir(dirname(store.memoryFile)));
+    }
+    type ResolvedMutation = { mutation: MutationInfo; bank: string; kind: "local" | "global" | "nested"; rel?: string };
+    const resolved: ResolvedMutation[] = [];
+    const dropped = new Set<MutationInfo>();
+    for (const mutation of ownMutations) {
+      const dir = await physicalStoreDir(mutation.dir);
+      if (dir === localDir) {
+        resolved.push({ mutation, bank: "local", kind: "local" });
+        continue;
+      }
+      if (dir === globalDir) {
+        resolved.push({ mutation, bank: "global", kind: "global" });
+        continue;
+      }
+      let nestedRel: string | undefined;
+      for (const [rel, nestedDir] of nestedDirs) {
+        if (nestedDir === dir) { nestedRel = rel; break; }
+      }
+      if (nestedRel === undefined) {
+        dropped.add(mutation);
+        continue;
+      }
+      resolved.push({ mutation, bank: `nested:${nestedRel}`, kind: "nested", rel: nestedRel });
+    }
+    if (dropped.size > 0) ownMutations = ownMutations.filter((item) => !dropped.has(item));
+    if (resolved.length === 0) return false;
+    if (!isCurrent(baseline, baselineGlobal)) return false;
+    const groups = new Map<string, { kind: "local" | "global" | "nested"; rel?: string; mutations: MutationInfo[] }>();
+    for (const item of resolved) {
+      const existing = groups.get(item.bank) ?? {
+        kind: item.kind,
+        ...(item.rel === undefined ? {} : { rel: item.rel }),
+        mutations: [],
+      };
+      existing.mutations.push(item.mutation);
+      groups.set(item.bank, existing);
+    }
+    const aliased = localDir === globalDir;
+    const baselineNested = baselineRevisions.nested ?? {};
+    const currentNested = currentRevisions.nested ?? {};
+    for (const group of groups.values()) {
+      const baseRev = group.kind === "local"
+        ? baselineRevisions.local
+        : group.kind === "global" ? baselineRevisions.global : (baselineNested[group.rel!] ?? 0);
+      const curRev = group.kind === "local"
+        ? currentRevisions.local
+        : group.kind === "global" ? currentRevisions.global : currentNested[group.rel!];
+      if (baseRev === undefined || curRev === undefined) return false;
+      const sorted = [...group.mutations].sort((a, b) =>
+        a.beforeRevision - b.beforeRevision || a.afterRevision - b.afterRevision);
+      let expected = baseRev;
+      for (const mutation of sorted) {
+        if (mutation.beforeRevision !== expected) return false;
+        const step = mutation.revisionStep ?? 1;
+        if (!Number.isInteger(step) || step < 0 || mutation.afterRevision !== mutation.beforeRevision + step) return false;
+        expected = mutation.afterRevision;
+      }
+      if (curRev !== expected) return false;
+    }
+    for (const rel of new Set([...Object.keys(baselineNested), ...Object.keys(currentNested)])) {
+      if (groups.has(`nested:${rel}`)) continue;
+      if (baselineNested[rel] !== currentNested[rel]) return false;
+    }
+    if (!groups.has("local") && !sameRevisions(baselineRevisions.local, currentRevisions.local)) return false;
+    if (!aliased && !groups.has("global") && !sameRevisions(baselineRevisions.global, currentRevisions.global)) return false;
+
+    const localDelta = diffStates(baseline, inputs.state);
+    const currentGlobalState = globalStateFromCatalogue(inputs.global);
+    const globalDelta = baselineGlobal === null ? null : diffStates(baselineGlobal, currentGlobalState);
+    const localAllowed = accumulateAllowed(groups.get("local")?.mutations ?? []);
+    if (!deltaFactsNotesUseOnly(localDelta, localAllowed)) return false;
+    const globalAllowed = accumulateAllowed(groups.get("global")?.mutations ?? []);
+    if (globalDelta === null) {
+      if (groups.has("global")) return false;
+    } else {
+      if (globalDelta.nestedAdded.length + globalDelta.nestedRemoved.length + globalDelta.nestedChanged.length > 0) return false;
+      if (!deltaFactsNotesUseOnly(globalDelta, globalAllowed)) return false;
+      if (!groups.has("global") && globalDelta.count > 0) return false;
+    }
+    if (localDelta.nestedRemoved.length > 0) return false;
+    const changedNested = new Set<string>();
+    for (const store of localDelta.nestedAdded) {
+      const rel = nestedIdentity(store);
+      const group = groups.get(`nested:${rel}`);
+      if (group === undefined || changedNested.has(rel)) return false;
+      changedNested.add(rel);
+      const allowed = accumulateAllowed(group.mutations);
+      const countDelta = Math.abs(store.facts) + Math.abs(store.notes);
+      if (countDelta > allowed.maxChanges) return false;
+    }
+    for (const change of localDelta.nestedChanged) {
+      const rel = nestedIdentity(change.after);
+      const group = groups.get(`nested:${rel}`);
+      if (group === undefined || changedNested.has(rel)) return false;
+      changedNested.add(rel);
+      const allowed = accumulateAllowed(group.mutations);
+      const countDelta = Math.abs(change.after.facts - change.before.facts) +
+        Math.abs(change.after.notes - change.before.notes);
+      if (countDelta > allowed.maxChanges) return false;
+    }
+    if (!isCurrent(baseline, baselineGlobal)) return false;
+
+    ledger.advance(key, inputs.state, globalOptionsFor(inputs));
+    const ackBase = acknowledged ?? ledger.snapshotAt(key) ?? currentRevisions;
+    const nextAck: SnapshotRevisions = {
+      local: ackBase.local,
+      global: ackBase.global,
+      ...(ackBase.nested === undefined ? {} : { nested: { ...ackBase.nested } }),
+    };
+    for (const group of groups.values()) {
+      if (group.kind === "local") {
+        nextAck.local = currentRevisions.local;
+        if (aliased) nextAck.global = currentRevisions.global;
+      } else if (group.kind === "global") {
+        nextAck.global = currentRevisions.global;
+      } else {
+        nextAck.nested = { ...(nextAck.nested ?? {}), [group.rel!]: currentNested[group.rel!] };
+      }
+    }
+    acknowledged = nextAck;
+    ownMutations = [];
+    return true;
   };
 
   /** Recompute the change block after a memory write, so the next request is current. */
@@ -788,6 +995,12 @@ export default function (pi: ExtensionAPI) {
       // A newer refresh, read, lifecycle reset, or workspace switch owns the state now.
       if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
       reconcileNestedStores(inputs.nested?.stores ?? []);
+      if (ownMutations.length > 0) {
+        await advanceOwnMutation(key, resolved.stores, inputs, (baseline, baselineGlobal) =>
+          token === operationSeq && life === lifecycle && key === sessionKey &&
+          ledger.get(key) === baseline && ledger.global(key) === baselineGlobal);
+      }
+      if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
       setPendingPlan(inputs, composeReminder(inputs));
     } catch {
       if (token === operationSeq && base === baseSessionKey) {
@@ -822,7 +1035,7 @@ export default function (pi: ExtensionAPI) {
       const inputs = await readSnapshotInputs(resolved.stores, config, resolved.root);
       if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
       if (fullGlobal && observedGlobal && observed[globalDir] === inputs.revisions.global) {
-        acknowledgedGlobalText = inputs.global.text;
+        ledger.advanceGlobal(key, globalOptionsFor(inputs), inputs.state.revisions);
       }
       setPendingPlan(inputs, composeReminder(inputs));
       persistSuppression();
@@ -937,14 +1150,13 @@ export default function (pi: ExtensionAPI) {
           }
           if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
           const fresh = header === "" ? live : `${header}\n\n${live}`;
-          ledger.freeze(key, inputs.state, fresh, inputs.global.text);
+          ledger.freeze(key, inputs.state, fresh, globalOptionsFor(inputs));
           acknowledged = freshAck;
-          acknowledgedGlobalText = null;
+          ownMutations = [];
           persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
           frozen = fresh;
         } else {
           acknowledged = null;
-          acknowledgedGlobalText = null;
         }
         reminder = "";
         pending = null;
@@ -954,7 +1166,6 @@ export default function (pi: ExtensionAPI) {
         if (ledger.snapshotAt(key) === null) {
           ledger.adoptSnapshotRevisions(key, inputs.revisions);
           acknowledged = inputs.revisions;
-          acknowledgedGlobalText = null;
         }
         setPendingPlan(inputs, composeReminder(inputs));
       }
@@ -1012,14 +1223,14 @@ export default function (pi: ExtensionAPI) {
     let planText = reminder;
     let planAllHints = pending?.allHints ?? [];
     let deliveryState: SnapshotState | null = pending?.state ?? null;
-    let deliveryGlobalText: string | null | undefined = pending?.globalText ?? null;
+    let deliveryGlobal: GlobalSnapshotOption | null = pending?.global ?? null;
     let reconciled = false;
     let superseded = false;
     const dropPreparedPlan = (): void => {
       planText = "";
       planAllHints = [];
       deliveryState = null;
-      deliveryGlobalText = null;
+      deliveryGlobal = null;
       superseded = true;
     };
     if (pending !== null || reminder !== "") {
@@ -1042,7 +1253,7 @@ export default function (pi: ExtensionAPI) {
             planText = "";
             planAllHints = [];
             deliveryState = null;
-            deliveryGlobalText = null;
+            deliveryGlobal = null;
             pending = null;
             reminder = "";
             reconciled = true;
@@ -1055,7 +1266,7 @@ export default function (pi: ExtensionAPI) {
               planText = plan.text;
               planAllHints = plan.allHints;
               deliveryState = planText === "" ? null : inputs.state;
-              deliveryGlobalText = planText === "" ? null : deltaGlobalText(inputs);
+              deliveryGlobal = planText === "" ? null : globalOptionsFor(inputs);
               reconciled = true;
             } else {
               dropPreparedPlan();
@@ -1079,8 +1290,8 @@ export default function (pi: ExtensionAPI) {
     let pendingNoticeDelivered = false;
     if (planText !== "" && deliveryState !== null) {
       const planAt = (limit: number) => planReminder(
-        deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? undefined),
-        (maxChars) => deltaForState(sessionKey, deliveryState, deliveryGlobalText ?? undefined, maxChars),
+        deltaForState(sessionKey, deliveryState, deliveryGlobal ?? undefined),
+        (maxChars) => deltaForState(sessionKey, deliveryState, deliveryGlobal ?? undefined, maxChars),
         planAllHints,
         limit,
       );
@@ -1160,11 +1371,8 @@ export default function (pi: ExtensionAPI) {
     if (!superseded) {
       if (planText !== "" && sessionKey !== "") {
         if (deltaDelivered && deliveryState !== null) {
-          ledger.advance(
-            sessionKey,
-            deliveryState,
-            deliveryGlobalText == null ? {} : { globalText: deliveryGlobalText },
-          );
+          ledger.advance(sessionKey, deliveryState, deliveryGlobal ?? {});
+          ownMutations = [];
         }
         acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), deliveredHints);
       }
@@ -1191,13 +1399,15 @@ export default function (pi: ExtensionAPI) {
         toolCtx: { cwd: string },
       ) {
         try {
-          const result = await (spec.execute as (args: unknown, exec: { cwd: string; signal?: AbortSignal }) => Promise<{ text: string; isError?: boolean; observed?: ObservedBanks; fullGlobal?: boolean }>)(
+          const result = await (spec.execute as (args: unknown, exec: { cwd: string; signal?: AbortSignal }) => Promise<{ text: string; isError?: boolean; observed?: ObservedBanks; fullGlobal?: boolean; mutation?: MutationInfo }>)(
             params, { cwd: toolCtx.cwd, signal },
           );
           if (result.isError !== true) {
             if (spec.name === "memory_read") await retireNestedRead(toolCtx.cwd, result.observed);
-            if (MUTATING.has(spec.name)) await refreshReminder(toolCtx.cwd);
-            else if (READ_CLEARING.has(spec.name)) {
+            if (MUTATING.has(spec.name)) {
+              if (result.mutation !== undefined) ownMutations.push(result.mutation);
+              await refreshReminder(toolCtx.cwd);
+            } else if (READ_CLEARING.has(spec.name)) {
               await acknowledgeResult(toolCtx.cwd, result.observed, result.fullGlobal === true);
             }
           }
@@ -1235,7 +1445,15 @@ export default function (pi: ExtensionAPI) {
       const detection = await detectForWorkspace(resolved.root, config);
       if (!detection) return `No legacy memory store found for ${resolved.root}.`;
       try {
+        let beforeRevision: number | null = null;
+        try { beforeRevision = await readStoreRevision({ dir: detection.target }); } catch { /* best effort */ }
         const report = await migrate({ source: detection.source, target: detection.target });
+        let afterRevision: number | null = null;
+        try { afterRevision = await readStoreRevision({ dir: detection.target }); } catch { /* best effort */ }
+        if (beforeRevision !== null && afterRevision !== null) {
+          const mutation = await migrationMutationInfo(detection.target, beforeRevision, afterRevision);
+          if (mutation !== undefined) ownMutations.push(mutation);
+        }
         pendingNotice = "";
         migrationOfferSuppressed = true;
         markMigrationOffered(baseSessionKey, resolved.root);

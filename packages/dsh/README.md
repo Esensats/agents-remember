@@ -80,7 +80,11 @@ Matching revisions add no bytes. When a bank moved, a whole bounded
 scope-labelled hint (`local: memory revision N (snapshot at M); re-read memory
 with memory_read or memory_status.`, also `global` or `nested <rel>`) rides
 inside the same `deltaChars`-bounded `<system_reminder>` change message without
-changing the head, with the delta re-rendered to fit both. A change block does
+changing the head, with the delta re-rendered to fit both. Global changes render
+as per-entry delta lines with the coarse global read line only as a fallback for
+unparseable or indeterminate reads, and a session's own successful memory
+mutation advances past that change (guarded against concurrent foreign writes)
+so the tool result does not echo back as a reminder. A change block does
 not advance the baseline or acknowledge hints when it is rendered: DSH waits
 until its digest appears in the committed session surface, so an uncommitted or
 rejected request renders the same reminder again; only the banks whose whole

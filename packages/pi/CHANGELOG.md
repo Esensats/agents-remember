@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A session's own successful memory mutations (including nested-root writes and
+  migrations) no longer echo back as change reminders or stale revision hints.
+  Pi advances its local, global or nested baseline past the mutation only when
+  the affected bank moved by the expected revision step from the baseline, no
+  other bank moved, and the diff accounts only for the entry or entries the tool
+  wrote; overlapping own writes advance together, while a concurrent foreign
+  write keeps the baseline and is reported alongside the own change.
+- Global memory changes are rendered as compact per-entry delta lines with memo
+  IDs and note titles, like local changes, instead of always collapsing to
+  `~ global memory changed; read it with memory_read({scope: "global"})`. The
+  coarse line remains the fallback for unparseable or indeterminate global
+  reads.
+
+### Changed
+
+- Requires the updated `@seangle/remember-core` global delta APIs; OpenCode and
+  DSH advance past their own successful writes with the same guard and render
+  per-entry global deltas.
+
 ## 0.6.2
 
 ### Fixed

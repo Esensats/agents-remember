@@ -96,8 +96,12 @@ The section is written once per session and then held byte-identical: the system
 prompt is the first bytes of each request, so re-rendering it after a memory
 write would discard the provider's cached prefix. A later change arrives as one
 `<system_reminder>` context message at the end of the next request — added facts
-with their IDs, removed lines, new note descriptions, nested-bank counts — and
-the section never moves. A new session, a compaction, or a different workspace
+with their IDs, removed lines, new note descriptions, nested-bank counts, and
+per-entry global changes (with the coarse global read-it line only as a
+fallback) — and the section never moves. A session's own successful memory
+mutation advances its baseline past that change (guarded against concurrent
+foreign writes), so the tool result in the transcript does not echo back as a
+reminder or stale revision hint. A new session, a compaction, or a different workspace
 takes a fresh baseline: switching `cwd` under the same session id never compares
 one project's facts or nested banks against another's. More than 12 changes at
 once render as a single line asking for a read of the store.
@@ -130,14 +134,13 @@ advances a bank revision, a whole scope-labelled hint (`local: memory revision
 N (snapshot at M); re-read memory with memory_read or memory_status.`, also for
 `global` or `nested <rel>`) rides inside the same `REMEMBER_DELTA_CHARS`-bounded
 `<system_reminder>` tail block without changing the head. The delta is
-re-rendered in the space left, so the global-change line cannot push a hint out.
+re-rendered in the space left, so global entry lines cannot push a hint out.
 Only banks whose whole line was delivered are acknowledged; any remaining bank
 lines stay pending and arrive on a later request. A `memory_read`,
 `memory_search`, `memory_status` or `/memory status` acknowledges only banks
 whose content the result actually showed (an unfiltered read, matching filtered
-lines, or a status report) and the revision from that same read. Clearing the
-global-change line itself requires a full unfiltered global read at that
-revision; partial views keep it pending. An empty
+lines, or a status report) and the revision from that same read. Clearing a pending global entry delta requires a full unfiltered global read at
+that revision; partial views keep it pending. An empty
 filtered result, a failed read, an alternate `root`, an unselected scope, or a
 concurrent change after the result clears nothing; a failed `/memory status`
 leaves pending hints. If a mutation races a fresh

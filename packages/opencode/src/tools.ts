@@ -15,6 +15,7 @@ import {
   findSimilar,
   forgetEntries,
   initializeMemory,
+  noteReference,
   parseEntries,
   physicalStoreDir,
   prepareWriteTarget,
@@ -60,6 +61,7 @@ import {
   type SnapshotRevisions,
   type SnapshotState,
   type StorePaths,
+  type StoreMutationInfo,
   stateFromCatalogue,
 } from "@seangle/remember-core";
 import { detectMigrations, migrate, type MigrationReport } from "@seangle/remember-migrators";
@@ -81,6 +83,9 @@ export interface ToolExec {
   signal?: AbortSignal;
 }
 
+import { migrationMutationInfo } from "@seangle/remember-core";
+export { migrationMutationInfo };
+
 export interface ToolContext {
   config: RememberConfig;
   /** The session's workspace directory. Sessions can move, so this is resolved per call. */
@@ -90,11 +95,20 @@ export interface ToolContext {
 /** Store directories read by one call, mapped to the revision in that result. */
 export type ObservedBanks = Record<string, number>;
 
+export interface MutationInfo extends StoreMutationInfo {
+  /** Scope of the store the successful tool changed. */
+  scope: Scope;
+}
+
 export interface ToolResult {
   text: string;
   isError?: boolean;
   /** Banks whose content this successful result actually showed. */
   observed?: ObservedBanks;
+  /** True only when the result showed the complete global catalogue, not a filtered view. */
+  fullGlobal?: boolean;
+  /** Structured description of one successful store mutation, for self-write baseline advance. */
+  mutation?: MutationInfo;
 }
 
 type JsonSchema = Record<string, unknown>;
@@ -556,6 +570,7 @@ export async function snapshotFor(
 }
 
 /** Map the model-facing tools onto the host-agnostic engine. */
+
 export function toolSpecs(ctx: ToolContext) {
   /** Resolve stores for one call without changing the session's injected memory. */
   const targetStores = async (root: string | undefined, scopes: Scope[], exec: ToolExec) => {
@@ -569,6 +584,55 @@ export function toolSpecs(ctx: ToolContext) {
    * Validate before creating a store, check for a no-op, mark a new store, then
    * run the mutation through the core locked API.
    */
+  const revisionIfPossible = async (store: Pick<StorePaths, "dir">): Promise<number | null> => {
+    try {
+      return await readStoreRevision({ dir: store.dir });
+    } catch {
+      return null;
+    }
+  };
+
+  const mutationOf = (
+    scope: Scope,
+    store: StorePaths,
+    revision: { before: number; after: number } | undefined,
+    expected: {
+      factIds?: string[];
+      factLines?: string[];
+      noteRels?: string[];
+      maxChanges: number;
+    },
+  ): MutationInfo | undefined => revision === undefined ? undefined : {
+    scope,
+    dir: store.dir,
+    beforeRevision: revision.before,
+    afterRevision: revision.after,
+    ...(expected.factIds === undefined ? {} : { factIds: expected.factIds }),
+    ...(expected.factLines === undefined ? {} : { factLines: expected.factLines }),
+    ...(expected.noteRels === undefined ? {} : { noteRels: expected.noteRels }),
+    maxChanges: expected.maxChanges,
+  };
+
+  const entriesMutation = (entries: readonly MemoryEntry[]) => {
+    const factIds: string[] = [];
+    const factLines: string[] = [];
+    const noteRels: string[] = [];
+    for (const entry of entries) {
+      const rel = noteReference(entry);
+      if (rel !== null) {
+        if (!noteRels.includes(rel)) noteRels.push(rel);
+        continue;
+      }
+      const id = entryId(entry);
+      if (id !== null) {
+        if (!factIds.includes(id)) factIds.push(id);
+      } else if (!factLines.includes(entry.line)) {
+        factLines.push(entry.line);
+      }
+    }
+    return { factIds, factLines, noteRels };
+  };
+
   const mutate = async <T>(
     stores: Record<Scope, StorePaths>,
     scope: Scope,
@@ -578,7 +642,7 @@ export function toolSpecs(ctx: ToolContext) {
       noop?: () => Promise<T | undefined> | T | undefined;
       preflight?: () => Promise<string | null> | string | null;
     } = {},
-  ): Promise<{ status: "ok"; value: T } | { status: "error"; message: string }> => {
+  ): Promise<{ status: "ok"; value: T; revision?: { before: number; after: number } } | { status: "error"; message: string }> => {
     const store = stores[scope];
     if (requireInit) {
       const createsStore = scope === "local" && ctx.config.autoInit;
@@ -614,9 +678,14 @@ export function toolSpecs(ctx: ToolContext) {
     } catch (cause) {
       return { status: "error", message: String(cause) };
     }
+    const beforeRevision = await revisionIfPossible(store);
     const value = await operation();
     await ensureStoreVersion(store);
-    return { status: "ok", value };
+    const afterRevision = await revisionIfPossible(store);
+    const revision = beforeRevision !== null && afterRevision !== null
+      ? { before: beforeRevision, after: afterRevision }
+      : undefined;
+    return { status: "ok", value, ...(revision === undefined ? {} : { revision }) };
   };
 
   /** Reads validate lazily; a store that does not exist yet reads as empty, not as an error. */
@@ -724,7 +793,14 @@ export function toolSpecs(ctx: ToolContext) {
         }
         if (!result.line) return { text: "Empty content — nothing saved." };
         const similar = await similarInOtherScope(target.stores, store, result.line);
-        return { text: `Saved to ${scope} memory (${store.memoryFile}). Memo ID: ${result.id}.${sameScopeSimilarNote(result.similar, scope)}${similarWarning(similar, scope)}` };
+        const mutationInfo = mutationOf(scope, store, mutation.revision, {
+          ...(result.id === undefined ? { factLines: [result.line] } : { factIds: [result.id] }),
+          maxChanges: 1,
+        });
+        return {
+          text: `Saved to ${scope} memory (${store.memoryFile}). Memo ID: ${result.id}.${sameScopeSimilarNote(result.similar, scope)}${similarWarning(similar, scope)}`,
+          ...(mutationInfo === undefined ? {} : { mutation: mutationInfo }),
+        };
       },
     },
     {
@@ -760,8 +836,12 @@ export function toolSpecs(ctx: ToolContext) {
           return { text: `Already indexed in ${scope} memory; no note created or overwritten:\n${(result.existing ?? []).map((entry) => `- ${formatEntry(entry)}`).join("\n")}\nRead the existing memo and use memory_update to revise it.` };
         }
         const similar = await similarInOtherScope(target.stores, store, result.indexLine);
+        const mutationInfo = result.noteRel === undefined
+          ? undefined
+          : mutationOf(scope, store, mutation.revision, { noteRels: [result.noteRel], maxChanges: 1 });
         return {
           text: `Stored note: ${result.noteRel}\nMemory file: ${store.memoryFile}\nMemo ID: ${result.id}\nDescription: ${result.indexLine}\nMetadata is stored in the note, not duplicated in MEMORY.md.${similarWarning(similar, scope)}`,
+          ...(mutationInfo === undefined ? {} : { mutation: mutationInfo }),
         };
       },
     },
@@ -794,10 +874,18 @@ export function toolSpecs(ctx: ToolContext) {
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.status === "error") return failure(result.message);
+        const noteRel = result.status === "updated" ? noteReference(result.entry) : null;
+        const mutationInfo = result.status === "updated"
+          ? mutationOf(scope, store, mutation.revision, {
+            ...(noteRel === null ? { factIds: [args.id] } : { noteRels: [noteRel] }),
+            maxChanges: 1,
+          })
+          : undefined;
         return {
           text: result.status === "unchanged"
             ? `Memo ${args.id} unchanged; nothing written.`
             : `Updated memo ${args.id} in ${scope} memory (${store.dir}). ID, creation date and note reference preserved; note last-modified-date updated.\nRecovery ID: ${result.recoveryId}\n${restoreHint(result.recoveryId, scope, args.root)}`,
+          ...(mutationInfo === undefined ? {} : { mutation: mutationInfo }),
         };
       },
     },
@@ -876,7 +964,12 @@ export function toolSpecs(ctx: ToolContext) {
           const label = scope === "local" ? `local (${basename(target.root)})` : "global";
           sections.push(`## ${label} memory — ${store.memoryFile}${existsSync(store.memoryFile) ? "" : " (missing)"}\n\n${body.trim() || "(empty)"}`);
         }
-        return { text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)), observed };
+        const fullGlobal = !args.query && scopes.includes("global");
+        return {
+          text: formatTruncated(truncateTail(sections.join("\n\n"), READ_CAP)),
+          observed,
+          ...(fullGlobal ? { fullGlobal: true } : {}),
+        };
       },
     },
     {
@@ -942,7 +1035,17 @@ export function toolSpecs(ctx: ToolContext) {
         if (mutation.status === "error") return failure(mutation.message);
         const result = mutation.value;
         if (result.recoveryId === null) return { text: `No entries matching "${args.text}" in ${scope} memory.` };
-        return { text: `Removed ${result.removed.length} entr(y/ies) from ${scope} memory (${store.memoryFile}). Recovery id: ${result.recoveryId}\n${restoreHint(result.recoveryId, scope, args.root)}` };
+        const expected = entriesMutation(result.removed);
+        const mutationInfo = mutationOf(scope, store, mutation.revision, {
+          ...(expected.factIds.length === 0 ? {} : { factIds: expected.factIds }),
+          ...(expected.factLines.length === 0 ? {} : { factLines: expected.factLines }),
+          ...(expected.noteRels.length === 0 ? {} : { noteRels: expected.noteRels }),
+          maxChanges: result.removed.length,
+        });
+        return {
+          text: `Removed ${result.removed.length} entr(y/ies) from ${scope} memory (${store.memoryFile}). Recovery id: ${result.recoveryId}\n${restoreHint(result.recoveryId, scope, args.root)}`,
+          ...(mutationInfo === undefined ? {} : { mutation: mutationInfo }),
+        };
       },
     },
     {
@@ -959,6 +1062,11 @@ export function toolSpecs(ctx: ToolContext) {
         const scopes = resolveScopes(args.scope);
         const target = await targetStores(args.root, scopes, exec);
         if (target.status === "error") return failure(target.message);
+        const beforeRevisions = new Map<Scope, number>();
+        for (const scope of scopes) {
+          const revision = await revisionIfPossible(target.stores[scope]);
+          if (revision !== null) beforeRevisions.set(scope, revision);
+        }
         const result = await restoreEntry(
           target.stores,
           args.recoveryId,
@@ -969,8 +1077,21 @@ export function toolSpecs(ctx: ToolContext) {
         );
         if (!result) return { text: `No recovery record found for id ${args.recoveryId}.` };
         if (result.status === "error") return failure(result.message);
+        const store = target.stores[result.scope];
+        const before = beforeRevisions.get(result.scope);
+        const after = await revisionIfPossible(store);
+        const expected = entriesMutation(result.entries);
+        const mutationInfo = before === undefined || after === null
+          ? undefined
+          : mutationOf(result.scope, store, { before, after }, {
+            ...(expected.factIds.length === 0 ? {} : { factIds: expected.factIds }),
+            ...(expected.factLines.length === 0 ? {} : { factLines: expected.factLines }),
+            ...(expected.noteRels.length === 0 ? {} : { noteRels: expected.noteRels }),
+            maxChanges: result.entries.length,
+          });
         return {
           text: `Restored ${result.entries.length} entr(y/ies) to ${result.scope} memory:\n${result.entries.map((entry) => `- ${entry.line}`).join("\n")}`,
+          ...(mutationInfo === undefined ? {} : { mutation: mutationInfo }),
         };
       },
     },
@@ -1012,9 +1133,18 @@ export function toolSpecs(ctx: ToolContext) {
           source = detection.source;
           target = detection.target;
         }
+        const beforeRevision = args.dryRun === true ? null : await revisionIfPossible({ dir: target });
         try {
           const report = await migrate({ source, target, dryRun: args.dryRun === true });
-          return { text: formatReport(report) };
+          if (args.dryRun === true) return { text: formatReport(report) };
+          const afterRevision = await revisionIfPossible({ dir: target });
+          const mutation = beforeRevision !== null && afterRevision !== null
+            ? await migrationMutationInfo(target, beforeRevision, afterRevision)
+            : undefined;
+          return {
+            text: formatReport(report),
+            ...(mutation === undefined ? {} : { mutation }),
+          };
         } catch (error) {
           return failure(`Migration refused: ${(error as Error).message}`);
         }
