@@ -1,6 +1,6 @@
 {
   "name": "@seangle/pi-remember",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Portable plain-file memory for the Pi coding agent: facts, notes, stable memo IDs, lexical search, and a session snapshot.",
   "license": "Apache-2.0",
   "author": "Esensats",
@@ -31,8 +31,8 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@seangle/remember-core": "^0.4.2",
-    "@seangle/remember-migrators": "^0.2.4"
+    "@seangle/remember-core": "^0.4.3",
+    "@seangle/remember-migrators": "^0.2.5"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
