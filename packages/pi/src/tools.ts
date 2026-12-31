@@ -65,6 +65,7 @@ import {
   type SnapshotRevisions,
   type SnapshotState,
   type StorePaths,
+  type StoreMutationInfo,
 } from "@seangle/remember-core";
 import { detectMigrations, migrate, type MigrationReport } from "@seangle/remember-migrators";
 import { Type } from "typebox";
@@ -86,6 +87,9 @@ export interface ToolExec {
   signal?: AbortSignal;
 }
 
+import { migrationMutationInfo } from "@seangle/remember-core";
+export { migrationMutationInfo };
+
 export interface ToolContext {
   config: RememberConfig;
 }
@@ -93,23 +97,9 @@ export interface ToolContext {
 /** Store directories read by one call, mapped to the revision in that result. */
 export type ObservedBanks = Record<string, number>;
 
-export interface MutationInfo {
+export interface MutationInfo extends StoreMutationInfo {
   /** Scope of the store the successful tool changed. */
   scope: Scope;
-  /** Store directory that changed. */
-  dir: string;
-  beforeRevision: number;
-  afterRevision: number;
-  /** Fact IDs the tool result says changed. */
-  factIds?: string[];
-  /** Fact lines without a memo ID that the tool result says changed. */
-  factLines?: string[];
-  /** Note relative paths the tool result says changed. */
-  noteRels?: string[];
-  /** Maximum catalogue changes this mutation can account for. */
-  maxChanges: number;
-  /** Expected revision step; default 1, 0 for a migration that does not bump revisions. */
-  revisionStep?: number;
 }
 
 export interface ToolResult {
@@ -561,51 +551,6 @@ export async function snapshotFor(
 }
 
 /** Map the model-facing tools onto the host-agnostic engine. */
-/** Structured mutation information for one successful migration into `target`. */
-export async function migrationMutationInfo(
-  target: string,
-  beforeRevision: number,
-  afterRevision: number,
-): Promise<MutationInfo | undefined> {
-  try {
-    const paths: StorePaths = {
-      scope: "local",
-      dir: target,
-      memoryFile: join(target, "MEMORY.md"),
-      recoveryDir: join(target, "recovery"),
-      notesDir: join(target, "notes"),
-    };
-    const catalogue = await readCatalogueWithEntries(paths);
-    const noteRels = catalogue.notes.map((note) => note.rel);
-    const knownNotes = new Set(noteRels);
-    const factIds: string[] = [];
-    const factLines: string[] = [];
-    for (const entry of catalogue.facts) {
-      const rel = noteReference(entry);
-      if (rel !== null && knownNotes.has(rel)) continue;
-      const id = entryId(entry);
-      if (id !== null) {
-        if (!factIds.includes(id)) factIds.push(id);
-      } else if (!factLines.includes(entry.line)) {
-        factLines.push(entry.line);
-      }
-    }
-    const uniqueNotes = [...new Set(noteRels)];
-    return {
-      scope: "local",
-      dir: target,
-      beforeRevision,
-      afterRevision,
-      ...(factIds.length === 0 ? {} : { factIds }),
-      ...(factLines.length === 0 ? {} : { factLines }),
-      ...(uniqueNotes.length === 0 ? {} : { noteRels: uniqueNotes }),
-      maxChanges: factIds.length + factLines.length + uniqueNotes.length,
-      revisionStep: 0,
-    };
-  } catch {
-    return undefined;
-  }
-}
 
 export function toolSpecs(ctx: ToolContext) {
   /** Resolve stores for one call without changing the session's injected memory. */

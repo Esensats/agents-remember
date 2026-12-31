@@ -269,7 +269,10 @@ export function apply(ctx: any, config: RememberConfig) {
       const baseline = ledger.get(key);
       const baselineGlobal = ledger.global(key);
       const baselineRevisions = baseline?.revisions;
-      if (baseline === null || baselineRevisions === undefined) return;
+      if (baseline === null || baselineRevisions === undefined) {
+        ownMutations.delete(key);
+        return;
+      }
       const [localDir, globalDir] = await Promise.all([
         physicalStoreDir(resolved.stores.local.dir),
         physicalStoreDir(resolved.stores.global.dir),
@@ -284,6 +287,7 @@ export function apply(ctx: any, config: RememberConfig) {
       }
       type ResolvedMutation = { mutation: MutationInfo; bank: string; kind: "local" | "global" | "nested"; rel?: string };
       const resolvedMutations: ResolvedMutation[] = [];
+      const dropped = new Set<MutationInfo>();
       for (const mutation of mutations) {
         const dir = await physicalStoreDir(mutation.dir);
         if (dir === localDir) {
@@ -298,9 +302,17 @@ export function apply(ctx: any, config: RememberConfig) {
         for (const [rel, nestedDir] of nestedDirs) {
           if (nestedDir === dir) { nestedRel = rel; break; }
         }
-        if (nestedRel === undefined) return;
+        if (nestedRel === undefined) {
+          dropped.add(mutation);
+          continue;
+        }
         resolvedMutations.push({ mutation, bank: `nested:${nestedRel}`, kind: "nested", rel: nestedRel });
       }
+      if (dropped.size > 0) {
+        const current = ownMutations.get(key) ?? [];
+        ownMutations.set(key, current.filter((item) => !dropped.has(item)));
+      }
+      if (resolvedMutations.length === 0) return;
       const groups = new Map<string, { kind: "local" | "global" | "nested"; rel?: string; mutations: MutationInfo[] }>();
       for (const item of resolvedMutations) {
         const existing = groups.get(item.bank) ?? {
@@ -317,7 +329,7 @@ export function apply(ctx: any, config: RememberConfig) {
       for (const group of groups.values()) {
         const baseRev = group.kind === "local"
           ? baselineRevisions.local
-          : group.kind === "global" ? baselineRevisions.global : baselineNested[group.rel!];
+          : group.kind === "global" ? baselineRevisions.global : (baselineNested[group.rel!] ?? 0);
         const curRev = group.kind === "local"
           ? currentRevisions.local
           : group.kind === "global" ? currentRevisions.global : currentNested[group.rel!];
@@ -354,8 +366,17 @@ export function apply(ctx: any, config: RememberConfig) {
         if (!deltaFactsNotesUseOnly(globalDelta, globalAllowed)) return;
         if (!groups.has("global") && globalDelta.count > 0) return;
       }
-      if (localDelta.nestedAdded.length + localDelta.nestedRemoved.length > 0) return;
+      if (localDelta.nestedRemoved.length > 0) return;
       const changedNested = new Set<string>();
+      for (const store of localDelta.nestedAdded) {
+        const rel = nestedIdentity(store);
+        const group = groups.get(`nested:${rel}`);
+        if (group === undefined || changedNested.has(rel)) return;
+        changedNested.add(rel);
+        const allowed = accumulateAllowed(group.mutations);
+        const countDelta = Math.abs(store.facts) + Math.abs(store.notes);
+        if (countDelta > allowed.maxChanges) return;
+      }
       for (const change of localDelta.nestedChanged) {
         const rel = nestedIdentity(change.after);
         const group = groups.get(`nested:${rel}`);

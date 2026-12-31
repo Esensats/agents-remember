@@ -630,6 +630,54 @@ describe("injection", () => {
     assert.equal(host.synthetics.length, 1);
   });
 
+  test("out-of-session root and migration target writes do not poison own-write suppression", async () => {
+    const root = await workspace();
+    const other = await workspace();
+    const outside = await workspace();
+    const legacySource = join(outside, "legacy-src");
+    await mkdir(legacySource, { recursive: true });
+    await writeFile(join(legacySource, "pi-remember.json"), '{\n  "version": 1\n}\n');
+    await writeFile(join(legacySource, "MEMORY.md"),
+      "<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy elsewhere fact.\n");
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Session baseline fact." });
+    const [first] = await host.inject();
+    assert.match(first.text, /Session baseline fact\./);
+    assert.equal(host.synthetics.length, 0);
+
+    success(await host.call("memory_write", { root: other, content: "Other workspace fact." }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 0);
+    const outsideTarget = join(outside, "target-memory");
+    assert.match(success(await host.call("memory_migrate", {
+      source: legacySource,
+      target: outsideTarget,
+    })), /Migrated/);
+    assert.equal(existsSync(join(outsideTarget, "MEMORY.md")), true);
+    await host.inject();
+    assert.equal(host.synthetics.length, 0);
+
+    success(await host.call("memory_write", { content: "Session own after outside." }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "out-of-session writes did not poison session own-write advance");
+  });
+
+  test("own root write creating a new nested bank does not echo", async () => {
+    const root = await workspace();
+    const host = fakeHost(root, { globalDir: join(root, "global-memory") });
+    await adapter.setup(host.ctx);
+    await host.call("memory_write", { content: "Main baseline fact." });
+    const [first] = await host.inject();
+    assert.match(first.text, /Main baseline fact\./);
+
+    await mkdir(join(root, "repos", "newbank"), { recursive: true });
+    success(await host.call("memory_write", { root: "repos/newbank", content: "First new bank fact." }));
+    await host.inject();
+    assert.equal(host.synthetics.length, 0, "creating own nested bank does not echo a delta or stale hint");
+    assert.match(success(await host.call("memory_status")), /repos\/newbank — 1 fact/);
+  });
+
   test("own nested-root writes do not echo while foreign nested writes still report", async () => {
     const root = await workspace();
     const globalDir = join(root, "global-memory");

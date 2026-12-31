@@ -1100,6 +1100,47 @@ describe("prompt injection", () => {
     assert.equal(await f.reminder(), "", "overlapping own writes do not echo");
   });
 
+  test("out-of-session root and migration target writes do not poison own-write suppression", async (t) => {
+    const f = await fixture(t);
+    const legacySource = join(f.base, "legacy-src");
+    await writeLegacyStore(legacySource, "Legacy elsewhere fact.", "aaaaaaaa");
+    await f.start();
+    await f.call("memory_init", {});
+    await f.call("memory_write", { content: "Session baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Session baseline fact\./);
+    assert.equal(await f.reminder(), "");
+
+    success(await f.call("memory_write", { root: f.other, content: "Other workspace fact." }));
+    assert.equal(await f.reminder(), "");
+    const outsideTarget = join(f.base, "outside-target", "memory");
+    assert.match(success(await f.call("memory_migrate", {
+      source: legacySource,
+      target: outsideTarget,
+    })), /Migrated/);
+    assert.equal(existsSync(join(outsideTarget, "MEMORY.md")), true);
+    assert.equal(await f.reminder(), "");
+
+    success(await f.call("memory_write", { content: "Session own after outside." }));
+    assert.equal(await f.reminder(), "", "out-of-session writes did not poison session own-write advance");
+    assert.equal((await f.prompt()).remember, base);
+  });
+
+  test("own root write creating a new nested bank does not echo", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_init", {});
+    await f.call("memory_write", { content: "Main baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(await f.reminder(), "");
+
+    await mkdir(join(f.cwd, "repos", "newbank"), { recursive: true });
+    success(await f.call("memory_write", { root: "repos/newbank", content: "First new bank fact." }));
+    assert.equal(await f.reminder(), "", "creating own nested bank does not echo a delta or stale hint");
+    assert.equal((await f.prompt()).remember, base);
+    assert.match(success(await f.call("memory_status", {})), /repos\/newbank — 1 fact/);
+  });
+
   test("own nested-root writes do not echo while foreign nested writes still report", async (t) => {
     let nestedDir = "";
     const f = await fixture(t, {

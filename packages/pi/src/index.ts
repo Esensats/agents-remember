@@ -839,7 +839,11 @@ export default function (pi: ExtensionAPI) {
     const baselineGlobal = ledger.global(key);
     const baselineRevisions = baseline?.revisions;
     const currentRevisions = inputs.state.revisions;
-    if (baseline === null || baselineRevisions === undefined || currentRevisions === undefined) return false;
+    if (baseline === null || baselineRevisions === undefined) {
+      ownMutations = [];
+      return false;
+    }
+    if (currentRevisions === undefined) return false;
     const [localDir, globalDir] = await Promise.all([
       physicalStoreDir(stores.local.dir),
       physicalStoreDir(stores.global.dir),
@@ -850,6 +854,7 @@ export default function (pi: ExtensionAPI) {
     }
     type ResolvedMutation = { mutation: MutationInfo; bank: string; kind: "local" | "global" | "nested"; rel?: string };
     const resolved: ResolvedMutation[] = [];
+    const dropped = new Set<MutationInfo>();
     for (const mutation of ownMutations) {
       const dir = await physicalStoreDir(mutation.dir);
       if (dir === localDir) {
@@ -864,9 +869,14 @@ export default function (pi: ExtensionAPI) {
       for (const [rel, nestedDir] of nestedDirs) {
         if (nestedDir === dir) { nestedRel = rel; break; }
       }
-      if (nestedRel === undefined) return false;
+      if (nestedRel === undefined) {
+        dropped.add(mutation);
+        continue;
+      }
       resolved.push({ mutation, bank: `nested:${nestedRel}`, kind: "nested", rel: nestedRel });
     }
+    if (dropped.size > 0) ownMutations = ownMutations.filter((item) => !dropped.has(item));
+    if (resolved.length === 0) return false;
     if (!isCurrent(baseline, baselineGlobal)) return false;
     const groups = new Map<string, { kind: "local" | "global" | "nested"; rel?: string; mutations: MutationInfo[] }>();
     for (const item of resolved) {
@@ -884,7 +894,7 @@ export default function (pi: ExtensionAPI) {
     for (const group of groups.values()) {
       const baseRev = group.kind === "local"
         ? baselineRevisions.local
-        : group.kind === "global" ? baselineRevisions.global : baselineNested[group.rel!];
+        : group.kind === "global" ? baselineRevisions.global : (baselineNested[group.rel!] ?? 0);
       const curRev = group.kind === "local"
         ? currentRevisions.local
         : group.kind === "global" ? currentRevisions.global : currentNested[group.rel!];
@@ -920,8 +930,17 @@ export default function (pi: ExtensionAPI) {
       if (!deltaFactsNotesUseOnly(globalDelta, globalAllowed)) return false;
       if (!groups.has("global") && globalDelta.count > 0) return false;
     }
-    if (localDelta.nestedAdded.length + localDelta.nestedRemoved.length > 0) return false;
+    if (localDelta.nestedRemoved.length > 0) return false;
     const changedNested = new Set<string>();
+    for (const store of localDelta.nestedAdded) {
+      const rel = nestedIdentity(store);
+      const group = groups.get(`nested:${rel}`);
+      if (group === undefined || changedNested.has(rel)) return false;
+      changedNested.add(rel);
+      const allowed = accumulateAllowed(group.mutations);
+      const countDelta = Math.abs(store.facts) + Math.abs(store.notes);
+      if (countDelta > allowed.maxChanges) return false;
+    }
     for (const change of localDelta.nestedChanged) {
       const rel = nestedIdentity(change.after);
       const group = groups.get(`nested:${rel}`);

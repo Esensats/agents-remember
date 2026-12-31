@@ -683,6 +683,68 @@ export async function readCatalogueWithEntries(store: StorePaths): Promise<Catal
   };
 }
 
+/** Structured catalogue identities changed by one own mutation. */
+export interface StoreMutationInfo {
+  /** Store directory that changed. */
+  dir: string;
+  beforeRevision: number;
+  afterRevision: number;
+  /** Fact IDs the tool result says changed. */
+  factIds?: string[];
+  /** Fact lines without a memo ID that the tool result says changed. */
+  factLines?: string[];
+  /** Note relative paths the tool result says changed. */
+  noteRels?: string[];
+  /** Maximum catalogue changes this mutation can account for. */
+  maxChanges: number;
+  /** Expected revision step; default 1, 0 for a migration that does not bump revisions. */
+  revisionStep?: number;
+}
+
+/** Structured mutation information for one successful migration into `target`. */
+export async function migrationMutationInfo(
+  target: string,
+  beforeRevision: number,
+  afterRevision: number,
+): Promise<StoreMutationInfo | undefined> {
+  try {
+    const paths: StorePaths = {
+      scope: "local",
+      dir: target,
+      memoryFile: join(target, "MEMORY.md"),
+      recoveryDir: join(target, "recovery"),
+      notesDir: join(target, "notes"),
+    };
+    const catalogue = await readCatalogueWithEntries(paths);
+    const noteRels = [...new Set(catalogue.notes.map((note) => note.rel))];
+    const knownNotes = new Set(noteRels);
+    const factIds: string[] = [];
+    const factLines: string[] = [];
+    for (const entry of catalogue.facts) {
+      const rel = noteReference(entry);
+      if (rel !== null && knownNotes.has(rel)) continue;
+      const id = entryId(entry);
+      if (id !== null) {
+        if (!factIds.includes(id)) factIds.push(id);
+      } else if (!factLines.includes(entry.line)) {
+        factLines.push(entry.line);
+      }
+    }
+    return {
+      dir: target,
+      beforeRevision,
+      afterRevision,
+      ...(factIds.length === 0 ? {} : { factIds }),
+      ...(factLines.length === 0 ? {} : { factLines }),
+      ...(noteRels.length === 0 ? {} : { noteRels }),
+      maxChanges: factIds.length + factLines.length + noteRels.length,
+      revisionStep: 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface StoreSnapshot {
   revision: number;
   /** Catalogue text, facts and derived notes, read consistently with revision. */

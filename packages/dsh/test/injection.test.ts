@@ -396,6 +396,49 @@ test("DSH an indeterminate global read ignores invalid notes but uses coarse fal
   assert.doesNotMatch(messageText(changed.messages[0]), /\+ Global fact|\- Global fact/);
 });
 
+test("DSH out-of-session root and migration target writes do not poison own-write suppression", async () => {
+  const root = await workspace();
+  const other = await workspace();
+  const outside = await workspace();
+  const legacySource = join(outside, "legacy-src");
+  await mkdir(legacySource, { recursive: true });
+  await writeFile(join(legacySource, "pi-remember.json"), '{\n  "version": 1\n}\n');
+  await writeFile(join(legacySource, "MEMORY.md"),
+    "<!-- 2026-10-20T10:00:00Z [aaaaaaaa] -->\nLegacy elsewhere fact.\n");
+  const h = mounted(root);
+  await h.call("memory_write", { content: "Session baseline fact." });
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /Session baseline fact\./);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await h.call("memory_write", { root: other, content: "Other workspace fact." });
+  assert.equal((await h.step()).messages.length, 0);
+  const outsideTarget = join(outside, "target-memory");
+  const report = await h.call("memory_migrate", { source: legacySource, target: outsideTarget });
+  assert.match(report.text, /Migrated/);
+  assert.equal(existsSync(join(outsideTarget, "MEMORY.md")), true);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await h.call("memory_write", { content: "Session own after outside." });
+  assert.equal((await h.step()).messages.length, 0, "out-of-session writes did not poison session own-write advance");
+});
+
+test("DSH own root write creating a new nested bank does not echo", async () => {
+  const root = await workspace();
+  const h = mounted(root, { nested: true });
+  await h.call("memory_write", { content: "Main baseline fact." });
+  const first = await h.step();
+  assert.match(messageText(first.messages[0]), /Main baseline fact\./);
+  h.remember(first.messages[0]);
+  assert.equal((await h.step()).messages.length, 0);
+
+  await mkdir(join(root, "repos", "newbank"), { recursive: true });
+  await h.call("memory_write", { root: "repos/newbank", content: "First new bank fact." });
+  assert.equal((await h.step()).messages.length, 0, "creating own nested bank does not echo a delta or stale hint");
+  assert.match((await h.call("memory_status")).text, /repos\/newbank — 1 fact/);
+});
+
 test("DSH own nested-root writes do not echo while foreign nested writes still report", async () => {
   const root = await workspace();
   const nestedDir = join(root, "repos", "petri", ".agents", "memory");
