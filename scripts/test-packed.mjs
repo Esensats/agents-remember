@@ -56,27 +56,15 @@ execFileSync(process.execPath, ["--test", join(root, "packages/opencode/test/ada
   stdio: "inherit",
 });
 // The DSH bundle needs its host packages, which DSH supplies at runtime rather
-// than through the package. Link the host copy the workspace already resolves,
-// but only when its dsh-commands exposes the ./brand subpath the bundle imports.
+// than through the package. Link the host copy the workspace already resolves.
 const hostSource = join(root, "node_modules", "@deepseek-ai");
-let hostBrandExport = false;
 if (existsSync(hostSource)) {
-  try {
-    const manifest = JSON.parse(await readFile(join(hostSource, "dsh-commands", "package.json"), "utf8"));
-    hostBrandExport = manifest.exports?.["./brand"] !== undefined;
-  } catch {
-    hostBrandExport = false;
-  }
-}
-if (existsSync(hostSource) && hostBrandExport) {
   await symlink(hostSource, join(isolated, "node_modules", "@deepseek-ai"), "dir");
   execFileSync(process.execPath, [join(root, "scripts/smoke.mjs")], {
     cwd: isolated,
     env: { ...process.env, REMEMBER_TEST_PACKAGE_ROOT: isolated },
     stdio: "inherit",
   });
-} else if (existsSync(hostSource)) {
-  console.warn("Skipped DSH packed smoke: host @deepseek-ai/dsh-commands does not export ./brand");
 } else {
   console.warn("Skipped DSH packed smoke: no @deepseek-ai host packages in the workspace");
 }
