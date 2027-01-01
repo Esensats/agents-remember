@@ -95,9 +95,12 @@ never moves the baseline, so once a host has appended a block it calls
 from: the next `delta()` then names only newer changes, and a block the host
 could not deliver is rendered again. `advanceGlobal()` moves only the global
 baseline for a full global read; `get()` and `global()` expose the baselines so
-adapters can verify a guarded own-write advance. Only `freeze()`, `advance()`
-and `advanceGlobal()` move a baseline; `maxChars` can override the ledger budget
-for one call. `captureState()` and `stateFromCatalogue()` build the diffable state from
+adapters can verify a guarded own-write advance. `freeze()`, `advance()`,
+`advanceGlobal()` and `adoptSnapshotRevisions()` move a baseline;
+`exportBaseline()` and `restoreBaseline()` serialize and restore the exact
+baseline (frozen head text, advanced state, original `snapshotAt`, and global
+text/state/parseability) for reload/resume; `maxChars` can override the ledger
+budget for one call. `captureState()` and `stateFromCatalogue()` build the diffable state from
 a catalogue that is already read, with optional `SnapshotRevisions`
 (`local`, `global`, and nested bank revisions) captured alongside the data.
 `SnapshotLedger.snapshotAt(session)` returns the revisions captured at

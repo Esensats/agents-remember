@@ -801,3 +801,97 @@ test("ledger: advance keeps the nested inventory when another change lands durin
   };
   assert.equal(formatDelta(diffStates(ledger.get("session")!, complete), { maxChars: 900 }), "");
 });
+
+test("ledger: baseline export/restore round-trips exact state, snapshotAt and global semantics", () => {
+  const ledger = new SnapshotLedger({ maxChars: 900 });
+  const snapshotAt = { local: 2, global: 1, nested: { "repos/a": 3 } };
+  const base = stateFromCatalogue({
+    text: "",
+    facts: [{ meta: "<!-- 2026-11-01T10:00Z [aaaaaaaa] -->", line: "base fact" }],
+    notes: [],
+  }, undefined, snapshotAt);
+  const baseGlobal = {
+    facts: [{ line: "global without identity" }],
+    notes: [],
+    nested: [],
+  };
+  ledger.freeze("session", base, "frozen head bytes", {
+    globalText: "global without identity\n",
+    globalState: baseGlobal,
+  });
+
+  const advancedGlobal = {
+    facts: [{ line: "global advanced" }],
+    notes: [],
+    nested: [],
+    invalidNotes: ["notes/broken.md"],
+    notesIncomplete: true,
+  };
+  const advanced = {
+    facts: [
+      { meta: "<!-- 2026-11-01T10:00Z [aaaaaaaa] -->", line: "base fact" },
+      { meta: "<!-- 2026-11-01T10:01Z [bbbbbbbb] -->", line: "own fact" },
+    ],
+    notes: [],
+    nested: [{ rel: "repos/a", facts: 2, notes: 0 }],
+    revisions: { local: 4, global: 3, nested: { "repos/a": 1 } },
+  };
+  // State-only advance keeps globalText while making the baseline parseable and
+  // adding indeterminate flags; freeze-reconstruction would lose both.
+  ledger.advance("session", advanced, { globalState: advancedGlobal });
+
+  const exported = ledger.exportBaseline("session");
+  assert.ok(exported);
+  assert.equal(exported.text, "frozen head bytes");
+  assert.deepEqual(exported.snapshotAt, snapshotAt, "original frozen-head revision is preserved");
+  assert.deepEqual(exported.state, advanced);
+  assert.equal(exported.globalText, "global without identity\n");
+  assert.deepEqual(exported.globalState, advancedGlobal);
+  assert.equal(exported.globalParseable, true);
+
+  const serialized = JSON.parse(JSON.stringify(exported));
+  const restored = new SnapshotLedger({ maxChars: 900 });
+  assert.equal(restored.restoreBaseline("session", serialized), true);
+  assert.deepEqual(restored.exportBaseline("session"), exported);
+  assert.equal(restored.text("session"), "frozen head bytes");
+  assert.deepEqual(restored.snapshotAt("session"), snapshotAt);
+  assert.deepEqual(restored.get("session"), advanced);
+  assert.deepEqual(restored.global("session"), advancedGlobal);
+  assert.equal(restored.delta("session", advanced, {
+    globalText: "global without identity\n",
+    globalState: advancedGlobal,
+  }), ledger.delta("session", advanced, {
+    globalText: "global without identity\n",
+    globalState: advancedGlobal,
+  }), "the restored baseline renders the same delta as the original");
+  assert.equal(restored.delta("session", advanced, {
+    globalState: advancedGlobal,
+  }), "", "the restored baseline reports no change for matching global state");
+
+  // Mutating the exported object cannot affect the restored ledger.
+  exported.state.facts[0].line = "mutated";
+  exported.globalState!.facts[0].line = "mutated";
+  assert.equal(restored.get("session")!.facts[0].line, "base fact");
+  assert.equal(restored.global("session")!.facts[0].line, "global advanced");
+});
+
+test("ledger: restoreBaseline preserves missing legacy fields and adoption updates only snapshotAt", () => {
+  const ledger = new SnapshotLedger();
+  const legacyState = stateFromCatalogue({ text: "", facts: [{ line: "legacy fact" }], notes: [] });
+  ledger.restoreBaseline("legacy", {
+    state: legacyState,
+    text: "legacy head",
+    globalText: "legacy global without identity\n",
+  });
+  const restored = ledger.exportBaseline("legacy");
+  assert.ok(restored);
+  assert.equal(restored.snapshotAt, undefined, "restore does not invent frozen-head revisions");
+  assert.equal(restored.globalParseable, false, "legacy no-ID global text stays unparseable");
+  assert.deepEqual(restored.globalState?.facts.map((entry) => entry.line), ["legacy global without identity"]);
+
+  const adopted = { local: 5, global: 2, nested: { "repos/a": 1 } };
+  assert.equal(ledger.adoptSnapshotRevisions("legacy", adopted), true);
+  assert.deepEqual(ledger.exportBaseline("legacy")!.snapshotAt, adopted);
+  assert.equal(ledger.adoptSnapshotRevisions("legacy", { local: 9, global: 9 }), false);
+  assert.deepEqual(ledger.snapshotAt("legacy"), adopted);
+});

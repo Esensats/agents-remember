@@ -156,28 +156,31 @@ empty store.
 Reloads, resumes, forks, and restarts with `--continue` or `--session` restore
 the frozen section and its diff baseline from the newest `remember-frozen`
 custom entry on the active session branch, provided it comes after the latest
-compaction entry. The entry is appended once when a session first freezes real
-content (up to 512 KiB; a larger snapshot stays in memory only) and is never
-rewritten by writes or reminders. After resume the section stays byte-identical
-and only changes since that baseline travel in the tail; the stored entry
-remains the freeze baseline. Tail reminders are not persisted, so a change
-already announced in the tail is announced again after resume. If the entry is
-missing (for example in sessions from 0.5.2 or earlier), corrupt, oversized,
-recorded for another working directory, older than a compaction, Pi's projected
-`remember` section differs from its stored text (accounting for Pi's
-`<remember>` wrapper), or the projected section cannot be checked, the adapter
-falls back to a fresh freeze and appends a new entry. A compaction forgets the
-old baseline; the next prompt's `before_agent_start` then freezes and appends a
-new entry that later resumes use.
+compaction entry. Version 2 entries carry the exact serializable baseline DTO
+(frozen head text, advanced baseline state, original `snapshotAt`, and global
+text/state/parseability); legacy version 1 entries still restore. After the
+initial freeze, the advanced baseline is persisted after every baseline move
+(own-write advance, delivered-delta advance, full-global-read advance, and
+revision adoption), with a 512 KiB cap and serialized dedupe. After resume the
+section stays byte-identical and only changes since that baseline travel in the
+tail; changes already delivered or caused by this session do not return, while
+changes from other sessions, harnesses, or manual edits still report. If the
+entry is missing (for example in sessions from 0.5.2 or earlier), corrupt,
+oversized, recorded for another working directory, older than a compaction,
+Pi's projected `remember` section differs from its stored text (accounting for
+Pi's `<remember>` wrapper), or the projected section cannot be checked, the
+adapter falls back to a fresh freeze and appends a new entry. A compaction
+forgets the old baseline; the next prompt's `before_agent_start` then freezes
+and appends a new entry that later resumes use.
 
 The frozen snapshot text and its diff state, including memory facts and note
 titles, are stored in that custom session entry and therefore in the session
 JSONL file as well as in the memory store. Session suppression is persisted
 separately in a small `remember-suppression` custom entry (newest matching the
 active workspace): nested-bank notices already delivered or banks already read,
-the migration offer, and read revision acknowledgements survive reload, resume,
-and compaction, so a touch after a reload does not ask again about a covered
-bank. Compaction still takes a fresh snapshot baseline. Custom entries do not
+the migration offer, and revision acknowledgements from reads, delivered tails,
+and own-write advances survive reload, resume, and compaction, so a touch after
+a reload does not ask again about a covered bank or settle a revision twice. Compaction still takes a fresh snapshot baseline. Custom entries do not
 enter model context. Keep session files private as you would the memory stores.
 
 Child workspaces that keep a bank of their own (`repos/<name>/.agents/memory`)
