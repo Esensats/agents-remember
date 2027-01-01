@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.4
+
+### Fixed
+
+- Persist the exact advanced snapshot baseline and acknowledgements across
+  `/reload`, resume, and restart. Core exposes serializable baseline
+  export/restore (frozen head text, advanced state, original `snapshotAt`, and
+  global baseline text/state/parseability); Pi stores it in `remember-frozen` v2
+  entries with backwards-compatible v1 parsing, persists after initial freeze,
+  own-write advance, delivered delta, full global read, and revision adoption,
+  and saves acknowledged revisions after own-write advances. Reloading no longer
+  echoes own writes or returns stale revision hints.
+
 ## 0.6.3
 
 ### Fixed
