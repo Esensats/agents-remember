@@ -1779,10 +1779,13 @@ describe("session resume", () => {
     assert.equal(f.appends.length, 1);
     assert.equal(f.appends[0].customType, "remember-frozen");
     const data = f.appends[0].data as Record<string, unknown>;
-    assert.equal(data.v, 1);
+    assert.equal(data.v, 2);
     assert.equal(data.cwd, f.cwd);
     assert.equal(data.text, base);
-    assert.equal(typeof data.globalText, "string");
+    const baseline = data.baseline as Record<string, unknown>;
+    assert.equal(baseline.text, base);
+    assert.equal(typeof baseline.globalText, "string");
+    assert.equal(typeof baseline.globalState, "object");
     // Pi's buildSystemPromptSections wraps each named section in matching tags
     // before persisting it in the session's system message.
     f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
@@ -1816,8 +1819,13 @@ describe("session resume", () => {
     assert.match(reminder, /Fresh fact after resume\./);
     assert.doesNotMatch(reminder, /Baseline fact before resume\./);
     assert.equal(await f.reminder(), "", "the tail delta is delivered once");
-    assert.equal(f.appends.length, 1, "advancing the baseline does not append");
-    assert.equal(JSON.stringify(f.appends[0].data), stored, "stored entry stays the freeze baseline");
+    const frozen = f.appends.filter((entry) => entry.customType === "remember-frozen");
+    assert.equal(frozen.length, 2, "advancing the delivered baseline persists it");
+    assert.equal(JSON.stringify(frozen[0].data), stored, "the earlier freeze entry stays unchanged");
+    const advanced = frozen[1].data as { v: number; baseline: { state: { facts: { line: string }[] } } };
+    assert.equal(advanced.v, 2);
+    assert.ok(advanced.baseline.state.facts.some((fact) => /Fresh fact after resume\./.test(fact.line)),
+      "the persisted baseline is the advanced state");
   });
 
   test("a legacy session without a frozen entry freezes fresh and appends one", async (t) => {
@@ -1846,19 +1854,21 @@ describe("session resume", () => {
     assert.equal(f.appends.length, 0);
   });
 
-  test("repeated prompts and writes do not append another frozen entry", async (t) => {
+  test("an own write persists its advanced baseline while repeated prompts dedupe", async (t) => {
     const f = await fixture(t);
+    const frozen = () => f.appends.filter((entry) => entry.customType === "remember-frozen");
     await f.start();
     await f.call("memory_write", { content: "Only frozen fact." });
     const base = (await f.prompt()).remember;
-    assert.equal(f.appends.length, 1);
+    assert.equal(frozen().length, 1);
     await f.prompt();
-    assert.equal(f.appends.length, 1);
+    assert.equal(frozen().length, 1);
     await f.call("memory_write", { content: "Later fact." });
+    assert.equal(frozen().length, 2, "own-write advance persists the baseline");
     await f.prompt();
     assert.equal((await f.prompt()).remember, base);
     await f.reminder();
-    assert.equal(f.appends.length, 1);
+    assert.equal(frozen().length, 2, "repeated prompts and delivery dedupe the same baseline");
   });
 
   test("compaction appends one new frozen entry and ignores the old one on restore", async (t) => {
@@ -1879,7 +1889,8 @@ describe("session resume", () => {
     assert.notEqual(second, first, "compaction takes a fresh baseline");
     assert.match(second, /Fact before compaction\./);
     assert.match(second, /Fact after compaction\./);
-    assert.equal(f.appends.length, 2, "the new freeze appends exactly one entry");
+    const frozenAfterCompact = f.appends.filter((entry) => entry.customType === "remember-frozen");
+    assert.equal(frozenAfterCompact.length, 3, "the new freeze appends exactly one entry after the pre-compaction advance");
     assert.equal(await f.reminder(), "", "a fresh freeze has no tail delta");
 
     // The new entry after the compaction is the one a later resume restores.
@@ -1887,7 +1898,7 @@ describe("session resume", () => {
     await f.shutdown();
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, second);
-    assert.equal(f.appends.length, 2);
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, 3);
   });
 
   test("a resumed session tails a global-memory change from the stored baseline", async (t) => {
@@ -1897,7 +1908,7 @@ describe("session resume", () => {
     const base = (await f.prompt()).remember ?? "";
     assert.equal(f.appends.length, 1);
     const data = f.appends[0].data as Record<string, unknown>;
-    assert.match(String(data.globalText), /Global baseline fact\./);
+    assert.match(String((data.baseline as Record<string, unknown>).globalText), /Global baseline fact\./);
     f.addSystemMessage({ remember: base });
 
     await f.externalWrite("Global changed fact.", "global");
@@ -1908,7 +1919,7 @@ describe("session resume", () => {
     assert.match(reminder, /\+ \[[a-f0-9]{8}\] Global changed fact\./);
     assert.doesNotMatch(reminder, /global memory changed/);
     assert.equal(await f.reminder(), "");
-    assert.equal(f.appends.length, 1);
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, 2);
   });
 
   test("a mismatched cwd, corrupt payload, or changed head falls back to a fresh freeze", async (t) => {
@@ -1930,9 +1941,13 @@ describe("session resume", () => {
 
     // Corrupt state shape.
     const validAgain = f.appends[1].data as Record<string, unknown>;
+    const validAgainBaseline = validAgain.baseline as Record<string, unknown>;
     await f.shutdown();
     f.session.branch.length = 0;
-    f.session.branch.push(frozenEntry({ ...validAgain, state: { facts: "broken", notes: [], nested: [] } }, "custom-corrupt"));
+    f.session.branch.push(frozenEntry({
+      ...validAgain,
+      baseline: { ...validAgainBaseline, state: { facts: "broken", notes: [], nested: [] } },
+    }, "custom-corrupt"));
     f.addSystemMessage({ remember: base });
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
@@ -1950,23 +1965,25 @@ describe("session resume", () => {
 
     // A nested state entry with a non-string rawRel is malformed input.
     const validFourth = f.appends[3].data as Record<string, unknown>;
-    const badRawRelState = structuredClone(validFourth.state) as { nested: Record<string, unknown>[] };
+    const validFourthBaseline = validFourth.baseline as Record<string, unknown>;
+    const badRawRelBaseline = structuredClone(validFourthBaseline);
+    const badRawRelState = badRawRelBaseline.state as { nested: Record<string, unknown>[] };
     badRawRelState.nested = [{ rel: "a (/work/a)", rawRel: 5, facts: 1, notes: 0 }];
     await f.shutdown();
     f.session.branch.length = 0;
-    f.session.branch.push(frozenEntry({ ...validFourth, state: badRawRelState }, "custom-bad-rawrel"));
+    f.session.branch.push(frozenEntry({ ...validFourth, baseline: badRawRelBaseline }, "custom-bad-rawrel"));
     f.addSystemMessage({ remember: base });
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
     assert.equal(f.appends.length, 5, "non-string rawRel triggers a new freeze");
   });
 
-  test("a tail-announced change is announced again after resume", async (t) => {
+  test("a delivered tail advance persists so resume does not repeat it", async (t) => {
     const f = await fixture(t);
     await f.start();
     await f.call("memory_write", { content: "Baseline before tail." });
     const base = (await f.prompt()).remember ?? "";
-    assert.equal(f.appends.length, 1);
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, 1);
     f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
 
     await f.externalWrite("Tail-only change.");
@@ -1974,15 +1991,21 @@ describe("session resume", () => {
     const delivered = await f.reminder();
     assert.match(delivered, /Tail-only change\./);
     assert.equal(await f.reminder(), "", "the first session delivers the tail once");
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, 2,
+      "delivering the delta persists the advanced baseline");
 
     await f.shutdown();
     await f.start({ reason: "resume" });
     assert.equal((await f.prompt()).remember, base);
-    assert.equal(f.appends.length, 1);
-    const again = await f.reminder();
-    assert.match(again, /Tail-only change\./, "tail blocks are not persisted");
-    assert.doesNotMatch(again, /Baseline before tail\./);
-    assert.equal(await f.reminder(), "");
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, 2,
+      "restore does not append another baseline");
+    assert.equal(await f.reminder(), "", "the delivered tail does not repeat after resume");
+
+    await f.externalWrite("After reload change.");
+    await f.prompt();
+    const later = await f.reminder();
+    assert.match(later, /After reload change\./);
+    assert.doesNotMatch(later, /Tail-only change\./);
   });
 
   test("rejects an oversized stored entry", async (t) => {
@@ -1992,12 +2015,16 @@ describe("session resume", () => {
     const base = (await f.prompt()).remember ?? "";
     assert.equal(f.appends.length, 1);
     const valid = f.appends[0].data as Record<string, unknown>;
-    const state = valid.state as { facts: Record<string, unknown>[]; notes: unknown[]; nested: unknown[] };
+    const baseline = valid.baseline as Record<string, unknown>;
+    const state = baseline.state as { facts: Record<string, unknown>[]; notes: unknown[]; nested: unknown[] };
     const oversized = {
       ...valid,
-      state: {
-        ...state,
-        facts: [...state.facts, { line: "x".repeat(512 * 1024) }],
+      baseline: {
+        ...baseline,
+        state: {
+          ...state,
+          facts: [...state.facts, { line: "x".repeat(512 * 1024) }],
+        },
       },
     };
 
@@ -2864,8 +2891,17 @@ describe("stale hints: budgets, multiple banks, reads, malformed revisions, lega
     await f.call("memory_write", { content: "Legacy resume baseline." });
     const base = (await f.prompt()).remember ?? "";
     assert.equal(f.appends.length, 1);
-    const data = structuredClone(f.appends[0].data) as {
-      v: number; cwd: string; text: string; state: Record<string, unknown>; globalText: string;
+    const current = f.appends[0].data as {
+      cwd: string; text: string; baseline: {
+        state: Record<string, unknown>; globalText: string;
+      };
+    };
+    const data = {
+      v: 1,
+      cwd: current.cwd,
+      text: current.text,
+      state: structuredClone(current.baseline.state),
+      globalText: current.baseline.globalText,
     };
     delete data.state.revisions;
     await f.shutdown();
@@ -2888,6 +2924,181 @@ describe("stale hints: budgets, multiple banks, reads, malformed revisions, lega
     const reminder = await f.reminder();
     assert.match(reminder, /local: memory revision 2 \(snapshot at 1\)/);
     assert.match(reminder, /After legacy resume\./);
+  });
+
+  test("an own local write does not echo or hint after reload", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Reload local baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Reload local baseline fact\./);
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    success(await f.call("memory_write", { content: "Reload own local fact." }));
+    assert.equal(await f.reminder(), "", "own local write is suppressed before reload");
+    await f.shutdown();
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "own local write and stale hint do not return after reload");
+
+    await f.externalWrite("Reload foreign local fact.");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /Reload foreign local fact\./);
+    assert.doesNotMatch(reminder, /Reload own local fact\./);
+  });
+
+  test("an own global write does not echo or hint after reload", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { scope: "global", content: "Reload global baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Reload global baseline fact\./);
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    success(await f.call("memory_write", { scope: "global", content: "Reload own global fact." }));
+    assert.equal(await f.reminder(), "", "own global write is suppressed before reload");
+    await f.shutdown();
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "own global write and stale hint do not return after reload");
+
+    await f.externalWrite("Reload foreign global fact.", "global");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /Reload foreign global fact\./);
+    assert.doesNotMatch(reminder, /Reload own global fact\./);
+    assert.doesNotMatch(reminder, /global memory changed/);
+  });
+
+  test("an own nested write does not echo or hint after reload", async (t) => {
+    let nestedDir = "";
+    const f = await fixture(t, {
+      before: async ({ cwd }) => {
+        nestedDir = await writeNestedBank(cwd, "repos/petri", ["Reload nested baseline fact."]);
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Reload parent baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /repos\/petri/);
+    assert.equal(await f.reminder(), "");
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    success(await f.call("memory_write", { root: "repos/petri", content: "Reload own nested fact." }));
+    assert.equal(await f.reminder(), "", "own nested write is suppressed before reload");
+    await f.shutdown();
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "own nested write and nested hint do not return after reload");
+
+    const core = await import("@seangle/remember-core");
+    core.invalidateNestedScan();
+    await core.appendEntry(storePaths("local", nestedDir), "Reload foreign nested fact.");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /~ nested repos\/petri.*3 facts, 0 notes/);
+    assert.match(reminder, /nested repos\/petri: memory revision 2 \(snapshot at 0\)/);
+    assert.doesNotMatch(reminder, /Reload own nested fact\./);
+  });
+
+  test("a full global read advances and persists the baseline across reload", async (t) => {
+    const f = await fixture(t, {
+      before: async ({ globalDir }) => {
+        await mkdir(globalDir, { recursive: true });
+        await writeFile(join(globalDir, "remember.json"), '{"version":1}\n');
+        await writeFile(join(globalDir, "MEMORY.md"), "Legacy global alpha without id.\n");
+      },
+    });
+    await f.start();
+    await f.call("memory_write", { content: "Local baseline beside legacy global." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.match(base, /Legacy global alpha without id\./);
+    assert.equal(await f.reminder(), "");
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    const globalFile = join(f.globalDir, "MEMORY.md");
+    await writeFile(globalFile, "Legacy global beta without id.\n");
+    success(await f.call("memory_read", { scope: "global" }));
+    assert.equal(await f.reminder(), "", "full global read clears the pending global change");
+
+    await f.shutdown();
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "full global read baseline and acknowledgement survive reload");
+
+    await writeFile(globalFile, "Legacy global gamma without id.\n");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /global memory changed/, "later global changes still report after reload");
+  });
+
+  test("a concurrent foreign write is still reported after reload", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Concurrent reload baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    assert.equal(await f.reminder(), "");
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+
+    const gate = gateSnapshotRevisionRead(t, join(memoryDir(f.cwd), ".revision"), 1);
+    const ownWrite = f.call("memory_write", { content: "Own concurrent reload fact." });
+    await gate.paused;
+    await f.externalWrite("Foreign concurrent reload fact.");
+    gate.release();
+    await ownWrite;
+
+    await f.shutdown();
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    const reminder = await f.reminder();
+    assert.match(reminder, /Own concurrent reload fact\./);
+    assert.match(reminder, /Foreign concurrent reload fact\./);
+    assert.match(reminder, /local: memory revision 3 \(snapshot at 1\)/);
+    assert.equal(await f.reminder(), "");
+  });
+
+  test("a legacy v1 frozen entry restores its baseline without re-freezing", async (t) => {
+    const f = await fixture(t);
+    await f.start();
+    await f.call("memory_write", { content: "Legacy v1 baseline fact." });
+    const base = (await f.prompt()).remember ?? "";
+    const current = f.appends.find((entry) => entry.customType === "remember-frozen")!.data as {
+      cwd: string;
+      text: string;
+      baseline: { state: Record<string, unknown>; globalText: string };
+    };
+    const legacy = {
+      v: 1,
+      cwd: current.cwd,
+      text: current.text,
+      state: structuredClone(current.baseline.state),
+      globalText: current.baseline.globalText,
+    };
+    const frozenBefore = f.appends.filter((entry) => entry.customType === "remember-frozen").length;
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.shutdown();
+    f.session.branch.length = 0;
+    f.session.branch.push({
+      type: "custom",
+      customType: "remember-frozen",
+      data: legacy,
+      id: "legacy-v1",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+    });
+    f.addSystemMessage({ remember: `<remember>\n${base}\n</remember>` });
+    await f.start({ reason: "reload" });
+    assert.equal((await f.prompt()).remember, base);
+    assert.equal(await f.reminder(), "", "legacy v1 restore emits no immediate reminder");
+    assert.equal(f.appends.filter((entry) => entry.customType === "remember-frozen").length, frozenBefore,
+      "legacy v1 baseline restores without a fresh freeze");
+
+    await f.externalWrite("Foreign after legacy v1 restore.");
+    await f.prompt();
+    const reminder = await f.reminder();
+    assert.match(reminder, /Foreign after legacy v1 restore\./);
+    assert.doesNotMatch(reminder, /Legacy v1 baseline fact\./);
   });
 });
 

@@ -198,6 +198,19 @@ function copyRevisions(revisions: SnapshotRevisions | undefined): SnapshotRevisi
   };
 }
 
+/** Copy a snapshot state so an exported baseline is detached from live values. */
+function cloneSnapshotState(state: SnapshotState): SnapshotState {
+  return {
+    facts: state.facts.map((entry) => ({ ...entry })),
+    notes: state.notes.map((note) => ({ ...note })),
+    nested: state.nested.map((store) => ({ ...store })),
+    ...(state.invalidNotes === undefined ? {} : { invalidNotes: [...state.invalidNotes] }),
+    ...(state.notesIncomplete === undefined ? {} : { notesIncomplete: state.notesIncomplete }),
+    ...(state.nestedTruncated === undefined ? {} : { nestedTruncated: state.nestedTruncated }),
+    ...(state.revisions === undefined ? {} : { revisions: copyRevisions(state.revisions) }),
+  };
+}
+
 /** Formatting-insensitive fact text: indentation and repeated whitespace are not edits. */
 function comparableLine(line: string): string {
   return normalizeFact(line);
@@ -802,11 +815,12 @@ export interface LedgerOptions {
   maxChars?: number;
 }
 
-interface Frozen {
+/** Exact serializable state of one session baseline, exported and restored as-is. */
+export interface SnapshotBaseline {
   state: SnapshotState;
   /** Revisions of the frozen head; `advance` does not move this. */
   snapshotAt?: SnapshotRevisions;
-  /** Text of the snapshot rendered from `state`, so the host can compare bytes. */
+  /** Frozen snapshot text, so the host can compare bytes after reload. */
   text?: string;
   /** Global catalogue at the baseline, for fallback and persistence compatibility. */
   globalText?: string;
@@ -817,6 +831,8 @@ interface Frozen {
   /** False when the baseline global text had no parseable entry identity. */
   globalParseable?: boolean;
 }
+
+type Frozen = SnapshotBaseline;
 
 type FreezeGlobal = string | GlobalStateInput | undefined;
 
@@ -871,6 +887,72 @@ export class SnapshotLedger {
   /** The frozen state of a session, if it has one. */
   get(session: string): SnapshotState | null {
     return this.#frozen.get(session)?.state ?? null;
+  }
+
+  /**
+   * Exact serializable baseline for persistence across reload/resume. Preserves
+   * frozen head text, advanced baseline state, original `snapshotAt`, and all
+   * global baseline fields including indeterminate/unparseable state.
+   */
+  exportBaseline(session: string): SnapshotBaseline | null {
+    const frozen = this.#frozen.get(session);
+    if (frozen === undefined) return null;
+    return {
+      state: cloneSnapshotState(frozen.state),
+      ...(frozen.snapshotAt === undefined ? {} : { snapshotAt: copyRevisions(frozen.snapshotAt) }),
+      ...(frozen.text === undefined ? {} : { text: frozen.text }),
+      ...(frozen.globalText === undefined ? {} : { globalText: frozen.globalText }),
+      ...(frozen.globalKey === undefined ? {} : { globalKey: frozen.globalKey }),
+      ...(frozen.globalState === undefined ? {} : { globalState: cloneSnapshotState(frozen.globalState) }),
+      ...(frozen.globalParseable === undefined ? {} : { globalParseable: frozen.globalParseable }),
+    };
+  }
+
+  /**
+   * Restore an exported baseline exactly, without reconstructing it through
+   * `freeze` (which would reset `snapshotAt` and reparse global semantics).
+   * Missing global fields are filled from the supplied text/state, which keeps
+   * legacy entries without captured parseability readable.
+   */
+  restoreBaseline(session: string, baseline: SnapshotBaseline): boolean {
+    const state = cloneSnapshotState(baseline.state);
+    const snapshotAt = copyRevisions(baseline.snapshotAt);
+    const providedGlobalState = baseline.globalState === undefined
+      ? undefined
+      : cloneSnapshotState(baseline.globalState);
+    const hasGlobal = baseline.globalText !== undefined || providedGlobalState !== undefined;
+    const needsResolvedGlobal = hasGlobal && (
+      baseline.globalKey === undefined ||
+      baseline.globalParseable === undefined ||
+      (baseline.globalText !== undefined && providedGlobalState === undefined)
+    );
+    const resolvedGlobal = needsResolvedGlobal
+      ? resolveGlobalInput({
+        ...(baseline.globalText === undefined ? {} : { globalText: baseline.globalText }),
+        ...(providedGlobalState === undefined ? {} : { globalState: providedGlobalState }),
+      })
+      : undefined;
+    const globalText = baseline.globalText ?? resolvedGlobal?.text;
+    const globalKey = baseline.globalKey ?? resolvedGlobal?.key;
+    const globalState = providedGlobalState ?? resolvedGlobal?.state;
+    const globalParseable = baseline.globalParseable ?? resolvedGlobal?.parseable;
+    const frozen: Frozen = {
+      state,
+      ...(snapshotAt === undefined ? {} : { snapshotAt }),
+      ...(baseline.text === undefined ? {} : { text: baseline.text }),
+      ...(globalText === undefined ? {} : { globalText }),
+      ...(globalKey === undefined ? {} : { globalKey }),
+      ...(globalState === undefined ? {} : { globalState }),
+      ...(globalParseable === undefined ? {} : { globalParseable }),
+    };
+    this.#frozen.delete(session);
+    this.#frozen.set(session, frozen);
+    while (this.#frozen.size > this.#maxSessions) {
+      const oldest = this.#frozen.keys().next();
+      if (oldest.done === true) break;
+      this.#frozen.delete(oldest.value);
+    }
+    return true;
   }
 
   /** The frozen global state of a session, if it has one. */

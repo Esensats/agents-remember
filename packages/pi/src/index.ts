@@ -24,6 +24,7 @@ import {
   staleHintLines,
   type GlobalSnapshotOption,
   type NestedStore,
+  type SnapshotBaseline,
   type SnapshotDelta,
   type SnapshotRevisions,
   type SnapshotState,
@@ -52,7 +53,8 @@ const SNAPSHOT_SECTION = "remember";
 
 /** Custom session-entry type that persists the frozen section across a restart. */
 const FROZEN_ENTRY_TYPE = "remember-frozen";
-const FROZEN_ENTRY_VERSION = 1;
+const FROZEN_ENTRY_VERSION = 2;
+const FROZEN_ENTRY_VERSION_LEGACY = 1;
 
 /**
  * Custom entry that persists session suppression across reload/resume: nested
@@ -83,13 +85,12 @@ const MUTATING = new Set([
 /** Tools whose result already shows current memory, so an undelivered stale hint clears. */
 const READ_CLEARING = new Set(["memory_read", "memory_search", "memory_status"]);
 
-/** The frozen prompt section and the baseline it was rendered from. */
+/** The frozen prompt section and its exact advanced baseline. */
 interface FrozenEntryData {
-  v: 1;
+  v: 2;
   cwd: string;
   text: string;
-  state: SnapshotState;
-  globalText: string;
+  baseline: SnapshotBaseline;
 }
 
 /** Per-workspace session suppression that must survive reload/resume. */
@@ -143,18 +144,74 @@ function isFrozenState(value: unknown): value is SnapshotState {
     (store.rawRel === undefined || typeof store.rawRel === "string") &&
     typeof store.facts === "number" && typeof store.notes === "number");
   const revisionsOk = value.revisions === undefined || isFrozenRevisions(value.revisions);
-  return factsOk && notesOk && nestedOk && revisionsOk;
+  const flagsOk = (value.invalidNotes === undefined ||
+      (Array.isArray(value.invalidNotes) && value.invalidNotes.every((rel) => typeof rel === "string"))) &&
+    (value.notesIncomplete === undefined || typeof value.notesIncomplete === "boolean") &&
+    (value.nestedTruncated === undefined || typeof value.nestedTruncated === "boolean");
+  return factsOk && notesOk && nestedOk && revisionsOk && flagsOk;
+}
+
+/** Validate one serializable baseline DTO from a persisted frozen entry. */
+function parseBaseline(value: unknown, fallbackText?: string): SnapshotBaseline | null {
+  if (!isRecord(value)) return null;
+  const text = typeof value.text === "string" && value.text.length > 0 ? value.text : fallbackText;
+  if (typeof text !== "string" || text.length === 0) return null;
+  if (!isFrozenState(value.state)) return null;
+  const rawSnapshotAt = value.snapshotAt === null ? undefined : value.snapshotAt;
+  if (rawSnapshotAt !== undefined && !isFrozenRevisions(rawSnapshotAt)) return null;
+  if (value.globalText !== undefined && typeof value.globalText !== "string") return null;
+  if (value.globalKey !== undefined && typeof value.globalKey !== "string") return null;
+  if (value.globalParseable !== undefined && typeof value.globalParseable !== "boolean") return null;
+  if (value.globalState !== undefined && !isFrozenState(value.globalState)) return null;
+  return {
+    state: value.state,
+    ...(rawSnapshotAt === undefined ? {} : { snapshotAt: rawSnapshotAt }),
+    text,
+    ...(value.globalText === undefined ? {} : { globalText: value.globalText }),
+    ...(value.globalKey === undefined ? {} : { globalKey: value.globalKey }),
+    ...(value.globalState === undefined ? {} : { globalState: value.globalState }),
+    ...(value.globalParseable === undefined ? {} : { globalParseable: value.globalParseable }),
+  };
 }
 
 /** Parse one custom entry's payload; `null` means ignore it and freeze afresh. */
 function parseFrozenEntry(data: unknown, cwd: string): FrozenEntryData | null {
   if (!isRecord(data)) return null;
   if (jsonByteLength(data) > MAX_FROZEN_ENTRY_BYTES) return null;
-  if (data.v !== FROZEN_ENTRY_VERSION || data.cwd !== cwd) return null;
-  if (typeof data.text !== "string" || data.text.length === 0) return null;
-  if (typeof data.globalText !== "string") return null;
-  if (!isFrozenState(data.state)) return null;
-  return { v: FROZEN_ENTRY_VERSION, cwd, text: data.text, state: data.state, globalText: data.globalText };
+  if (data.cwd !== cwd) return null;
+  if (data.v === FROZEN_ENTRY_VERSION) {
+    const topText = data.text;
+    if (topText !== undefined && (typeof topText !== "string" || topText.length === 0)) return null;
+    // Nested `baseline` is the canonical v2 shape; accept a flat copy or a
+    // baseline-only entry whose text lives in the DTO as well.
+    const baseline = data.baseline === undefined
+      ? parseBaseline(data, topText)
+      : parseBaseline(data.baseline, topText);
+    if (baseline === null) return null;
+    if (topText !== undefined && baseline.text !== topText) return null;
+    return { v: FROZEN_ENTRY_VERSION, cwd, text: baseline.text, baseline };
+  }
+  if (data.v === FROZEN_ENTRY_VERSION_LEGACY) {
+    if (typeof data.text !== "string" || data.text.length === 0) return null;
+    if (typeof data.globalText !== "string") return null;
+    if (!isFrozenState(data.state)) return null;
+    const revisions = data.state.revisions;
+    const snapshotAt = revisions === undefined
+      ? undefined
+      : {
+        local: revisions.local,
+        global: revisions.global,
+        ...(revisions.nested === undefined ? {} : { nested: { ...revisions.nested } }),
+      };
+    const baseline: SnapshotBaseline = {
+      state: data.state,
+      ...(snapshotAt === undefined ? {} : { snapshotAt }),
+      text: data.text,
+      globalText: data.globalText,
+    };
+    return { v: FROZEN_ENTRY_VERSION, cwd, text: data.text, baseline };
+  }
+  return null;
 }
 
 /** Validate one persisted suppression entry; `null` means ignore it. */
@@ -306,6 +363,10 @@ export default function (pi: ExtensionAPI) {
   /** Canonical store directories whose content this session successfully read. */
   const nestedReadDirs = new Set<string>();
   let lastPersistedSuppression = "";
+  /** Last persisted frozen baseline serialization, for append dedupe. */
+  let lastPersistedFrozen = "";
+  /** Context cwd the frozen entry was written for, reused by later updates. */
+  let frozenCwd: string | null = null;
 
   const nestedKey = (store: Pick<NestedStore, "rel">): string => store.rel;
   const nestedStoreDir = (store: Pick<NestedStore, "memoryFile">): string => resolve(dirname(store.memoryFile));
@@ -424,6 +485,8 @@ export default function (pi: ExtensionAPI) {
     noticeWorkspace = null;
     migrationOfferSuppressed = false;
     lastPersistedSuppression = "";
+    lastPersistedFrozen = "";
+    frozenCwd = null;
     return { key: sessionKey, changed: true, changedSession, changedWorkspace };
   };
 
@@ -439,6 +502,8 @@ export default function (pi: ExtensionAPI) {
     noticeWorkspace = null;
     migrationOfferSuppressed = false;
     lastPersistedSuppression = "";
+    lastPersistedFrozen = "";
+    frozenCwd = null;
   };
 
   const nestingReset = (): void => {
@@ -456,6 +521,8 @@ export default function (pi: ExtensionAPI) {
     acknowledged = null;
     ownMutations = [];
     pendingNotice = "";
+    lastPersistedFrozen = "";
+    frozenCwd = null;
     nestingReset();
   };
 
@@ -683,12 +750,30 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  /** Persist the frozen snapshot as a custom entry that never enters LLM context. */
-  const persistFrozen = (cwd: string, state: SnapshotState, text: string, globalText: string): void => {
+  /**
+   * Persist the exact current baseline as a custom entry that never enters LLM
+   * context. Serialized dedupe keeps repeated prompts from appending copies.
+   */
+  const persistFrozen = (cwd?: string): void => {
     try {
-      const data: FrozenEntryData = { v: FROZEN_ENTRY_VERSION, cwd, text, state, globalText };
+      if (!config.autoInject || activeWorkspace === null || sessionKey === "") return;
+      const append = (pi as { appendEntry?: (customType: string, data?: unknown) => void }).appendEntry;
+      if (typeof append !== "function") return;
+      const baseline = ledger.exportBaseline(sessionKey);
+      if (baseline === null || typeof baseline.text !== "string" || baseline.text.length === 0) return;
+      const entryCwd = cwd ?? frozenCwd ?? activeWorkspace;
+      const data: FrozenEntryData = {
+        v: FROZEN_ENTRY_VERSION,
+        cwd: entryCwd,
+        text: baseline.text,
+        baseline,
+      };
       if (jsonByteLength(data) > MAX_FROZEN_ENTRY_BYTES) return;
-      (pi as { appendEntry?: (customType: string, data?: unknown) => void }).appendEntry?.(FROZEN_ENTRY_TYPE, data);
+      const serialized = JSON.stringify(data);
+      if (serialized === lastPersistedFrozen) return;
+      append.call(pi, FROZEN_ENTRY_TYPE, data);
+      lastPersistedFrozen = serialized;
+      frozenCwd = entryCwd;
     } catch {
       // Session persistence is best effort: an unwritable session never blocks a prompt.
     }
@@ -717,7 +802,9 @@ export default function (pi: ExtensionAPI) {
       }
       if (data === null || frozenIndex <= lastCompaction) return false;
       if (!projectedRememberMatches(manager, data.text)) return false;
-      ledger.freeze(sessionKey, data.state, data.text, data.globalText);
+      ledger.restoreBaseline(sessionKey, data.baseline);
+      frozenCwd = ctx.cwd;
+      lastPersistedFrozen = JSON.stringify(data);
       acknowledged = ledger.snapshotAt(sessionKey);
       return true;
     } catch {
@@ -972,6 +1059,8 @@ export default function (pi: ExtensionAPI) {
     }
     acknowledged = nextAck;
     ownMutations = [];
+    persistFrozen();
+    persistSuppression();
     return true;
   };
 
@@ -1036,6 +1125,7 @@ export default function (pi: ExtensionAPI) {
       if (token !== operationSeq || life !== lifecycle || key !== sessionKey) return;
       if (fullGlobal && observedGlobal && observed[globalDir] === inputs.revisions.global) {
         ledger.advanceGlobal(key, globalOptionsFor(inputs), inputs.state.revisions);
+        persistFrozen();
       }
       setPendingPlan(inputs, composeReminder(inputs));
       persistSuppression();
@@ -1153,7 +1243,12 @@ export default function (pi: ExtensionAPI) {
           ledger.freeze(key, inputs.state, fresh, globalOptionsFor(inputs));
           acknowledged = freshAck;
           ownMutations = [];
-          persistFrozen(ctx.cwd, inputs.state, fresh, inputs.global.text);
+          persistFrozen(ctx.cwd);
+          // Normally the freeze acknowledged exactly the frozen revision and
+          // restore derives it from snapshotAt; a header hint moves it further.
+          if (JSON.stringify(acknowledged) !== JSON.stringify(ledger.snapshotAt(key))) {
+            persistSuppression();
+          }
           frozen = fresh;
         } else {
           acknowledged = null;
@@ -1166,6 +1261,7 @@ export default function (pi: ExtensionAPI) {
         if (ledger.snapshotAt(key) === null) {
           ledger.adoptSnapshotRevisions(key, inputs.revisions);
           acknowledged = inputs.revisions;
+          persistFrozen();
         }
         setPendingPlan(inputs, composeReminder(inputs));
       }
@@ -1370,11 +1466,15 @@ export default function (pi: ExtensionAPI) {
     ];
     if (!superseded) {
       if (planText !== "" && sessionKey !== "") {
+        let baselineMoved = false;
         if (deltaDelivered && deliveryState !== null) {
           ledger.advance(sessionKey, deliveryState, deliveryGlobal ?? {});
           ownMutations = [];
+          baselineMoved = true;
         }
         acknowledged = acknowledgeHintLines(acknowledged, ledger.snapshotAt(sessionKey), deliveredHints);
+        if (baselineMoved) persistFrozen();
+        persistSuppression();
       }
       pending = null;
       // The block, whether a delta or a one-shot migration offer, goes out once.
